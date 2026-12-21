@@ -1,0 +1,25 @@
+# Cached same-capture profiler evidence, before and after.
+# Interposer: cc -O2 -shared -fPIC -Wall -Wextra -Werror fidgets/tools/profile_active_tower_stages.c -o /tmp/fidgets-stages-sub.so -lGL -ldl
+# Each run: flock /tmp/fidgets-cd-gpu.lock env LD_PRELOAD=/tmp/fidgets-stages-sub.so FIDGETS_PROFILE_ITERATION_SUBPHASES=1 python3 fidgets/tools/run_test.py -- EXECUTABLE --workload tower-stress-active --warmup 40 --steps 64 --repeats 1 --iterations-per-dispatch 1 --retry-halvings 0
+
+## Before: /tmp/wp-final
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.02311416 broadphase=0.07556927 filter=0.01631848 narrowphase=0.06960610 cache=0.05221638 schedule_and_predict=0.06821537 color_pack=0.06504432 iterations=0.48832254 finalize=0.02973105 commit=0.01195124
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.29355683 dual_update=0.09703365 contacts_publish_through_finalize=0.09773206 iterations=0.48832254
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.02889092 broadphase=0.07563429 filter=0.01884292 narrowphase=0.06405333 cache=0.06161575 schedule_and_predict=0.07189587 color_pack=0.04852114 iterations=0.51811962 finalize=0.02443886 commit=0.01219606
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.32282971 dual_update=0.09405968 contacts_publish_through_finalize=0.10123022 iterations=0.51811962
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.02258438 broadphase=0.07228038 filter=0.01629765 narrowphase=0.05905321 cache=0.05007086 schedule_and_predict=0.07505067 color_pack=0.04819200 iterations=0.45411251 finalize=0.02398679 commit=0.01175924
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.28224914 dual_update=0.09234844 contacts_publish_through_finalize=0.07951492 iterations=0.45411251
+
+## After: /tmp/iloop/final
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.03239975 broadphase=0.10351086 filter=0.01648356 narrowphase=0.05661308 cache=0.04948927 schedule_and_predict=0.08655492 color_pack=0.06810362 iterations=0.46330057 finalize=0.04855263 commit=0.01264203
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.27345371 dual_update=0.10593981 contacts_publish_through_finalize=0.08390705 iterations=0.46330057
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.05541740 broadphase=0.07332622 filter=0.01640533 narrowphase=0.07563225 cache=0.06075124 schedule_and_predict=0.09815314 color_pack=0.05305346 iterations=0.53416787 finalize=0.02474819 commit=0.01238857
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.28899860 dual_update=0.10801321 contacts_publish_through_finalize=0.13715606 iterations=0.53416787
+
+STAGES complete=63 valid=1 marks=2944 world_and_bounds=0.02305524 broadphase=0.10274438 filter=0.03379556 narrowphase=0.05831467 cache=0.06412140 schedule_and_predict=0.06605511 color_pack=0.06960051 iterations=0.45797689 finalize=0.02646756 commit=0.01202641
+ITERATION_SUBPHASES complete=63 valid=1 exact=1 sequence=1 tile_dispatches=756 dual_dispatches=756 publish_dispatches=756 other_intervals=63 tile_solve=0.26543695 dual_update=0.09687467 contacts_publish_through_finalize=0.09566527 iterations=0.45797689

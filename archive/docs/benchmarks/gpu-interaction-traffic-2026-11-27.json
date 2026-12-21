@@ -1,0 +1,396 @@
+{
+  "native_sokol": [
+    {
+      "scope": "rigid input upload traffic",
+      "event": "idle",
+      "uniform_bytes": 0,
+      "staging_bytes": 0,
+      "dispatches": 0
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "pointer_begin",
+      "uniform_bytes": 96,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "pointer_move",
+      "uniform_bytes": 96,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "pointer_release",
+      "uniform_bytes": 96,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_1",
+      "uniform_bytes": 64,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_3",
+      "uniform_bytes": 16,
+      "staging_bytes": 144,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_8",
+      "uniform_bytes": 400,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_16",
+      "uniform_bytes": 784,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_31",
+      "uniform_bytes": 16,
+      "staging_bytes": 1488,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_32",
+      "uniform_bytes": 1552,
+      "staging_bytes": 0,
+      "dispatches": 1
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_33",
+      "uniform_bytes": 1616,
+      "staging_bytes": 0,
+      "dispatches": 2
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "impulses_256",
+      "uniform_bytes": 12416,
+      "staging_bytes": 0,
+      "dispatches": 8
+    },
+    {
+      "scope": "rigid input upload traffic",
+      "event": "constraint_release",
+      "uniform_bytes": 64,
+      "staging_bytes": 0,
+      "dispatches": 1
+    }
+  ],
+  "webgpu_queue": {
+    "width-2": [
+      {
+        "testCase": 12,
+        "operation": 2,
+        "steps": 64,
+        "uniformQueueBytes": 0,
+        "inputQueueBytes": 0,
+        "rigidPackets": 0,
+        "pointerPackets": 0
+      },
+      {
+        "indirectDispatches": 0,
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "blackwell",
+          "device": "",
+          "description": ""
+        },
+        "fixtures": 1,
+        "rigidGrains": 0,
+        "demGrains": 0,
+        "demRigid": 0,
+        "demHistory": 0,
+        "demNeighbors": 0,
+        "dem": 0,
+        "reductions": 0,
+        "broadphases": 0,
+        "bounds": 0,
+        "narrowphases": 0,
+        "surfaces": 0,
+        "incidences": 0,
+        "primals": 0,
+        "integrations": 0,
+        "schedules": 0,
+        "joints": 0,
+        "caches": 0,
+        "contacts": 0,
+        "rigids": 0,
+        "worlds": 1,
+        "elastics": 0,
+        "coupled": 0,
+        "dispatches": 8896,
+        "maxUniformUploadBytes": 0,
+        "allocationsDuringExecution": 0,
+        "stateUploadsDuringExecution": 0,
+        "readbacksDuringExecution": 0,
+        "waitsDuringExecution": 0
+      }
+    ],
+    "width-4": [
+      {
+        "testCase": 12,
+        "operation": 2,
+        "steps": 64,
+        "uniformQueueBytes": 0,
+        "inputQueueBytes": 0,
+        "rigidPackets": 0,
+        "pointerPackets": 0
+      },
+      {
+        "indirectDispatches": 0,
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "blackwell",
+          "device": "",
+          "description": ""
+        },
+        "fixtures": 1,
+        "rigidGrains": 0,
+        "demGrains": 0,
+        "demRigid": 0,
+        "demHistory": 0,
+        "demNeighbors": 0,
+        "dem": 0,
+        "reductions": 0,
+        "broadphases": 0,
+        "bounds": 0,
+        "narrowphases": 0,
+        "surfaces": 0,
+        "incidences": 0,
+        "primals": 0,
+        "integrations": 0,
+        "schedules": 0,
+        "joints": 0,
+        "caches": 0,
+        "contacts": 0,
+        "rigids": 0,
+        "worlds": 1,
+        "elastics": 0,
+        "coupled": 0,
+        "dispatches": 8640,
+        "maxUniformUploadBytes": 0,
+        "allocationsDuringExecution": 0,
+        "stateUploadsDuringExecution": 0,
+        "readbacksDuringExecution": 0,
+        "waitsDuringExecution": 0
+      }
+    ],
+    "input-15": [
+      {
+        "testCase": 15,
+        "operation": 0,
+        "steps": 1,
+        "uniformQueueBytes": 256,
+        "inputQueueBytes": 0,
+        "rigidPackets": 1,
+        "pointerPackets": 0
+      },
+      {
+        "testCase": 15,
+        "operation": 1,
+        "steps": 8,
+        "uniformQueueBytes": 512,
+        "inputQueueBytes": 0,
+        "rigidPackets": 2,
+        "pointerPackets": 0
+      },
+      {
+        "testCase": 15,
+        "operation": 2,
+        "steps": 64,
+        "uniformQueueBytes": 512,
+        "inputQueueBytes": 0,
+        "rigidPackets": 2,
+        "pointerPackets": 0
+      },
+      {
+        "indirectDispatches": 0,
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "blackwell",
+          "device": "",
+          "description": ""
+        },
+        "fixtures": 3,
+        "rigidGrains": 0,
+        "demGrains": 0,
+        "demRigid": 0,
+        "demHistory": 0,
+        "demNeighbors": 0,
+        "dem": 0,
+        "reductions": 0,
+        "broadphases": 0,
+        "bounds": 0,
+        "narrowphases": 0,
+        "surfaces": 0,
+        "incidences": 0,
+        "primals": 0,
+        "integrations": 0,
+        "schedules": 0,
+        "joints": 0,
+        "caches": 0,
+        "contacts": 0,
+        "rigids": 0,
+        "worlds": 3,
+        "elastics": 0,
+        "coupled": 0,
+        "dispatches": 10006,
+        "maxUniformUploadBytes": 512,
+        "allocationsDuringExecution": 0,
+        "stateUploadsDuringExecution": 0,
+        "readbacksDuringExecution": 0,
+        "waitsDuringExecution": 0
+      }
+    ],
+    "input-19": [
+      {
+        "testCase": 19,
+        "operation": 0,
+        "steps": 1,
+        "uniformQueueBytes": 2048,
+        "inputQueueBytes": 0,
+        "rigidPackets": 2,
+        "pointerPackets": 0
+      },
+      {
+        "testCase": 19,
+        "operation": 1,
+        "steps": 8,
+        "uniformQueueBytes": 2048,
+        "inputQueueBytes": 144,
+        "rigidPackets": 2,
+        "pointerPackets": 0
+      },
+      {
+        "testCase": 19,
+        "operation": 2,
+        "steps": 64,
+        "uniformQueueBytes": 2048,
+        "inputQueueBytes": 0,
+        "rigidPackets": 2,
+        "pointerPackets": 0
+      },
+      {
+        "indirectDispatches": 0,
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "blackwell",
+          "device": "",
+          "description": ""
+        },
+        "fixtures": 3,
+        "rigidGrains": 0,
+        "demGrains": 0,
+        "demRigid": 0,
+        "demHistory": 0,
+        "demNeighbors": 0,
+        "dem": 0,
+        "reductions": 0,
+        "broadphases": 0,
+        "bounds": 0,
+        "narrowphases": 0,
+        "surfaces": 0,
+        "incidences": 0,
+        "primals": 0,
+        "integrations": 0,
+        "schedules": 0,
+        "joints": 0,
+        "caches": 0,
+        "contacts": 0,
+        "rigids": 0,
+        "worlds": 3,
+        "elastics": 0,
+        "coupled": 0,
+        "dispatches": 10007,
+        "maxUniformUploadBytes": 2048,
+        "allocationsDuringExecution": 0,
+        "stateUploadsDuringExecution": 0,
+        "readbacksDuringExecution": 0,
+        "waitsDuringExecution": 0
+      }
+    ],
+    "input-53": [
+      {
+        "testCase": 53,
+        "operation": 0,
+        "steps": 1,
+        "uniformQueueBytes": 256,
+        "inputQueueBytes": 0,
+        "rigidPackets": 0,
+        "pointerPackets": 1
+      },
+      {
+        "testCase": 53,
+        "operation": 1,
+        "steps": 8,
+        "uniformQueueBytes": 512,
+        "inputQueueBytes": 0,
+        "rigidPackets": 0,
+        "pointerPackets": 2
+      },
+      {
+        "testCase": 53,
+        "operation": 2,
+        "steps": 32,
+        "uniformQueueBytes": 768,
+        "inputQueueBytes": 0,
+        "rigidPackets": 0,
+        "pointerPackets": 3
+      },
+      {
+        "indirectDispatches": 0,
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "blackwell",
+          "device": "",
+          "description": ""
+        },
+        "fixtures": 3,
+        "rigidGrains": 0,
+        "demGrains": 0,
+        "demRigid": 0,
+        "demHistory": 0,
+        "demNeighbors": 0,
+        "dem": 0,
+        "reductions": 0,
+        "broadphases": 0,
+        "bounds": 0,
+        "narrowphases": 0,
+        "surfaces": 0,
+        "incidences": 0,
+        "primals": 0,
+        "integrations": 0,
+        "schedules": 0,
+        "joints": 0,
+        "caches": 0,
+        "contacts": 0,
+        "rigids": 0,
+        "worlds": 3,
+        "elastics": 0,
+        "coupled": 0,
+        "dispatches": 5910,
+        "maxUniformUploadBytes": 768,
+        "allocationsDuringExecution": 0,
+        "stateUploadsDuringExecution": 0,
+        "readbacksDuringExecution": 0,
+        "waitsDuringExecution": 0
+      }
+    ]
+  }
+}

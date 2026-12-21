@@ -1,0 +1,3906 @@
+{
+  "scene": "tower-stress-active",
+  "warmup_steps": 40,
+  "measured_steps": 120,
+  "method": "First continuous world, one solver iteration per dispatch and 12 per step. Compare steps 41\u2013160 against their immediate predecessor. Exact island hit requires identical writable members with their complete vertex records, complete incident edge records in identical global slots/order, and union metadata generation. Fixed endpoints do not join components. Timing is a separate deterministic replay, with GL_TIMESTAMP immediately before the first dispatch and immediately after the last of each schedule. Includes any intervening radix sort. No topology readbacks in timing replay.",
+  "domain_order": [
+    "union",
+    "joint",
+    "contact"
+  ],
+  "island_visits": 7680,
+  "exact_hits": 7680,
+  "unchanged_membership": 7680,
+  "summary": {
+    "before": {
+      "union": {
+        "hit": {
+          "count": 120,
+          "mean_us": 57.90133333333333,
+          "median_us": 56.656
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "joint": {
+        "hit": {
+          "count": 120,
+          "mean_us": 20.145866666666667,
+          "median_us": 19.712
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "contact": {
+        "hit": {
+          "count": 120,
+          "mean_us": 46.9944,
+          "median_us": 34.128
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "all_hit_steps": 120,
+      "all_hit_median_us": 110.512,
+      "mean_all_steps_us": 125.0416
+    },
+    "after": {
+      "union": {
+        "hit": {
+          "count": 120,
+          "mean_us": 14.609866666666667,
+          "median_us": 13.664
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "joint": {
+        "hit": {
+          "count": 120,
+          "mean_us": 12.313066666666668,
+          "median_us": 12.256
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "contact": {
+        "hit": {
+          "count": 120,
+          "mean_us": 17.150933333333334,
+          "median_us": 18.912
+        },
+        "miss": {
+          "count": 0,
+          "mean_us": null,
+          "median_us": null
+        }
+      },
+      "all_hit_steps": 120,
+      "all_hit_median_us": 42.768,
+      "mean_all_steps_us": 44.07386666666667
+    }
+  },
+  "warmup": {
+    "before": {
+      "union": {
+        "hit": {
+          "count": 36,
+          "median_us": 58.304
+        },
+        "miss": {
+          "count": 4,
+          "median_us": 195.536
+        }
+      },
+      "joint": {
+        "hit": {
+          "count": 39,
+          "median_us": 23.904
+        },
+        "miss": {
+          "count": 1,
+          "median_us": 34.048
+        }
+      },
+      "contact": {
+        "hit": {
+          "count": 36,
+          "median_us": 33.568
+        },
+        "miss": {
+          "count": 4,
+          "median_us": 138.288
+        }
+      }
+    },
+    "after": {
+      "union": {
+        "hit": {
+          "count": 36,
+          "median_us": 14.08
+        },
+        "miss": {
+          "count": 4,
+          "median_us": 195.488
+        }
+      },
+      "joint": {
+        "hit": {
+          "count": 39,
+          "median_us": 11.072
+        },
+        "miss": {
+          "count": 1,
+          "median_us": 21.952
+        }
+      },
+      "contact": {
+        "hit": {
+          "count": 36,
+          "median_us": 13.744
+        },
+        "miss": {
+          "count": 4,
+          "median_us": 182.59199999999998
+        }
+      }
+    }
+  },
+  "warmup_union_edits": [
+    {
+      "step": 3,
+      "islands": 64,
+      "exact_hits": 0,
+      "recolored_vertices": 320
+    },
+    {
+      "step": 4,
+      "islands": 128,
+      "exact_hits": 0,
+      "recolored_vertices": 320
+    },
+    {
+      "step": 6,
+      "islands": 64,
+      "exact_hits": 0,
+      "recolored_vertices": 320
+    }
+  ],
+  "samples": [
+    {
+      "step": 41,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          59168,
+          20256,
+          34528
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19232,
+          12256,
+          21856
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 42,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56608,
+          19552,
+          34176
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19424,
+          9952,
+          13472
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 43,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19744,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          9984,
+          19200
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 44,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60928,
+          21760,
+          36128
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14080,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 45,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60928,
+          22112,
+          36096
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19360
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 46,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60608,
+          22336,
+          36352
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          13888,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 47,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60608,
+          21856,
+          35936
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 48,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19616,
+          34240
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14176,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 49,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56576,
+          19552,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19360
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 50,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19776,
+          33856
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          13920,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 51,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19680,
+          34304
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19232
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 52,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61632,
+          22496,
+          39584
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14112,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 53,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19712,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          10048,
+          19136
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 54,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56448,
+          19552,
+          34144
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          13952,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 55,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19584,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19008
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 56,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56288,
+          19744,
+          33888
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14144,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 57,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56416,
+          19712,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19328
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 58,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56448,
+          19456,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          13856,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 59,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56416,
+          19552,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18592,
+          11424,
+          23968
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 60,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          58560,
+          20576,
+          34880
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          14112,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 61,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19584,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          9984,
+          19232
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 62,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19584,
+          34368
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14080,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 63,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56384,
+          19776,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10048,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 64,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19552,
+          34336
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14112,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 65,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56320,
+          19456,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18912,
+          12064,
+          23904
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 66,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19712,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18688,
+          15360,
+          18560
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 67,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56032,
+          19744,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18528,
+          11872,
+          23648
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 68,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56704,
+          19616,
+          34208
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          13888,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 69,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56576,
+          19584,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10048,
+          19360
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 70,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19840,
+          33664
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13472,
+          14112,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 71,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19520,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          10016,
+          18912
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 72,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56256,
+          19488,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          14176,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 73,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56256,
+          19712,
+          33952
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 74,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56544,
+          19520,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19040,
+          15232,
+          18816
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 75,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56192,
+          19616,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          14176,
+          10432,
+          19488
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 76,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60544,
+          22048,
+          36352
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19008,
+          15648,
+          18912
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 77,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60992,
+          23200,
+          37408
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          16960,
+          11200,
+          22208
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 78,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60448,
+          21632,
+          36096
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14080,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 79,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56224,
+          19520,
+          34080
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19328
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 80,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56704,
+          19744,
+          33792
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14112,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 81,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19520,
+          34176
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19360
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 82,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61056,
+          22080,
+          36288
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          13920,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 83,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          57184,
+          20256,
+          34464
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          10048,
+          19168
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 84,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          57088,
+          20064,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          13984,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 85,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56672,
+          19680,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10048,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 86,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19776,
+          34144
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14176,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 87,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56320,
+          19776,
+          33856
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10048,
+          19392
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 88,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56608,
+          19648,
+          34400
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14144,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 89,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61984,
+          22048,
+          36800
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          10048,
+          19392
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 90,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          59776,
+          21568,
+          34880
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          26368,
+          17344,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 91,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56672,
+          19648,
+          34528
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13760,
+          10080,
+          19232
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 92,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19616,
+          34208
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14112,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 93,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56800,
+          19872,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18528,
+          11584,
+          23584
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 94,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56800,
+          19776,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          13952,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 95,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56608,
+          19712,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10048,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 96,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56704,
+          19872,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          14176,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 97,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56640,
+          19904,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          10016,
+          19328
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 98,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56928,
+          19712,
+          34368
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14176,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 99,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56960,
+          19648,
+          34528
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19040
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 100,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19840,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18944,
+          15584,
+          18784
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 101,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56576,
+          19584,
+          34304
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19168,
+          12256,
+          24128
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 102,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56672,
+          19616,
+          34592
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18752,
+          15136,
+          18464
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 103,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56576,
+          19904,
+          34304
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10048,
+          19040
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 104,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56800,
+          19680,
+          34144
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          14176,
+          13728
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 105,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56576,
+          19712,
+          33888
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          10048,
+          19488
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 106,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61280,
+          22432,
+          36128
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          14240,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 107,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          59488,
+          22048,
+          35872
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 108,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61056,
+          21824,
+          36320
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          14112,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 109,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          87712,
+          19648,
+          34368
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          16800,
+          11296,
+          21728
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 110,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60864,
+          22112,
+          36320
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          14176,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 111,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          62048,
+          22304,
+          37856
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10048,
+          19136
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 112,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56864,
+          19712,
+          34272
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13728,
+          14112,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 113,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56864,
+          19904,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          9984,
+          19040
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 114,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56928,
+          19584,
+          34368
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          13856,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 115,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19648,
+          34208
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10048,
+          19136
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 116,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56672,
+          19776,
+          34144
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          13984,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 117,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19904,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18784,
+          12064,
+          24384
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 118,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56832,
+          19680,
+          34368
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          14496,
+          14912,
+          14880
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 119,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60992,
+          22016,
+          36768
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          14112,
+          10560,
+          19488
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 120,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61248,
+          22016,
+          36096
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          13920,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 121,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          57952,
+          19744,
+          34944
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10016,
+          19168
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 122,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56608,
+          19744,
+          34208
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14112,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 123,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56224,
+          19712,
+          33952
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10048,
+          19168
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 124,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56320,
+          19584,
+          34144
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          14144,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 125,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56288,
+          19552,
+          33760
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          10016,
+          19040
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 126,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56224,
+          19776,
+          33920
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          16512,
+          14656,
+          15488
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 127,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56256,
+          19776,
+          33952
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10080,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 128,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19552,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          14208,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 129,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56544,
+          19488,
+          1527616
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          10016,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 130,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56544,
+          19712,
+          33888
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          14048,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 131,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19584,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13728,
+          10048,
+          19040
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 132,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56352,
+          19648,
+          34336
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          13952,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 133,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19776,
+          33824
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18592,
+          11872,
+          24288
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 134,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56640,
+          19648,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18720,
+          15392,
+          18656
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 135,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          61280,
+          21792,
+          36384
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18400,
+          12160,
+          23872
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 136,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          59264,
+          21664,
+          35904
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13760,
+          13984,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 137,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60832,
+          22080,
+          36032
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          10080,
+          19552
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 138,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56608,
+          19552,
+          34240
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13536,
+          13920,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 139,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56416,
+          19680,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          9984,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 140,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19776,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          14112,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 141,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56672,
+          19680,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10016,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 142,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19584,
+          34240
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          13888,
+          13536
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 143,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56640,
+          19744,
+          33952
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          18176,
+          11264,
+          23200
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 144,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56512,
+          19520,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          13920,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 145,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          59072,
+          19584,
+          34080
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          10016,
+          19264
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 146,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56384,
+          19840,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13504,
+          14208,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 147,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56320,
+          19808,
+          34080
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13728,
+          10080,
+          19456
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 148,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56448,
+          19648,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          14016,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 149,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56544,
+          19584,
+          33856
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 150,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56736,
+          19776,
+          34112
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          13952,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 151,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56416,
+          19552,
+          34272
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          10048,
+          19104
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 152,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          57600,
+          20960,
+          34656
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          14144,
+          13568
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 153,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56736,
+          19840,
+          33984
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13696,
+          10048,
+          19328
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 154,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56480,
+          19584,
+          34048
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13600,
+          13824,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 155,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56768,
+          19648,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          10016,
+          19328
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 156,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56704,
+          19808,
+          34016
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13568,
+          14048,
+          13632
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 157,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          60896,
+          22112,
+          36288
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13632,
+          10016,
+          19296
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 158,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          57216,
+          19840,
+          34304
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          13664,
+          14144,
+          13600
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 159,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          56832,
+          19552,
+          34336
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          19104,
+          12128,
+          24096
+        ]
+      },
+      "recolored_vertices": 0
+    },
+    {
+      "step": 160,
+      "islands": 64,
+      "same_members": 64,
+      "exact_hits": 64,
+      "before": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          81024,
+          19808,
+          33952
+        ]
+      },
+      "after": {
+        "misses": [
+          0,
+          0,
+          0
+        ],
+        "nanoseconds": [
+          14176,
+          13920,
+          13696
+        ]
+      },
+      "recolored_vertices": 0
+    }
+  ]
+}

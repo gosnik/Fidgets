@@ -1,0 +1,519 @@
+{
+  "renderer": "NVIDIA GeForce RTX 5080, OpenGL 4.3, NVIDIA 595.99.02",
+  "workload": "tower-stress-active",
+  "solver_iterations": 12,
+  "iterations_per_dispatch": 1,
+  "sampled_dispatch_cycles": [
+    [
+      480,
+      491
+    ],
+    [
+      720,
+      731
+    ],
+    [
+      960,
+      971
+    ]
+  ],
+  "reference_queue_ms": 0.3268095,
+  "instrumented_queue_ms": 0.367712,
+  "method": "GL_ARB_shader_clock on the baseline staged program. Within each active tile and color, take the longest stage_arc duration, then the ordered assembly and primal durations from the same lane with the longest combined solve. Time exposed synchronization at all four barriers as the nonnegative interval from the last arrival to first release on the same workgroup, across 256 lanes. The residual spans color gating and other work. Average the work breakdown over tile-colors, not by summing concurrent workgroups as wall time.",
+  "limitations": "Clock reads and SSBO writes perturb scheduling. Shader clocks are per-SM ticks, so shares are relative rather than milliseconds. Gates/other is residual color elapsed after measured compute and exposed barrier spans; it includes control/error work and publication that cannot be isolated without changing the shader. Initialization and final tail are grouped together.",
+  "tick_columns": [
+    "initialization_and_final_publication",
+    "contact_evaluation_and_jacobians_stage_arc",
+    "ordered_assembly_assemble_staged",
+    "primal_update_p_update_body",
+    "synchronization_exposed_barriers",
+    "gates_and_other_color_work"
+  ],
+  "tick_shares": [
+    0.1192900750768799,
+    0.3627322664430925,
+    0.16319017640402028,
+    0.2065240669173272,
+    0.000275962945640288,
+    0.14798745221303986
+  ],
+  "ticks": [
+    19298625,
+    58682451,
+    26400738,
+    33411250,
+    44645,
+    23941257
+  ],
+  "dispatches": [
+    {
+      "dispatch": 480,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        738771,
+        1887691,
+        790981,
+        1174220,
+        1962,
+        737791
+      ]
+    },
+    {
+      "dispatch": 481,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        489389,
+        1620037,
+        716645,
+        840386,
+        1068,
+        641609
+      ]
+    },
+    {
+      "dispatch": 482,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        491385,
+        1563355,
+        716358,
+        839593,
+        702,
+        637335
+      ]
+    },
+    {
+      "dispatch": 483,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        660251,
+        1971949,
+        770885,
+        1201645,
+        1936,
+        750517
+      ]
+    },
+    {
+      "dispatch": 484,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        485299,
+        1633134,
+        716265,
+        839936,
+        683,
+        638315
+      ]
+    },
+    {
+      "dispatch": 485,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        488790,
+        1576502,
+        716714,
+        839621,
+        527,
+        637962
+      ]
+    },
+    {
+      "dispatch": 486,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        490547,
+        1568060,
+        716450,
+        839230,
+        664,
+        637783
+      ]
+    },
+    {
+      "dispatch": 487,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        494757,
+        1332448,
+        716461,
+        840783,
+        1023,
+        640696
+      ]
+    },
+    {
+      "dispatch": 488,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        654107,
+        2001580,
+        771800,
+        1228973,
+        1848,
+        752126
+      ]
+    },
+    {
+      "dispatch": 489,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        486382,
+        1639103,
+        716744,
+        841461,
+        1139,
+        641879
+      ]
+    },
+    {
+      "dispatch": 490,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492140,
+        1570637,
+        716612,
+        839644,
+        743,
+        637025
+      ]
+    },
+    {
+      "dispatch": 491,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        490208,
+        1570617,
+        716507,
+        839808,
+        685,
+        636189
+      ]
+    },
+    {
+      "dispatch": 720,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        496933,
+        1335090,
+        716354,
+        837584,
+        1178,
+        640165
+      ]
+    },
+    {
+      "dispatch": 721,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        660245,
+        1904353,
+        794435,
+        1171742,
+        2394,
+        744597
+      ]
+    },
+    {
+      "dispatch": 722,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492709,
+        1646155,
+        716196,
+        841985,
+        1157,
+        636547
+      ]
+    },
+    {
+      "dispatch": 723,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492696,
+        1592688,
+        716456,
+        842047,
+        643,
+        634596
+      ]
+    },
+    {
+      "dispatch": 724,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492138,
+        1573374,
+        716398,
+        841777,
+        741,
+        636755
+      ]
+    },
+    {
+      "dispatch": 725,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        493633,
+        1347437,
+        716084,
+        842323,
+        1039,
+        638485
+      ]
+    },
+    {
+      "dispatch": 726,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        662284,
+        1932700,
+        782735,
+        1182179,
+        2379,
+        746316
+      ]
+    },
+    {
+      "dispatch": 727,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        495820,
+        1670031,
+        716373,
+        846065,
+        1215,
+        638358
+      ]
+    },
+    {
+      "dispatch": 728,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        645189,
+        1937535,
+        797677,
+        1171642,
+        2390,
+        737531
+      ]
+    },
+    {
+      "dispatch": 729,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        493011,
+        1654065,
+        716326,
+        842022,
+        890,
+        636820
+      ]
+    },
+    {
+      "dispatch": 730,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        672915,
+        1928392,
+        778785,
+        1175343,
+        2290,
+        748959
+      ]
+    },
+    {
+      "dispatch": 731,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        490940,
+        1663135,
+        716223,
+        842011,
+        1168,
+        636115
+      ]
+    },
+    {
+      "dispatch": 960,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        497004,
+        1335799,
+        716298,
+        837517,
+        1079,
+        640640
+      ]
+    },
+    {
+      "dispatch": 961,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        496808,
+        1337473,
+        716117,
+        842179,
+        1041,
+        639075
+      ]
+    },
+    {
+      "dispatch": 962,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        494366,
+        1335707,
+        716127,
+        842387,
+        1030,
+        638904
+      ]
+    },
+    {
+      "dispatch": 963,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        495690,
+        1334758,
+        716169,
+        842475,
+        1038,
+        638944
+      ]
+    },
+    {
+      "dispatch": 964,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        644382,
+        1904828,
+        781110,
+        1190446,
+        2414,
+        746898
+      ]
+    },
+    {
+      "dispatch": 965,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492477,
+        1659735,
+        716574,
+        842192,
+        1053,
+        636710
+      ]
+    },
+    {
+      "dispatch": 966,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        493802,
+        1572188,
+        716602,
+        841749,
+        841,
+        636819
+      ]
+    },
+    {
+      "dispatch": 967,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        497047,
+        1568109,
+        716533,
+        841766,
+        798,
+        636407
+      ]
+    },
+    {
+      "dispatch": 968,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        495136,
+        1335059,
+        716261,
+        842191,
+        1039,
+        639140
+      ]
+    },
+    {
+      "dispatch": 969,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        653509,
+        1955008,
+        789872,
+        1202855,
+        2312,
+        749651
+      ]
+    },
+    {
+      "dispatch": 970,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        492237,
+        1627199,
+        716286,
+        841487,
+        877,
+        637255
+      ]
+    },
+    {
+      "dispatch": 971,
+      "active_tiles": 65,
+      "tile_color_visits": 195,
+      "ticks": [
+        495628,
+        1596520,
+        716325,
+        841986,
+        659,
+        636343
+      ]
+    }
+  ],
+  "residual_underflows": 0
+}

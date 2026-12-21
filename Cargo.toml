@@ -1,0 +1,17 @@
+[package]
+name = "fidgets-physics"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Headless GPU physics port from Fidgets"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+fidgets-contact = { path = "contact" }
+glam = "0.29"
+parry3d = "0.17.6"
+thiserror = "2"
+wgpu = "=30.0.2"
+
+[dev-dependencies]
+pollster = "0.4"

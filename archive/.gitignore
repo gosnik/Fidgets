@@ -1,0 +1,7 @@
+/build/
+/dist/
+/CMakeUserPresets.json
+imgui.ini
+*.blend1
+*.blend2
+__pycache__/

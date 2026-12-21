@@ -1,0 +1,13 @@
+FIDGETS_SCENE 1
+world 0.008333333333333333 12 -4 12 0.3
+bodies 3
+body "floor" 1 0 8 8 0.2 1 0.6 0 0 -0.1 0 0 0 0 0 0 0 0 0 1
+body "pendulum" 0 1 0.4 0.4 0.4 3 0.6 0 0 2 0 0 0 0 0 0 0 0 0 1
+body "spring bob" 0 1 0.4 0.4 0.4 3 0.6 2 0 2 0 0 0 0 0 0 0 0 0 1
+constraints 2
+joint -1 1 0 0 3 0 0 1 hard 0
+spring -1 2 2 0 3 0 0 0 20 1
+impulses 2
+impulse 1 10 0.06 0 0 0 0 2
+impulse 2 60 0 0.08 0 2 0 2.1
+end

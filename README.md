@@ -1,0 +1,245 @@
+# Fidgets Physics
+
+`fidgets-physics` is a native, headless Rust port of the GPU physics engine in
+`pipe_dreams/fidgets`. Build and run it with Cargo on a `wgpu` compute adapter.
+
+```sh
+cargo test --locked
+cargo run --locked --release --example drop
+```
+
+The example runs the independent sphere-and-plane workload. The tests also
+exercise articulated bodies, contact observations, and terrain rays.
+
+## GPU worlds
+
+- `GpuContext::request` selects a headless adapter. `GpuContext::from_device`
+  shares a caller's `wgpu` 30.0.2 device and queue, including Bevy 0.20.1's
+  render device and queue. `GpuWorld` retains the simpler
+  sphere-and-plane path, and `RobotGpuContext` builds the articulated pipelines.
+- `RobotWorld::new` takes bodies, colliders, revolute joints and body-pair
+  exclusions in stable scene order. Capsules extend along local Y, and a
+  capsule with zero half length represents a sphere. Several local colliders
+  can share a body, which preserves compound-part IDs and materials.
+  Convex toe point clouds cook once at scene creation. The GPU handles the
+  hull's runtime contacts and raycasts using its vertices, faces and edges.
+  The cooker accepts up to 16,384 input points and 512 hull vertices per collider.
+- `RobotWorld::advance` queues a batch of fixed intervals with resident body,
+  joint, and contact data. Use `set_motor` for position control,
+  `set_joint_effort` for Hexapod-style torque commands, and `set_wrench` for
+  an external force and torque. A rejected interval preserves the last
+  accepted body state and contact report until reset.
+- `RobotWorld::snapshot` reads back body state, joint angle and rate, accepted
+  graph color and round counts, and per-point manifold witnesses, normals,
+  relative velocity, normal impulse and mean normal force. `raycast_batch`
+  returns the nearest hit per ray on the accepted scene,
+  with terrain-only, ignored-body and membership filters.
+
+The API uses SI units, `xyzw` quaternions, and explicit gravity. The default is
+Z-up. For Hexapod's Y-up convention use gravity `[0, -9.81, 0]`. Height-field
+rows advance along local +Z, columns along +X, and samples give local +Y height
+above the collider's grid origin. The query traverses the same triangulated
+surface used by terrain contact generation.
+
+## XPBD chains
+
+`XpbdChain::demo` recreates the archived 33-particle chain with pinned ends.
+It uses the original XY plane, gravity of −0.8 m/s² along Y, a 1/120 s step,
+eight iterations and 0.05 m links. With an existing `GpuContext`:
+
+```rust
+let mut chain = XpbdChain::demo(&context)?;
+chain.set_grab(Some((16, [0.2, -0.6, 0.0])))?;
+chain.advance(240)?;
+chain.set_grab(None)?;
+chain.advance(120)?;
+let state = chain.snapshot()?;
+```
+
+For a 3D chain, pass `ChainSettings` and 2–256 ordered `ChainParticle` values
+to `XpbdChain::new`. Set inverse mass and velocity to zero to pin a particle.
+Each adjacent pair shares the configured rest length and compliance. Use
+`set_compliance` to change flexibility at runtime. Zero requests rigid links,
+with accuracy dependent on the iteration count. A grab applies a damped
+spring to one particle. `reset` releases it and restores the initial state.
+
+Each GPU workgroup solves one independent chain. As in
+[`xpbd.glsl`](archive/shaders/xpbd.glsl), the solver alternates even and odd
+links, keeping their multipliers across iterations and clearing them each
+interval. Workgroup barriers separate the two colors. `accepted_buffer`
+exposes the latest positions and velocities without CPU readback. Chains
+have no self-collision, rigid-body contact or coupling to the AVBD solver.
+
+## Source correspondence
+
+- `rotation.wgsl` ports the native implicit Euler midpoint, pivoted Newton solve,
+  Cayley update and angular momentum reconstruction from `rigid_integration.glsl`.
+- The articulated path ports the six-DOF inertial block, scaled Cholesky solve,
+  and pose update from `rigid_primal.glsl`. Each body block gathers both joint
+  and contact rows at the same trial pose. Contacts use projected normal and
+  tangential multipliers, bounded adaptive penalties, and one-to-one warm
+  starting from accepted witnesses. Joint rows use the signed anchor Jacobian from
+  `rigid_joints.glsl` and the two-point hinge construction in `avbd_toy.cpp`.
+- The native hash-priority coloring assigns the smallest available color to
+  each ready writable body using the active union of joint and contact edges.
+  Bodies of one color solve in parallel, and color barriers publish poses before
+  the next color. The GPU groups active contact points by color and body once
+  per step. During each solver iteration, up to 64 lanes evaluate points in
+  parallel, including points on the same body. Each body then sums its normal
+  and friction rows in their original order within the same dispatch.
+- Box contact manifolds use Fidgets' separating axes and face clipping with up
+  to eight points per pair. Plane and height-field support can also contribute
+  several independent witnesses. GPU motors, torque commands, angular limits,
+capsule and convex toe geometry, deformable terrain, and terrain rays extend
+the original solver.
+  Accepted poses, manifold history, and reports share the interval acceptance gate.
+
+This port uses Fidgets' small-graph schedule for up to 256 bodies and 64 colors.
+An exhausted color budget rejects the complete step. Topology filters and a GPU
+bounding-sphere cull precede the narrow phase. Joint duals start cold each
+interval. The larger graph path, device BVH, other material solvers, and
+cross-domain coupling remain to be ported. Some feature contacts, including
+capsule pairs, use a single witness. Height-field support uses triangle-face
+witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the
+actual triangles. Terrain contact searches a 64-cell window per axis based on
+the current footprint. Continuous collision detection
+remains outside this slice.
+
+## Hexapod integration boundary
+
+Hexapod's RNE launcher selects this crate with `--physics-backend fidgets`.
+The adapter maps stable body, joint and collider IDs into RNE, including convex
+parts of compound toes. It forwards actuator commands, collision friction
+updates, terrain ray queries and contact diagnostics. The crate must be a
+sibling checkout of Hexapod.
+
+Select `--ground sand` or `--ground mud` to use RNE's soil presets. On the GPU,
+Bekker pressure and the foot's contact patch set the normal bearing limit.
+Contact history tracks displaced depth and load-dependent creep. Sinkage adds
+bulldozing friction and the firm layer supports the foot at the configured depth.
+The model keeps displacement for matched contacts across accepted substeps.
+With `--ground variations` or a ground-map PNG, each contact samples a material
+in terrain-local coordinates. Terrain raycasts intersect the authored surface.
+
+### Portable guided motion
+
+The [contact crate](contact/src/lib.rs) runs independently of the GPU. Use
+`Slider::descend` for a body moving along a single axis under constant gravity.
+Height increases away from the support. Supply its starting and ending heights,
+positive gravity, restitution and the step duration. The solver assumes a
+linearly moving support of effectively infinite mass. It returns the relative
+speed at first impact and integrates rebounds over the remaining time. When
+stepping a column from the bottom up, use the lower body's two heights as the
+next support and set restitution to zero for contacts that should stay together.
+Use `Slider::crossing` to handle collision response in your own solver. It
+reports the first time of impact, contact height, closing speed and support
+speed. `AxisHit::rebound` computes both outgoing speeds along that axis.
+Pass the slider mass divided by the support mass. Zero keeps the support
+moving at its original speed.
+
+Use [`ball::Ball::collide`](contact/src/ball.rs) at a known contact between
+two equal-mass solid spheres or between one sphere and a static surface.
+Supply the normal pointing toward the first sphere, restitution and friction.
+The method updates linear velocity and spin in radians per second and returns
+the closing speed before impact. It uses both spins to compute surface slip.
+Pass `None` for a static surface. The caller advances position and orientation
+and resolves any initial overlap.
+
+For a solid sphere clipped by a plane, use [`cap::Cap`](contact/src/cap.rs).
+Give both halves the original radius. Negate the cut coordinate and the
+symmetry axis for the opposite half. The cut coordinate is in radii from
+the sphere centre, and the unit axis points toward the retained pole.
+`fraction` gives the mass ratio and `centroid` gives the shift of the
+mass centre along that axis. The angular momentum and impulse APIs are
+per unit mass. Apply the quaternion from `rotate` on the left of the old
+orientation and update the world axis before testing contacts.
+
+`Cap::resolve` uses a unit inward plane normal and a signed plane distance.
+It handles a pole, curved surface, rim or flat face using a single support
+point, with restitution and friction. This is a discrete contact solve.
+Use small substeps and resolve each supporting plane after advancing the pose.
+
+For small irregular fragments, use [`solid::Solid`](contact/src/solid.rs).
+Supply local vertices and a closed set of outward-facing triangle indices.
+The constructor integrates signed tetrahedra to obtain volume, centroid and
+the full inertia tensor per unit mass. It assumes a valid closed surface.
+Subtract the centroid from the mesh points and place `Motion::center` at
+the world-space centroid. Initialise angular momentum with `momentum`
+using the same rotation and world angular velocity as the display mesh.
+
+Call `advance` in small fixed steps followed by `resolve` for each plane.
+Translation uses constant gravity. Rotation uses a midpoint approximation
+with world angular momentum held constant in flight. Contact impulses act at
+the touching vertices, including a tangential friction limit.
+
+For two identical unit-mass solids use `resolve_pair` at a shared contact
+point in world coordinates. Supply the normal from the second solid toward
+the first, restitution and friction. The solver transfers equal and opposite
+impulses using the two rotated inertia tensors. It solves for slip along
+both tangent axes and limits the tangential impulse by Coulomb friction.
+The caller finds the contact and corrects geometric overlap before applying
+the impulse. The method returns the magnitude of the normal impulse.
+
+For shrinking debris, pass the same uniform scale to `resolve_scaled`,
+`clearance_scaled` and the renderer. The solver scales the contact arm and
+inertia while storing angular momentum in the original shape's units.
+Changing the scale alone preserves angular speed. At zero scale the fragment
+acts as a point with no contact torque.
+
+For a packed bed of equal, unit-mass discs, integrate centre and angle in
+small substeps and call `Disc::contact` on nearby pairs in stable order.
+Repeat the contact passes for load transfer through a stack. Use `Disc::wall`
+with an inward unit normal, penetration and the wall velocity. The tangential
+impulse accounts for solid-disc inertia and is limited by Coulomb friction.
+These are overlap solvers. Keep travel per substep small relative to the radius.
+
+Use [`hinge::Hinge`](contact/src/hinge.rs) for a rotating capsule with a
+fixed pivot. Pass the current pivot-to-tip vector, world angular velocity
+in radians per second and the combined radii. The query advances in the
+rotating frame using a bound on relative acceleration. Use the returned
+centerline velocity for a frictionless rebound. After resolving another
+collision, rotate the starting arm by the elapsed time before querying
+the remaining interval. Use short motor substeps with constant angular
+velocity. For a weight at the free end of a non-colliding arm, use
+`sweep_tip` with the combined sphere radii. The query has a 48-iteration limit and a 1e-6 world-unit tolerance.
+
+Use [`post::Post`](contact/src/post.rs) for a cylinder or extruded stadium
+from z = 0 to a flat cap. Pass the moving sphere's radius separately.
+The closest point can move between the side, rim and cap during a sweep.
+For a moving base, subtract its position and velocity before the query.
+
+Use [`panel::Panel`](contact/src/panel.rs) for two-sided rectangular surfaces
+such as an inclined ramp or a raised bridge. Supply the centre and two
+perpendicular half-extent vectors in world units. Sweep the sphere with its
+own radius, adding the panel's half thickness for a rounded slab. Both
+faces, the four edge capsules and their corner caps can report a contact.
+A sphere approaching from beneath gets a normal pointing away from the
+underside. Use short substeps for curved paths or rotating geometry.
+
+Use `sweep_rect` for planar disk contacts with an axis-aligned rectangle.
+Pass position and velocity relative to the moving rectangle and its half
+extents. To include rounded corners, shrink the half extents by the corner
+radius and add it to the disk radius. Advance to the earliest returned
+time, separate by any initial penetration along the outward normal, and
+use `Hit::rebound` with world velocities before integrating the rest of the step.
+
+For a spring lattice, give each rest pose an `ElasticNode` with displacement
+and velocity in world units. Call `link_force` once per connected pair and
+accumulate equal and opposite forces from the same substep snapshot. Then
+call `advance` on each unit-mass node. The local tether uses backward Euler.
+Neighbour forces are explicit, so use smaller substeps for stiff or densely
+connected nets. Bubble Orbit uses two 1/120-second steps per gameplay tick.
+
+### Small pipe networks
+
+`fidgets_contact::hydraulics::pressures` solves unit inlet pressure with
+per-node outlet conductance. Each pipe appears once, with positive flow
+in the order of its endpoints. Use `Pipe::flow` to query branch flow.
+A closed valve has zero conductance. Disconnected pipes are unpressurised.
+Recompute on topology changes. The dense solver is intended for small
+networks. It models steady resistive flow. Animate filling and drainage
+separately from the equilibrium solution. For a finite receiver, create a
+`fidgets_contact::hydraulics::Reservoir` with its capacity, then call
+`advance(inflow, drain, dt)` each tick using the rates from the network or
+gameplay. `fraction` is its bounded 0-to-1 fill gauge; `advance` returns the
+volume that overflowed during that timestep.

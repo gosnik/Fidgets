@@ -1,0 +1,98 @@
+{
+  "workload": "tower-stress-active",
+  "steps": 120,
+  "warmup": 40,
+  "repeats_per_run": 1,
+  "pairs": [
+    {
+      "before": {
+        "batched_ms_per_step": 1.28440643,
+        "gpu_timeline_ms": 1.126944,
+        "host_submit_ms": 0.16264,
+        "box3d_awake_ms": 0.18529025,
+        "accepted": 240,
+        "sticky_error": 0
+      },
+      "after": {
+        "batched_ms_per_step": 1.10498431,
+        "gpu_timeline_ms": 0.981312,
+        "host_submit_ms": 0.141897,
+        "box3d_awake_ms": 0.186314358,
+        "accepted": 240,
+        "sticky_error": 0
+      }
+    },
+    {
+      "after": {
+        "batched_ms_per_step": 1.14006356,
+        "gpu_timeline_ms": 0.979424,
+        "host_submit_ms": 0.139878,
+        "box3d_awake_ms": 0.18607515,
+        "accepted": 240,
+        "sticky_error": 0
+      },
+      "before": {
+        "batched_ms_per_step": 1.18173938,
+        "gpu_timeline_ms": 1.122816,
+        "host_submit_ms": 0.158269,
+        "box3d_awake_ms": 0.184674942,
+        "accepted": 240,
+        "sticky_error": 0
+      }
+    },
+    {
+      "before": {
+        "batched_ms_per_step": 1.19504247,
+        "gpu_timeline_ms": 1.12336,
+        "host_submit_ms": 0.159865,
+        "box3d_awake_ms": 0.185667083,
+        "accepted": 240,
+        "sticky_error": 0
+      },
+      "after": {
+        "batched_ms_per_step": 1.02705274,
+        "gpu_timeline_ms": 0.97632,
+        "host_submit_ms": 0.139997,
+        "box3d_awake_ms": 0.185639658,
+        "accepted": 240,
+        "sticky_error": 0
+      }
+    },
+    {
+      "after": {
+        "batched_ms_per_step": 1.0080492,
+        "gpu_timeline_ms": 0.97616,
+        "host_submit_ms": 0.13882,
+        "box3d_awake_ms": 0.188407733,
+        "accepted": 240,
+        "sticky_error": 0
+      },
+      "before": {
+        "batched_ms_per_step": 1.20728685,
+        "gpu_timeline_ms": 1.121472,
+        "host_submit_ms": 0.158532,
+        "box3d_awake_ms": 0.188003067,
+        "accepted": 240,
+        "sticky_error": 0
+      }
+    }
+  ],
+  "median": {
+    "before": {
+      "batched_ms_per_step": 1.2011646599999999,
+      "gpu_timeline_ms": 1.123088,
+      "host_submit_ms": 0.15919850000000002,
+      "box3d_awake_ms": 0.1854786665,
+      "accepted": 240.0,
+      "sticky_error": 0.0
+    },
+    "after": {
+      "batched_ms_per_step": 1.066018525,
+      "gpu_timeline_ms": 0.977872,
+      "host_submit_ms": 0.1399375,
+      "box3d_awake_ms": 0.18619475400000002,
+      "accepted": 240.0,
+      "sticky_error": 0.0
+    }
+  }
+}

@@ -1,0 +1,389 @@
+{
+  "scene": "tower_grid(8, 0, 0)",
+  "bodies": 321,
+  "dynamic_bodies": 320,
+  "color_budget": 16,
+  "solver_iterations": 12,
+  "fused_body_limit": 0,
+  "retry_halvings": 0,
+  "viewport": [
+    1100,
+    800
+  ],
+  "adapter": "NVIDIA GeForce RTX 5080",
+  "driver": "595.99.02",
+  "browser": "Google Chrome 158.0.8127.88, Vulkan",
+  "frames_per_run": 120,
+  "ticks_per_frame": 1,
+  "authored_seconds_per_tick": 0.008333333333333333,
+  "rendered_runs": [
+    {
+      "source": "0-direct.json",
+      "policy": "direct",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.67731092431966,
+        "p50": 16.799999982118607,
+        "p95": 17.400000005960464,
+        "max": 17.600000023841858
+      },
+      "callback_ms": {
+        "mean": 1.2741666677097478,
+        "p50": 1.300000011920929,
+        "p95": 1.5,
+        "max": 1.7999999821186066
+      },
+      "final_drain_ms": 0.9000000059604645
+    },
+    {
+      "source": "0-automatic.json",
+      "policy": "automatic",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.64537815136068,
+        "p50": 16.69999998807907,
+        "p95": 17.5,
+        "max": 19
+      },
+      "callback_ms": {
+        "mean": 1.303333331644535,
+        "p50": 1.300000011920929,
+        "p95": 1.5,
+        "max": 1.600000023841858
+      },
+      "final_drain_ms": 2.7000000178813934
+    },
+    {
+      "source": "direct-repeat-a.json",
+      "policy": "direct",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.674789916066562,
+        "p50": 16.69999998807907,
+        "p95": 17.400000005960464,
+        "max": 17.700000017881393
+      },
+      "callback_ms": {
+        "mean": 1.3599999989072482,
+        "p50": 1.4000000059604645,
+        "p95": 1.5,
+        "max": 1.7000000178813934
+      },
+      "final_drain_ms": 4
+    },
+    {
+      "source": "direct-repeat-b.json",
+      "policy": "direct",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.58571428586455,
+        "p50": 16.69999998807907,
+        "p95": 17.400000005960464,
+        "max": 17.599999994039536
+      },
+      "callback_ms": {
+        "mean": 1.4141666665673256,
+        "p50": 1.4000000059604645,
+        "p95": 1.600000023841858,
+        "max": 1.800000011920929
+      },
+      "final_drain_ms": 2.699999988079071
+    },
+    {
+      "source": "automatic-raw.json",
+      "policy": "automatic",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.660504201630584,
+        "p50": 16.69999998807907,
+        "p95": 17.30000001192093,
+        "max": 17.599999994039536
+      },
+      "callback_ms": {
+        "mean": 1.3666666666666667,
+        "p50": 1.4000000059604645,
+        "p95": 1.5999999940395355,
+        "max": 1.7000000178813934
+      },
+      "final_drain_ms": 2.7000000178813934
+    },
+    {
+      "source": "1-automatic.json",
+      "policy": "automatic",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.6252100840837,
+        "p50": 16.69999998807907,
+        "p95": 17.400000005960464,
+        "max": 17.80000001192093
+      },
+      "callback_ms": {
+        "mean": 1.2350000001490116,
+        "p50": 1.2999999821186066,
+        "p95": 1.4000000059604645,
+        "max": 1.600000023841858
+      },
+      "final_drain_ms": 3.300000011920929
+    },
+    {
+      "source": "1-direct.json",
+      "policy": "direct",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 16.608403361394625,
+        "p50": 16.69999998807907,
+        "p95": 17.400000005960464,
+        "max": 17.80000001192093
+      },
+      "callback_ms": {
+        "mean": 1.2916666676600774,
+        "p50": 1.300000011920929,
+        "p95": 1.5,
+        "max": 1.5999999940395355
+      },
+      "final_drain_ms": 3
+    },
+    {
+      "source": "legacy-indirect.json",
+      "policy": "indirect",
+      "accepted_ticks": 120,
+      "frame_interval_ms": {
+        "mean": 238.58487394952974,
+        "p50": 239.5,
+        "p95": 484.2999999821186,
+        "max": 494.40000000596046
+      },
+      "callback_ms": {
+        "mean": 1.3899999996026358,
+        "p50": 1.4000000059604645,
+        "p95": 1.5999999940395355,
+        "max": 1.9000000059604645
+      },
+      "final_drain_ms": 579.1999999880791
+    }
+  ],
+  "dispatch_microbenchmark": {
+    "adapter": {
+      "vendor": "nvidia",
+      "architecture": "blackwell"
+    },
+    "browser": "Google Chrome 158.0.8127.88, Vulkan via --use-angle=vulkan",
+    "method": "25 timestamped samples, 512 no-op compute dispatches/sample; producer writes [1,1,1] to the indirect argument buffer",
+    "direct": {
+      "p50_ms": 0.024448
+    },
+    "indirect_zero": {
+      "p50_ms": 2.107232
+    },
+    "indirect_nonzero": {
+      "p50_ms": 2.106336
+    },
+    "producer_only": {
+      "p50_ms": 0.003936
+    },
+    "producer_then_indirect": {
+      "p50_ms": 2.110432
+    }
+  },
+  "gpu_timestamp_runs": [
+    {
+      "policy": "direct",
+      "source": "timestamp120-direct.json",
+      "passes": 120,
+      "mean_physics_compute_pass_ms": 7.289476266666667,
+      "before_clock": [
+        8,
+        0,
+        0,
+        1
+      ],
+      "after_clock": [
+        128,
+        0,
+        0,
+        1
+      ],
+      "metadata_before": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      },
+      "metadata_after": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "policy": "automatic",
+      "source": "timestamp120-automatic.json",
+      "passes": 120,
+      "mean_physics_compute_pass_ms": 7.362956266666665,
+      "before_clock": [
+        8,
+        0,
+        0,
+        1
+      ],
+      "after_clock": [
+        128,
+        0,
+        0,
+        1
+      ],
+      "metadata_before": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      },
+      "metadata_after": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "policy": "indirect",
+      "source": "timestamp120-indirect.json",
+      "passes": 120,
+      "mean_physics_compute_pass_ms": 12.55392533333333,
+      "before_clock": [
+        8,
+        0,
+        0,
+        1
+      ],
+      "after_clock": [
+        128,
+        0,
+        0,
+        1
+      ],
+      "metadata_before": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      },
+      "metadata_after": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "policy": "automatic",
+      "source": "timestamp120-automatic-samples.json",
+      "passes": 120,
+      "mean_physics_compute_pass_ms": 6.790403733333331,
+      "before_clock": [
+        8,
+        0,
+        0,
+        1
+      ],
+      "after_clock": [
+        128,
+        0,
+        0,
+        1
+      ],
+      "metadata_before": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      },
+      "metadata_after": {
+        "world": [
+          322,
+          322,
+          0,
+          0
+        ],
+        "union": [
+          322,
+          3,
+          0,
+          0
+        ]
+      }
+    }
+  ],
+  "state_checks": {
+    "initial_clock": 8,
+    "final_clock": 128,
+    "identical_starting_poses_and_velocities": true,
+    "max_absolute_float_difference": {
+      "direct_repeat_a_vs_direct_repeat_b": {
+        "pose": 2.4198294281959534,
+        "velocity": 10.495694283396006
+      },
+      "direct_repeat_a_vs_automatic_raw": {
+        "pose": 0.001049460735211949,
+        "velocity": 0.18768020490889636
+      }
+    }
+  }
+}

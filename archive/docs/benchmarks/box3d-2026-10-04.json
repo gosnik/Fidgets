@@ -1,0 +1,455 @@
+{
+  "dt": 0.00833333333,
+  "avbd_iterations": 12,
+  "avbd_max_step_halvings": 3,
+  "box3d_substeps": 4,
+  "warmup_steps": 120,
+  "steps": 600,
+  "repeats": 3,
+  "fixtures": [
+    {
+      "name": "tower_21",
+      "mode": "settling",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 21,
+          "step_ms": {
+            "p50": 0.100992,
+            "p95": 0.120658
+          },
+          "total_ms": 185.828127,
+          "real_time": 80.7197502,
+          "mean_dynamic_bodies_processed": 20,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 21,
+          "step_ms": {
+            "p50": 0.016277,
+            "p95": 0.016814
+          },
+          "total_ms": 29.268844,
+          "real_time": 512.490346,
+          "mean_awake": 20,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 21,
+          "step_ms": {
+            "p50": 0.000172,
+            "p95": 0.000175
+          },
+          "total_ms": 0.310268,
+          "real_time": 48345.3015,
+          "mean_awake": 0,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "tower_81",
+      "mode": "settling",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 81,
+          "step_ms": {
+            "p50": 0.432457,
+            "p95": 0.450116
+          },
+          "total_ms": 780.591889,
+          "real_time": 19.2161874,
+          "mean_dynamic_bodies_processed": 80,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 81,
+          "step_ms": {
+            "p50": 0.063398,
+            "p95": 0.064805
+          },
+          "total_ms": 113.48354,
+          "real_time": 132.177759,
+          "mean_awake": 80,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 81,
+          "step_ms": {
+            "p50": 0.000172,
+            "p95": 0.000174
+          },
+          "total_ms": 0.309065,
+          "real_time": 48533.48,
+          "mean_awake": 0,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "tower_321",
+      "mode": "settling",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 1.690699,
+            "p95": 1.763411
+          },
+          "total_ms": 3056.98903,
+          "real_time": 4.90678895,
+          "mean_dynamic_bodies_processed": 320,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 0.255048,
+            "p95": 0.259565
+          },
+          "total_ms": 456.616653,
+          "real_time": 32.8503131,
+          "mean_awake": 320,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 0.000172,
+            "p95": 0.000175
+          },
+          "total_ms": 0.309443,
+          "real_time": 48474.194,
+          "mean_awake": 0,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "tower-stress-active",
+      "mode": "actively_disturbed",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 1.512722,
+            "p95": 1.534221
+          },
+          "total_ms": 2726.04006,
+          "real_time": 5.50248701,
+          "mean_dynamic_bodies_processed": 320,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 0.184842,
+            "p95": 0.247382
+          },
+          "total_ms": 354.752919,
+          "real_time": 42.2829502,
+          "mean_awake": 320,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 321,
+          "step_ms": {
+            "p50": 0.169895,
+            "p95": 0.185861
+          },
+          "total_ms": 168.961555,
+          "real_time": 88.777592,
+          "mean_awake": 167.466667,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "sphere_pile",
+      "mode": "actively_disturbed",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 65,
+          "step_ms": {
+            "p50": 0.151786,
+            "p95": 0.688056
+          },
+          "total_ms": 609.340964,
+          "real_time": 24.6167596,
+          "mean_dynamic_bodies_processed": 64,
+          "substeps": {
+            "attempted": 5400,
+            "committed": 3960,
+            "retries": 1440
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 65,
+          "step_ms": {
+            "p50": 0.038547,
+            "p95": 0.050152
+          },
+          "total_ms": 72.540651,
+          "real_time": 206.780609,
+          "mean_awake": 64,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 65,
+          "step_ms": {
+            "p50": 0.023617,
+            "p95": 0.037736
+          },
+          "total_ms": 41.185784,
+          "real_time": 364.203338,
+          "mean_awake": 39.3066667,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "pendulum_sculpture",
+      "mode": "actively_disturbed",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 18,
+          "step_ms": {
+            "p50": 0.020639,
+            "p95": 0.024316
+          },
+          "total_ms": 38.134185,
+          "real_time": 393.347858,
+          "mean_dynamic_bodies_processed": 10,
+          "substeps": {
+            "attempted": 1812,
+            "committed": 1806,
+            "retries": 6
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 18,
+          "step_ms": {
+            "p50": 0.006816,
+            "p95": 0.007949
+          },
+          "total_ms": 12.650314,
+          "real_time": 1185.74132,
+          "mean_awake": 10,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 18,
+          "step_ms": {
+            "p50": 0.002165,
+            "p95": 0.004308
+          },
+          "total_ms": 4.365453,
+          "real_time": 3436.06952,
+          "mean_awake": 2.22666667,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "chain_curtain",
+      "mode": "actively_disturbed",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 38,
+          "step_ms": {
+            "p50": 0.066411,
+            "p95": 0.068582
+          },
+          "total_ms": 119.995998,
+          "real_time": 125.004169,
+          "mean_dynamic_bodies_processed": 30,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 38,
+          "step_ms": {
+            "p50": 0.020012,
+            "p95": 0.021758
+          },
+          "total_ms": 36.595406,
+          "real_time": 409.887514,
+          "mean_awake": 30,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 38,
+          "step_ms": {
+            "p50": 0.005118,
+            "p95": 0.006595
+          },
+          "total_ms": 9.70897,
+          "real_time": 1544.96306,
+          "mean_awake": 6,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "shared_assemblies",
+      "mode": "actively_disturbed",
+      "results": [
+        {
+          "backend": "AVBD CPU",
+          "bodies": 15,
+          "step_ms": {
+            "p50": 0.040414,
+            "p95": 0.046433
+          },
+          "total_ms": 73.328622,
+          "real_time": 204.558597,
+          "mean_dynamic_bodies_processed": 8,
+          "substeps": {
+            "attempted": 1800,
+            "committed": 1800,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep disabled",
+          "bodies": 15,
+          "step_ms": {
+            "p50": 0.007693,
+            "p95": 0.008207
+          },
+          "total_ms": 13.892676,
+          "real_time": 1079.70559,
+          "mean_awake": 8,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        },
+        {
+          "backend": "Box3D sleep enabled",
+          "bodies": 15,
+          "step_ms": {
+            "p50": 0.00467,
+            "p95": 0.004968
+          },
+          "total_ms": 5.05024,
+          "real_time": 2970.15587,
+          "mean_awake": 1.665,
+          "substeps": {
+            "attempted": 7200,
+            "committed": 7200,
+            "retries": 0
+          }
+        }
+      ]
+    }
+  ],
+  "environment": {
+    "date": "2026-10-04",
+    "cpu": "Intel Core Ultra 7 270K Plus",
+    "logical_cpus": 24,
+    "compiler": "GCC 15.2.0 (Ubuntu 15.2.0-16ubuntu1)",
+    "build_type": "Release",
+    "cpu_threads_per_backend": 1,
+    "box3d_revision": "954cf879e717334eb96da9a5c255788fdc9f5f87",
+    "os": "Linux x86_64",
+    "command": "fidgets_box3d_benchmark 600 3",
+    "scope": "native CPU step only; rendering and readback excluded"
+  }
+}
