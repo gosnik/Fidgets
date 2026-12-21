@@ -85,6 +85,7 @@ fn update_contact(index: u32) {
     let b_id = robot_colliders[contact.ids.y + 1u].ids.x;
     let a = solve_contact_body(a_id);
     let b = solve_contact_body(b_id);
+    if (EXTENDED_WORLD && sleeping_pair(a, b)) { return; }
     let geometry = rotated_contact_geometry(contact, a, b,
         solve_rotation(a_id, a.orientation), solve_rotation(b_id, b.orientation));
     let force = contact_force(contact, geometry.difference);
@@ -163,6 +164,11 @@ fn update_active_contacts(lane: u32) {
     for (var slot = lane; slot < count; slot += 256u) {
         update_contact(active_contact_indices[slot]);
     }
+}
+
+fn sleeping_joint(joint: JointRecord) -> bool {
+    return (joint.ids.x != ROBOT_STATIC_BODY || joint.ids.y != ROBOT_STATIC_BODY) &&
+        sleeping_pair(robot_body(joint.ids.x, true), robot_body(joint.ids.y, true));
 }
 
 struct BodyWork { start: u32, count: u32, joint_end: u32, }
@@ -263,10 +269,16 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
         var initial: JointMultipliers;
         load_solve_joint(lane);
         let joint = solve_joint(lane);
-        if (EXTENDED_CONSTRAINTS && joint.ids.z != CONSTRAINT_REVOLUTE) {
+        if (EXTENDED_WORLD && sleeping_joint(joint)) {
+            // Keep the history of a resting joint for when it wakes.
+            var rest: JointInitial;
+            write_solve_joint_initial(lane, rest);
+            joint_feedback_efforts[lane] = 0.0;
+            robot_scratch.constraint_trial[lane] = robot_scratch.constraint_history[lane];
+        } else if (EXTENDED_WORLD && joint.ids.z != CONSTRAINT_REVOLUTE) {
             stage_constraint(lane, joint);
         } else {
-            if (EXTENDED_CONSTRAINTS) { initial = warm_revolute(lane); }
+            if (EXTENDED_WORLD) { initial = warm_revolute(lane); }
             stage_joint(lane, joint);
         }
         joint_duals[lane] = initial;
@@ -299,7 +311,8 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
     build_active_contact_indices(lane);
     for (var iteration = 0u; iteration < params.iterations; iteration += 1u) {
         for (var color = 0u; color < color_count; color += 1u) {
-            let owner = color_id == color;
+            let owner = color_id == color &&
+                !(EXTENDED_WORLD && solve_candidate(lane).angular_velocity.w == BODY_ASLEEP);
             var trial: Body;
             var block: RobotBlock;
             if (owner) {
@@ -307,7 +320,7 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
                 block = robot_block(trial, solve_inertial_target(lane), params.dt);
                 for (var arc = robot_scratch.adjacency[lane]; arc < work.joint_end; arc += 1u) {
                     let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
-                    if (EXTENDED_CONSTRAINTS && solve_joint(joint_id).ids.z != CONSTRAINT_REVOLUTE) {
+                    if (EXTENDED_WORLD && solve_joint(joint_id).ids.z != CONSTRAINT_REVOLUTE) {
                         assemble_constraint(joint_id, solve_joint(joint_id), lane, &block);
                         continue;
                     }
@@ -360,7 +373,7 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
         }
         if (lane < arrayLength(&robot_joints)) {
             let joint = solve_joint(lane);
-            if (EXTENDED_CONSTRAINTS && joint.ids.z != CONSTRAINT_REVOLUTE) {
+            if (EXTENDED_WORLD && joint.ids.z != CONSTRAINT_REVOLUTE) {
                 update_constraint(lane, joint);
             } else if (joint.ids.x != ROBOT_STATIC_BODY) {
                 joint_duals[lane] = robot_joint_dual(joint, solve_joint_initial(lane), joint_duals[lane]);
@@ -372,8 +385,8 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
         if (lane == 0u) { solve_state.fault = atomicLoad(&status.fault); }
         if (workgroupUniformLoad(&solve_state.fault) != 0u) { return; }
     }
-    if (EXTENDED_CONSTRAINTS && lane < arrayLength(&robot_joints)) {
-        if (solve_joint(lane).ids.z == CONSTRAINT_REVOLUTE) { stage_revolute_history(lane, joint_duals[lane]); }
+    if (EXTENDED_WORLD && lane < arrayLength(&robot_joints)) {
+        if (solve_joint(lane).ids.z == CONSTRAINT_REVOLUTE && !sleeping_joint(solve_joint(lane))) { stage_revolute_history(lane, joint_duals[lane]); }
     }
     if (CACHE_SOLVE_POSES) {
         if (lane < params.body_count) {
@@ -390,7 +403,7 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
 
 fn finalize_robot_body(id: u32, candidate: Body, inertial: Body) {
     var trial = candidate;
-    if (trial.linear_velocity_inv_mass.w == 0.0) { return; }
+    if (trial.linear_velocity_inv_mass.w == 0.0 || trial.angular_velocity.w == BODY_ASLEEP) { return; }
     let displacement = trial.position_radius.xyz - inertial.position_radius.xyz;
     let turn = robot_primal_error(trial.orientation, inertial.orientation);
     if (!bounded3(turn, 0.5) || length(turn) > 0.5) {
@@ -403,6 +416,11 @@ fn finalize_robot_body(id: u32, candidate: Body, inertial: Body) {
         let moments = trial.principal_inertia.xyz;
         let momentum = apply_inertia(inertial.orientation, moments, inertial.angular_velocity.xyz + turn / params.dt);
         trial.angular_velocity = vec4<f32>(apply_inverse_inertia(trial.orientation, moments, momentum), 0.0);
+    }
+    if (params.gravity.w > 0.0) {
+        let decay = exp(-params.gravity.w * params.dt);
+        trial.linear_velocity_inv_mass *= vec4<f32>(vec3<f32>(decay), 1.0);
+        trial.angular_velocity *= decay;
     }
     if (!valid_body(trial)) {
         atomicStore(&status.fault, 1u);
@@ -419,7 +437,7 @@ fn robot_finalize(@builtin(global_invocation_id) id: vec3<u32>) {
 
 fn publish_robot_contacts(index: u32, aggregate: bool) {
     if (atomicLoad(&status.fault) != 0u) { return; }
-    if (EXTENDED_CONSTRAINTS && index < arrayLength(&robot_joints)) {
+    if (EXTENDED_WORLD && index < arrayLength(&robot_joints)) {
         robot_scratch.constraint_history[index] = robot_scratch.constraint_trial[index];
     }
     let history_end = arrayLength(&robot_contacts);

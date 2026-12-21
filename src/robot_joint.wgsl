@@ -95,9 +95,9 @@ fn robot_joint_point_rows(block: ptr<function, RobotBlock>, a: Body, b: Body,
 fn robot_joint_feedback_effort(j: JointRecord, a: Body, b: Body, axis: vec3<f32>, angle: f32) -> f32 {
     if (j.limits.z != 2.0) { return 0.0; }
     let a_rate = select(vec3<f32>(0.0), a.angular_velocity.xyz,
-        a.linear_velocity_inv_mass.w > 0.0);
+        moving_body(a));
     let b_rate = select(vec3<f32>(0.0), b.angular_velocity.xyz,
-        b.linear_velocity_inv_mass.w > 0.0);
+        moving_body(b));
     let rate = dot(axis, b_rate - a_rate);
     let completed = atomicLoad(&status.completed_steps);
     let anchor = bitcast<u32>(j.limits.w);

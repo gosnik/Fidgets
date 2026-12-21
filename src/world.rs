@@ -150,6 +150,11 @@ impl BodyRecord {
         }
     }
 
+    /// Mirrors BODY_KINEMATIC in rigid.wgsl.
+    pub(crate) fn set_kinematic(&mut self) {
+        self.angular_velocity[3] = 1.0;
+    }
+
     pub(crate) const WRENCH_OFFSET: usize = std::mem::offset_of!(Self, force);
 }
 

@@ -32,6 +32,7 @@ struct Params {
     plane_count: u32,
     dt: f32,
     iterations: u32,
+    // The last lane is the velocity damping rate of articulated worlds.
     gravity: [f32; 4],
 }
 
@@ -57,9 +58,9 @@ pub struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) layout: wgpu::BindGroupLayout,
-    step: wgpu::ComputePipeline,
+    pub(crate) step: wgpu::ComputePipeline,
     pub(crate) chain_step: Option<wgpu::ComputePipeline>,
-    commit: wgpu::ComputePipeline,
+    pub(crate) commit: wgpu::ComputePipeline,
     spin_readback: bool,
 }
 
@@ -170,11 +171,16 @@ impl GpuContext {
 pub struct GpuWorld {
     context: GpuContext,
     settings: Settings,
+    damping: f32,
+    // Bodies that follow a prescribed velocity, or empty when there are none.
+    kinematic: Vec<bool>,
     body_count: u32,
     submitted_steps: u32,
     pub(crate) bodies: wgpu::Buffer,
     pub(crate) status: wgpu::Buffer,
     pub(crate) params: wgpu::Buffer,
+    pub(crate) planes: wgpu::Buffer,
+    plane_count: u32,
     pub(crate) candidates: wgpu::Buffer,
     staging: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -286,11 +292,15 @@ impl GpuWorld {
         Ok(Self {
             context: context.clone(),
             settings,
+            damping: 0.0,
+            kinematic: Vec::new(),
             body_count,
             submitted_steps: 0,
             bodies,
             status,
             params: uniform,
+            planes,
+            plane_count: params.plane_count,
             candidates: scratch,
             staging,
             bind_group,
@@ -314,6 +324,88 @@ impl GpuWorld {
             std::mem::offset_of!(Params, dt) as u64,
             bytemuck::bytes_of(&dt),
         );
+        Ok(())
+    }
+
+    pub(crate) fn set_field(&mut self, gravity: [f32; 3], damping: f32) -> Result<(), Error> {
+        let settings = Settings { gravity, ..self.settings };
+        settings.validate()?;
+        self.settings = settings;
+        self.damping = damping;
+        self.context.queue.write_buffer(
+            &self.params,
+            std::mem::offset_of!(Params, gravity) as u64,
+            bytemuck::bytes_of(&lane(gravity, damping)),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn damping(&self) -> f32 {
+        self.damping
+    }
+
+    /// Settings of a substep, for a caller-owned uniform buffer.
+    pub(crate) fn substep_params(&self, dt: f32) -> impl Pod {
+        Params {
+            body_count: self.body_count,
+            plane_count: self.plane_count,
+            dt,
+            iterations: self.settings.iterations,
+            gravity: lane(self.settings.gravity, self.damping),
+        }
+    }
+
+    pub(crate) fn state_bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
+    }
+
+    /// The world bindings with another uniform buffer in place of the settings.
+    pub(crate) fn substep_bind_group(&self, params: &wgpu::Buffer) -> wgpu::BindGroup {
+        let entries: Vec<_> = [&self.bodies, params, &self.planes, &self.candidates, &self.status]
+            .into_iter()
+            .enumerate()
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Fidgets world substep"),
+            layout: &self.context.layout,
+            entries: &entries,
+        })
+    }
+
+    /// Mark bodies that follow a prescribed velocity and upload `bodies` again.
+    pub(crate) fn set_kinematic(&mut self, kinematic: Vec<bool>, bodies: &[Body]) -> Result<(), Error> {
+        self.kinematic = kinematic;
+        self.write_bodies(bodies)
+    }
+
+    pub(crate) fn is_kinematic(&self, body: usize) -> bool {
+        self.kinematic.get(body).copied().unwrap_or(false)
+    }
+
+    fn write_bodies(&self, bodies: &[Body]) -> Result<(), Error> {
+        let mut records = pack_bodies(bodies)?;
+        for (record, _) in records.iter_mut().zip(&self.kinematic).filter(|(_, &moves)| moves) {
+            record.set_kinematic();
+        }
+        if !records.is_empty() {
+            self.context
+                .queue
+                .write_buffer(&self.bodies, 0, bytemuck::cast_slice(&records));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count_steps(&mut self, steps: u32) -> Result<(), Error> {
+        self.submitted_steps =
+            self.submitted_steps
+                .checked_add(steps)
+                .ok_or(Error::InvalidInput(
+                    "submitted step count exceeds u32; reset the world to clear it",
+                ))?;
         Ok(())
     }
 
@@ -352,12 +444,7 @@ impl GpuWorld {
         if steps == 0 {
             return Ok(());
         }
-        self.submitted_steps =
-            self.submitted_steps
-                .checked_add(steps)
-                .ok_or(Error::InvalidInput(
-                    "submitted step count exceeds u32; reset the world to clear it",
-                ))?;
+        self.count_steps(steps)?;
         {
             let mut pass = commands.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Fidgets fixed intervals"),
@@ -413,12 +500,7 @@ impl GpuWorld {
                 "reset requires the original body count",
             ));
         }
-        let records = pack_bodies(bodies)?;
-        if !records.is_empty() {
-            self.context
-                .queue
-                .write_buffer(&self.bodies, 0, bytemuck::cast_slice(&records));
-        }
+        self.write_bodies(bodies)?;
         self.context
             .queue
             .write_buffer(&self.status, 0, &[0; STATUS_BYTES as usize]);

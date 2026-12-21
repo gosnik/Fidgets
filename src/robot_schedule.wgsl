@@ -155,7 +155,8 @@ fn color_robot_group(lane: u32, publish_to_solver: bool) {
         if (remaining != 0u) { atomicStore(&robot_color_fault, 1u); }
         if (robot_color_rounds == 0u) { robot_color_rounds = ROBOT_COLOR_ROUNDS; }
         if (atomicLoad(&robot_color_fault) != 0u) {
-            atomicStore(&status.fault, 1u);
+            // Keep the higher code of an interval that is already complete.
+            atomicMax(&status.fault, 1u);
         } else {
             robot_scratch.schedule.colors = maximum;
             robot_scratch.schedule.rounds = select(0u, robot_color_rounds, maximum != 0u);

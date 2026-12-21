@@ -46,13 +46,20 @@ struct RobotScratch {
     adjacency: array<u32>,
 };
 
-// Pipelines for worlds with point joints, springs, gears or warm-started
-// revolute joints set this constant. Other worlds compile the branches away.
-override EXTENDED_CONSTRAINTS: bool = false;
+// Pipelines for worlds with point joints, springs, gears, warm-started
+// revolute joints or sleeping bodies set this constant. Other worlds compile the branches away.
+override EXTENDED_WORLD: bool = false;
 const ROBOT_MANIFOLD_CAPACITY: u32 = 8u;
 const ROBOT_JOINT_ARC: u32 = 0x80000000u;
 const ROBOT_ADJACENCY_FIRST_ARC: u32 = 257u;
 @group(1) @binding(4) var<storage, read_write> robot_scratch: RobotScratch;
+
+// Sleeping bodies keep their contacts as they are. Their islands touch no
+// awake body and no moving support.
+fn sleeping_pair(a: Body, b: Body) -> bool {
+    return (a.angular_velocity.w == BODY_ASLEEP || !moving_body(a)) &&
+        (b.angular_velocity.w == BODY_ASLEEP || !moving_body(b));
+}
 
 fn robot_arc(index: u32) -> vec2<u32> {
     let offset = ROBOT_ADJACENCY_FIRST_ARC + index * 2u;
@@ -69,7 +76,7 @@ fn robot_body(id: u32, trial: bool) -> Body {
 }
 
 fn point_speed(body: Body, arm: vec3<f32>) -> vec3<f32> {
-    if (body.linear_velocity_inv_mass.w == 0.0) { return vec3<f32>(0.0); }
+    if (!moving_body(body)) { return vec3<f32>(0.0); }
     return body.linear_velocity_inv_mass.xyz + cross(body.angular_velocity.xyz, arm);
 }
 

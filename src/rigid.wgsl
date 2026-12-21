@@ -16,6 +16,9 @@ const MIN_NORMAL_SQUARED: f32 = 1.0e-12;
 const MIN_DT: f32 = 1.0e-8;
 const MAX_POSITION: f32 = 1073741824.0; // 2^30
 const MAX_VELOCITY: f32 = 1048576.0; // 2^20
+// Body modes in angular_velocity.w. Zero is an ordinary dynamic or fixed body.
+const BODY_KINEMATIC: f32 = 1.0;
+const BODY_ASLEEP: f32 = 2.0;
 
 struct Body {
     position_radius: vec4<f32>,
@@ -63,6 +66,19 @@ fn valid_body(body: Body) -> bool {
         bounded3(body.linear_velocity_inv_mass.xyz, MAX_VELOCITY) && finite_scalar(inverse_mass) &&
         bounded3(body.angular_velocity.xyz, MAX_VELOCITY) && finite3(body.force.xyz) &&
         finite3(body.torque.xyz) && finite3(inertia) && finite4(body.orientation);
+}
+
+// Exact rotation about a fixed world axis.
+fn turned_orientation(q: vec4<f32>, turn: vec3<f32>) -> vec4<f32> {
+    let angle = length(turn);
+    if (angle == 0.0) { return q; }
+    let v = turn * (sin(0.5 * angle) / angle);
+    let w = cos(0.5 * angle);
+    return normalize(vec4<f32>(w * q.xyz + q.w * v + cross(v, q.xyz), w * q.w - dot(v, q.xyz)));
+}
+
+fn moving_body(body: Body) -> bool {
+    return body.linear_velocity_inv_mass.w > 0.0 || body.angular_velocity.w == BODY_KINEMATIC;
 }
 
 fn plane_gap(position_radius: vec4<f32>, plane: Plane) -> f32 {
@@ -163,8 +179,18 @@ fn predict_body(body_index: u32) {
     let source = bodies[body_index];
     if (!valid_body(source)) { atomicStore(&status.fault, 1u); return; }
     let inverse_mass = source.linear_velocity_inv_mass.w;
-    // Fixed bodies are exactly copied. Negative inverse mass is invalid.
-    if (inverse_mass == 0.0) { candidates[body_index] = source; return; }
+    // Fixed and sleeping bodies are exactly copied. Negative inverse mass is
+    // invalid. A kinematic body follows its prescribed velocity.
+    if (inverse_mass == 0.0 || source.angular_velocity.w == BODY_ASLEEP) {
+        var held = source;
+        if (inverse_mass == 0.0 && source.angular_velocity.w == BODY_KINEMATIC) {
+            held.position_radius += vec4<f32>(source.linear_velocity_inv_mass.xyz * params.dt, 0.0);
+            held.orientation = turned_orientation(source.orientation, source.angular_velocity.xyz * params.dt);
+            if (!valid_body(held)) { atomicStore(&status.fault, 1u); return; }
+        }
+        candidates[body_index] = held;
+        return;
+    }
     if (inverse_mass < 0.0 || !finite3(params.gravity.xyz) ||
         any(source.principal_inertia.xyz <= vec3<f32>(0.0))) {
         atomicStore(&status.fault, 1u);

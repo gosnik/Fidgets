@@ -34,6 +34,25 @@ exercise articulated bodies, contact observations, and terrain rays.
   gear angles and broken joints. Revolute joints and constraints share 128 slots.
   `ConstraintSettings` holds the AVBD parameters, and its `revolute_warm_start`
   carries hinge multipliers between intervals.
+- `RobotScene` also switches on world features. All are off by default.
+  - `kinematic_bodies` lists zero-mass bodies that move at their given velocity.
+    Contacts, joints and friction see that velocity. Change it with
+    `set_kinematic_velocity`, or at a later step with
+    `schedule_kinematic_velocity`.
+  - `apply_impulse` and `schedule_impulse` take an `Impulse` with linear and
+    angular parts and a local or world point.
+  - `damping` decays all velocities. `set_damping` and `set_gravity` change
+    the running world.
+  - `collision_groups` gives each collider an optional group. Members of a
+    positive group always collide and members of a negative group never do.
+  - `max_step_halvings` rolls a rejected interval back, scheduled impulses
+    included, and repeats it with 2, 4, 8… smaller substeps. `step_report`
+    reads the level used. One retried interval counts as one completed step.
+  - `sleeping` freezes groups of touching or jointed bodies that stay below
+    the `Sleeping` limits. `activity` counts them. Tall box stacks sway by a
+    few cm/s, so they need higher limits than the defaults.
+
+  Microstep batches refuse worlds that use sleeping, halving or pending commands.
 - `RobotWorld::advance` queues a batch of fixed intervals with resident body,
   joint, and contact data. Use `set_motor` for position control,
   `set_joint_effort` for Hexapod-style torque commands, and `set_wrench` for
@@ -101,6 +120,10 @@ have no self-collision, rigid-body contact or coupling to the AVBD solver.
   `rigid_joints.glsl`. `tests/robot_constraints.rs` compares them with
   trajectories from the archived C++ solver. `tests/reference/generate.sh`
   rebuilds those trajectories with `g++`.
+- `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and
+  the island rules of `rigid_activity.glsl`. Islands come from a lock-free
+  union on the GPU. `tests/robot_features.rs` compares impulses, damping and
+  subdivided steps with the C++ `PhysicsWorld`.
 - Box contact manifolds use Fidgets' separating axes and face clipping with up
   to eight points per pair. Plane and height-field support can also contribute
   several independent witnesses. GPU motors, torque commands, angular limits,

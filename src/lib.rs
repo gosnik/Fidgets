@@ -5,6 +5,7 @@ mod gpu;
 mod robot;
 mod robot_constraint;
 mod robot_hull;
+mod robot_interval;
 mod world;
 
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
@@ -20,6 +21,7 @@ pub use robot_constraint::{
     Constraint, ConstraintSettings, ConstraintState, DistanceSpring, GearJoint, MountedSpring,
     PointJoint,
 };
+pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepReport};
 pub use world::{Body, Plane, Settings, MAX_PLANES};
 
 /// Construction, validation, or device readback errors.

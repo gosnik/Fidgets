@@ -12,6 +12,10 @@ use crate::{
     gpu::{readback, rigid_shader},
     robot_constraint::{Constraint, ConstraintSettings, ConstraintState},
     robot_hull::CookedHull,
+    robot_interval::{
+        Activity, Impulse, Interval, IntervalInputs, IntervalPipelines, Sleeping, Stage, StepReport,
+        MAX_HALVINGS, REPORT_BYTES,
+    },
     world::{lane, valid_wrench, xyz, BodyRecord},
     Body, Error, GpuContext, GpuWorld, Settings, Snapshot, WorldStatus,
 };
@@ -27,8 +31,8 @@ const MANIFOLD_CAPACITY: usize = 8;
 const MICROSTEP_FRAMES: usize = 5;
 // Large enough for typical foot contact, with a full snapshot fallback.
 const COMPACT_CONTACT_CAPACITY: usize = 32;
-const CONTACT_BYTES: usize = size_of::<ContactRecord>();
-const BODY_BYTES: usize = size_of::<BodyRecord>();
+pub(crate) const CONTACT_BYTES: usize = size_of::<ContactRecord>();
+pub(crate) const BODY_BYTES: usize = size_of::<BodyRecord>();
 // Targets and vertex colors precede the schedule header. Its last two
 // words invalidate the coloring and the manifold worklist on reset.
 const COLOR_CACHE_DIRTY_WORD: usize = MAX_GRAPH_BODIES * (BODY_BYTES / size_of::<u32>() + 1) + 2;
@@ -507,6 +511,8 @@ pub struct RobotGpuContext {
     pipeline_layout: wgpu::PipelineLayout,
     // Compiled for the first world that has constraints beyond cold revolutes.
     extended: Arc<OnceLock<ExtendedPipelines>>,
+    // Compiled for the first world with commands, retries or sleeping.
+    interval: Arc<OnceLock<IntervalPipelines>>,
 }
 
 struct ExtendedPipelines {
@@ -659,6 +665,7 @@ impl RobotGpuContext {
             microstep_predict,
             pipeline_layout,
             extended: Arc::default(),
+            interval: Arc::default(),
         })
     }
 
@@ -684,7 +691,7 @@ impl RobotGpuContext {
                     module,
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("EXTENDED_CONSTRAINTS", 1.0)],
+                        constants: &[("EXTENDED_WORLD", 1.0)],
                         ..Default::default()
                     },
                     cache: None,
@@ -712,6 +719,20 @@ pub struct RobotScene<'a> {
     pub constraints: &'a [Constraint],
     pub constraint_settings: ConstraintSettings,
     pub disabled_body_pairs: &'a [[usize; 2]],
+    /// Bodies of zero inverse mass that move at their given velocity.
+    pub kinematic_bodies: &'a [usize],
+    /// One group per collider, or empty. Colliders that share a nonzero group
+    /// always collide if it is positive and never if it is negative. Zero and
+    /// differing groups leave the decision to the membership masks. A group
+    /// doesn't override joints, constraints or `disabled_body_pairs`.
+    pub collision_groups: &'a [i32],
+    /// Decay rate of every dynamic body's velocities, in 1/s.
+    pub damping: f32,
+    /// How often a rejected interval may be halved and tried again, up to 8.
+    pub max_step_halvings: u32,
+    /// Let resting groups of bodies fall asleep. An impulse, a new contact or
+    /// joint, a moving support and any setter of the world wake them.
+    pub sleeping: Option<Sleeping>,
 }
 
 struct MicrostepPass {
@@ -767,10 +788,14 @@ pub struct RobotWorld {
     contact_slots: u32,
     terrain_pairs: bool,
     body_count: usize,
+    dynamic: Vec<bool>,
     collider_bodies: Vec<Option<usize>>,
     joints: Vec<HostJoint>,
     constraint_count: usize,
     extended: bool,
+    max_step_halvings: u32,
+    sleeping: Option<Sleeping>,
+    interval: Option<Box<Interval>>,
     microstep_joint_upload: Vec<JointRecord>,
     microstep_wrench_upload: Vec<[f32; 4]>,
     submitted_steps: u32,
@@ -812,9 +837,44 @@ impl RobotWorld {
             constraints,
             constraint_settings,
             disabled_body_pairs,
+            kinematic_bodies,
+            collision_groups,
+            damping,
+            max_step_halvings,
+            sleeping,
         } = scene;
         constraint_settings.validate()?;
-        let extended = !constraints.is_empty() || constraint_settings.revolute_warm_start > 0.0;
+        let extended = !constraints.is_empty()
+            || constraint_settings.revolute_warm_start > 0.0
+            || sleeping.is_some();
+        if !collision_groups.is_empty() && collision_groups.len() != colliders.len() {
+            return Err(Error::InvalidInput("collision groups must match the colliders"));
+        }
+        if max_step_halvings > MAX_HALVINGS {
+            return Err(Error::InvalidInput("a step can be halved at most eight times"));
+        }
+        check_finest_step(settings.dt, max_step_halvings)?;
+        if !valid_damping(damping) {
+            return Err(Error::InvalidInput(INVALID_DAMPING));
+        }
+        if let Some(policy) = sleeping {
+            let limits = [policy.linear_velocity, policy.angular_velocity];
+            if !limits.into_iter().all(|limit| (0.0..=1.0e6).contains(&limit))
+                || !(policy.delay > 0.0 && policy.delay <= 1.0e6)
+            {
+                return Err(Error::InvalidInput("invalid sleeping thresholds"));
+            }
+        }
+        let mut kinematic = Vec::new();
+        if !kinematic_bodies.is_empty() {
+            kinematic.resize(bodies.len(), false);
+            for &index in kinematic_bodies {
+                if bodies.get(index).is_none_or(|body| body.inverse_mass != 0.0) {
+                    return Err(Error::InvalidBody(index));
+                }
+                kinematic[index] = true;
+            }
+        }
         let device = &context.base.device;
         if bodies.len() > MAX_GRAPH_BODIES {
             return Err(Error::InvalidInput(
@@ -897,6 +957,7 @@ impl RobotWorld {
             bodies.len(),
             joints,
             constraints,
+            collision_groups,
             disabled_body_pairs,
         )?;
         let pair_count = pair_records.len() as u32;
@@ -967,7 +1028,13 @@ impl RobotWorld {
             shapes[0].ids[1] = aggregate_offset;
         }
         check_storage(device, scratch_records.len(), size_of::<u32>(), false)?;
-        let base = GpuWorld::new(&context.base, settings, bodies, &[])?;
+        let mut base = GpuWorld::new(&context.base, settings, bodies, &[])?;
+        if !kinematic.is_empty() {
+            base.set_kinematic(kinematic, bodies)?;
+        }
+        if damping != 0.0 {
+            base.set_field(settings.gravity, damping)?;
+        }
         let staging_bytes = base.snapshot_bytes() + history_bytes;
         if staging_bytes > device.limits().max_buffer_size {
             return Err(Error::DeviceLimits);
@@ -1112,7 +1179,7 @@ impl RobotWorld {
             &context.raycast.get_bind_group_layout(1),
             &[&collider_buffer],
         );
-        Ok(Self {
+        let mut world = Self {
             context: context.clone(),
             base,
             joint_buffer,
@@ -1138,6 +1205,7 @@ impl RobotWorld {
             contact_slots: contact_slots as u32,
             terrain_pairs,
             body_count: bodies.len(),
+            dynamic: bodies.iter().map(|body| body.inverse_mass > 0.0).collect(),
             collider_bodies: colliders.iter().map(|collider| collider.body).collect(),
             joints: joints
                 .iter()
@@ -1149,11 +1217,178 @@ impl RobotWorld {
                 .collect(),
             constraint_count: constraints.len(),
             extended,
+            max_step_halvings,
+            sleeping,
+            interval: None,
             microstep_joint_upload: Vec::new(),
             microstep_wrench_upload: Vec::new(),
             submitted_steps: 0,
             timestep_ranges: Vec::new(),
+        };
+        if sleeping.is_some() || max_step_halvings > 0 {
+            world.interval()?;
+        }
+        Ok(world)
+    }
+
+    fn interval(&mut self) -> Result<&mut Interval, Error> {
+        if self.interval.is_none() {
+            let device = &self.context.base.device;
+            let slots = self.joint_slots() as u32;
+            let record_bytes = CONTACT_BYTES as u64;
+            let contact_records = if self.averaged_contacts {
+                self.aggregate_offset + self.contact_slots + 1
+            } else {
+                (self.observation_buffer.size() / record_bytes) as u32
+            };
+            let interval = Interval::new(
+                device,
+                self.context
+                    .interval
+                    .get_or_init(|| IntervalPipelines::new(device)),
+                &self.context.state_layout,
+                &self.base,
+                self.max_step_halvings,
+                self.sleeping,
+                &IntervalInputs {
+                    contacts: &self.observation_buffer,
+                    graph: &self.scratch,
+                    joints: &self.joint_buffer,
+                    trial_contacts: &self.pair_buffer,
+                    colliders: &self.collider_buffer,
+                    contact_records,
+                    aggregate_record: if self.averaged_contacts {
+                        self.aggregate_offset + self.contact_slots
+                    } else {
+                        0
+                    },
+                    history_records: if self.extended { slots } else { 0 },
+                    history_word: HISTORY_WORD,
+                    dirty_word: COLOR_CACHE_DIRTY_WORD - 2,
+                    body_count: self.body_count as u32,
+                    joint_count: slots,
+                    first_constraint: self.joints.len().max(1) as u32,
+                    edge_count: slots + self.pair_count,
+                },
+            )?;
+            self.interval = Some(Box::new(interval));
+        }
+        Ok(self.interval.as_mut().expect("interval stages were just built"))
+    }
+
+    // Edits that can set resting bodies in motion wake all of them.
+    fn wake(&self) {
+        if let Some(interval) = self.interval.as_deref().filter(|interval| interval.sleeping()) {
+            interval.wake(&self.context.base.queue);
+        }
+    }
+
+    fn check_command(&self, step: u32, body: usize, kinematic: bool) -> Result<(), Error> {
+        self.require_closed_microstep_batch()?;
+        if step < self.submitted_steps {
+            return Err(Error::InvalidInput("the step of a command is already submitted"));
+        }
+        let valid = body < self.body_count
+            && if kinematic { self.base.is_kinematic(body) } else { self.dynamic[body] };
+        valid.then_some(()).ok_or(Error::InvalidBody(body))
+    }
+
+    /// Steps submitted since creation or the last reset. Scheduled commands
+    /// use this count.
+    pub fn submitted_steps(&self) -> u32 {
+        self.submitted_steps
+    }
+
+    /// Apply an impulse to a dynamic body at the start of the next step.
+    pub fn apply_impulse(&mut self, body: usize, impulse: Impulse) -> Result<(), Error> {
+        self.schedule_impulse(self.submitted_steps, body, impulse)
+    }
+
+    /// Apply an impulse at the start of the given step. World points are
+    /// measured from the body's pose at that time.
+    pub fn schedule_impulse(&mut self, step: u32, body: usize, impulse: Impulse) -> Result<(), Error> {
+        self.check_command(step, body, false)?;
+        self.interval()?.push_impulse(step, body, impulse)
+    }
+
+    /// Change a kinematic body's prescribed velocity from the next step on.
+    pub fn set_kinematic_velocity(
+        &mut self,
+        body: usize,
+        linear: [f32; 3],
+        angular: [f32; 3],
+    ) -> Result<(), Error> {
+        self.schedule_kinematic_velocity(self.submitted_steps, body, linear, angular)
+    }
+
+    /// Change a kinematic body's prescribed velocity from the given step on.
+    pub fn schedule_kinematic_velocity(
+        &mut self,
+        step: u32,
+        body: usize,
+        linear: [f32; 3],
+        angular: [f32; 3],
+    ) -> Result<(), Error> {
+        self.check_command(step, body, true)?;
+        self.interval()?.push_kinematic(step, body, linear, angular)
+    }
+
+    /// Replace the decay rate of all dynamic velocities, in 1/s.
+    pub fn set_damping(&mut self, damping: f32) -> Result<(), Error> {
+        if !valid_damping(damping) {
+            return Err(Error::InvalidInput(INVALID_DAMPING));
+        }
+        self.set_field(self.base.settings().gravity, damping)
+    }
+
+    pub fn set_gravity(&mut self, gravity: [f32; 3]) -> Result<(), Error> {
+        self.set_field(gravity, self.base.damping())
+    }
+
+    fn set_field(&mut self, gravity: [f32; 3], damping: f32) -> Result<(), Error> {
+        self.require_closed_microstep_batch()?;
+        self.base.set_field(gravity, damping)?;
+        self.update_interval_settings();
+        Ok(())
+    }
+
+    fn update_interval_settings(&self) {
+        if let Some(interval) = &self.interval {
+            interval.update_settings(&self.context.base.queue, &self.base);
+        }
+        self.wake();
+    }
+
+    fn interval_report(&mut self) -> Result<Option<(StepReport, Activity)>, Error> {
+        self.require_closed_microstep_batch()?;
+        let Some(interval) = &self.interval else {
+            return Ok(None);
+        };
+        let staging = allocate(
+            &self.context.base.device,
+            "Fidgets interval report",
+            REPORT_BYTES,
+            Usage::MAP_READ | Usage::COPY_DST,
+        );
+        let mut commands = self.base.encoder();
+        commands.copy_buffer_to_buffer(interval.state(), 0, &staging, 0, REPORT_BYTES);
+        readback(&self.context.base, commands, &staging, REPORT_BYTES, |bytes| {
+            Some(Interval::unpack_report(bytes))
         })
+    }
+
+    /// Read how the last interval was subdivided. Worlds without
+    /// `max_step_halvings` report one attempt at most.
+    pub fn step_report(&mut self) -> Result<StepReport, Error> {
+        Ok(self.interval_report()?.unwrap_or_default().0)
+    }
+
+    /// Count awake and sleeping bodies, or `None` if the world never sleeps.
+    pub fn activity(&mut self) -> Result<Option<Activity>, Error> {
+        if self.sleeping.is_none() {
+            return Ok(None);
+        }
+        Ok(self.interval_report()?.map(|(_, activity)| activity))
     }
 
     /// Queue simulation steps using device-resident body, joint and contact state.
@@ -1223,6 +1458,93 @@ impl RobotWorld {
             (Some(pipelines), true) => &pipelines.solve_local,
             (Some(pipelines), false) => &pipelines.solve,
         };
+        let solve_step = |pass: &mut wgpu::ComputePass<'_>, state: &wgpu::BindGroup, activity: &[&Stage]| {
+            pass.set_pipeline(prepare);
+            pass.set_bind_group(0, state, &[]);
+            pass.set_bind_group(1, bindings, &[]);
+            pass.dispatch_workgroups(contact_groups.max(body_groups), 1, 1);
+            if terrain_pairs {
+                pass.set_pipeline(&context.prepare_terrain);
+                pass.dispatch_workgroups(contact_groups, 1, 1);
+            }
+            if !activity.is_empty() {
+                for stage in activity {
+                    stage.run(pass);
+                }
+                pass.set_bind_group(0, state, &[]);
+                pass.set_bind_group(1, bindings, &[]);
+            }
+            if !local_solve {
+                pass.set_pipeline(&context.color);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            pass.set_pipeline(solve);
+            pass.dispatch_workgroups(1, 1, 1);
+            if !local_solve {
+                pass.set_pipeline(&context.finalize);
+                pass.dispatch_workgroups(body_groups, 1, 1);
+            }
+        };
+        let publish_step = |pass: &mut wgpu::ComputePass<'_>, state: &wgpu::BindGroup| {
+            pass.set_pipeline(publish);
+            pass.set_bind_group(0, state, &[]);
+            pass.set_bind_group(1, bindings, &[]);
+            pass.dispatch_workgroups(report_groups, 1, 1);
+        };
+        let report = |pass: &mut wgpu::ComputePass<'_>| {
+            if compact_feedback {
+                let feedback = if aggregate_contacts {
+                    &context.feedback_aggregate
+                } else {
+                    &context.feedback
+                };
+                pass.set_pipeline(feedback);
+                pass.set_bind_group(0, state, &[]);
+                pass.set_bind_group(1, bindings, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        };
+        let range = self.submitted_steps..submitted_steps;
+        if let Some(interval) = self
+            .interval
+            .as_deref_mut()
+            .filter(|interval| interval.always() || interval.has_commands(range.clone()))
+        {
+            interval.upload_commands(&context.base.device, range.clone());
+            self.base.count_steps(steps)?;
+            let mut pass = commands.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Fidgets guarded intervals"),
+                timestamp_writes: None,
+            });
+            let base = &self.base;
+            let mut substep = |pass: &mut wgpu::ComputePass<'_>,
+                               predict: &wgpu::BindGroup,
+                               state: &wgpu::BindGroup,
+                               activity: &[&Stage]| {
+                pass.set_pipeline(&context.base.step);
+                pass.set_bind_group(0, predict, &[]);
+                pass.dispatch_workgroups(body_groups, 1, 1);
+                solve_step(pass, state, activity);
+                if !local_solve {
+                    pass.set_pipeline(&context.base.commit);
+                    pass.set_bind_group(0, predict, &[]);
+                    pass.dispatch_workgroups(body_groups, 1, 1);
+                }
+                publish_step(pass, state);
+            };
+            for step in range {
+                let whole = (base.state_bind_group(), state);
+                if interval.needed(step) {
+                    interval.encode(&mut pass, step, whole, &mut substep);
+                } else {
+                    substep(&mut pass, whole.0, whole.1, &[]);
+                }
+            }
+            report(&mut pass);
+            drop(pass);
+            self.record_steps(submitted_steps);
+            return Ok(());
+        }
         let mut remaining = steps;
         self.base.encode_steps(
             commands,
@@ -1238,52 +1560,28 @@ impl RobotWorld {
                 pass.dispatch_workgroups(stage_groups, 1, 1);
                 true
             },
+            |pass| solve_step(pass, state, &[]),
             |pass| {
-                pass.set_pipeline(prepare);
-                pass.set_bind_group(0, state, &[]);
-                pass.set_bind_group(1, bindings, &[]);
-                pass.dispatch_workgroups(contact_groups.max(body_groups), 1, 1);
-                if terrain_pairs {
-                    pass.set_pipeline(&context.prepare_terrain);
-                    pass.dispatch_workgroups(contact_groups, 1, 1);
-                }
-                if !local_solve {
-                    pass.set_pipeline(&context.color);
-                    pass.dispatch_workgroups(1, 1, 1);
-                }
-                pass.set_pipeline(solve);
-                pass.dispatch_workgroups(1, 1, 1);
-                if !local_solve {
-                    pass.set_pipeline(&context.finalize);
-                    pass.dispatch_workgroups(body_groups, 1, 1);
-                }
-            },
-            |pass| {
-                pass.set_pipeline(publish);
-                pass.set_bind_group(0, state, &[]);
-                pass.set_bind_group(1, bindings, &[]);
-                pass.dispatch_workgroups(report_groups, 1, 1);
+                publish_step(pass, state);
                 remaining -= 1;
-                if compact_feedback && remaining == 0 {
-                    let feedback = if aggregate_contacts {
-                        &context.feedback_aggregate
-                    } else {
-                        &context.feedback
-                    };
-                    pass.set_pipeline(feedback);
-                    pass.dispatch_workgroups(1, 1, 1);
+                if remaining == 0 {
+                    report(pass);
                 }
             },
         )?;
         if steps != 0 {
-            let dt = self.base.settings().dt;
-            match self.timestep_ranges.last_mut() {
-                Some((end, previous_dt)) if *previous_dt == dt => *end = submitted_steps,
-                _ => self.timestep_ranges.push((submitted_steps, dt)),
-            }
-            self.submitted_steps = submitted_steps;
+            self.record_steps(submitted_steps);
         }
         Ok(())
+    }
+
+    fn record_steps(&mut self, submitted_steps: u32) {
+        let dt = self.base.settings().dt;
+        match self.timestep_ranges.last_mut() {
+            Some((end, previous_dt)) if *previous_dt == dt => *end = submitted_steps,
+            _ => self.timestep_ranges.push((submitted_steps, dt)),
+        }
+        self.submitted_steps = submitted_steps;
     }
 
     // Joint records, with a placeholder where constraints follow no joints.
@@ -1327,7 +1625,9 @@ impl RobotWorld {
         torque: [f32; 3],
     ) -> Result<(), Error> {
         self.require_closed_microstep_batch()?;
-        self.base.set_wrench(body, force, torque)
+        self.base.set_wrench(body, force, torque)?;
+        self.wake();
+        Ok(())
     }
 
     /// Replace one collider's Coulomb coefficient without changing scene topology.
@@ -1344,13 +1644,17 @@ impl RobotWorld {
             offset as u64,
             bytemuck::bytes_of(&friction),
         );
+        self.wake();
         Ok(())
     }
 
     /// Replace the fixed interval used by subsequently submitted simulation steps.
     pub fn set_timestep(&mut self, dt: f32) -> Result<(), Error> {
         self.require_closed_microstep_batch()?;
-        self.base.set_timestep(dt)
+        check_finest_step(dt, self.max_step_halvings)?;
+        self.base.set_timestep(dt)?;
+        self.update_interval_settings();
+        Ok(())
     }
 
     /// Replace a joint position drive for subsequent intervals.
@@ -1426,6 +1730,7 @@ impl RobotWorld {
             offset as u64,
             bytemuck::bytes_of(&data),
         );
+        self.wake();
         Ok(())
     }
 
@@ -1444,6 +1749,9 @@ impl RobotWorld {
                 (HISTORY_WORD * size_of::<u32>()) as u64,
                 bytemuck::cast_slice(&vec![HistoryRecord::zeroed(); self.joint_slots()]),
             );
+        }
+        if let Some(interval) = &mut self.interval {
+            interval.reset(&self.context.base.queue);
         }
         let mut commands = self.base.encoder();
         commands.clear_buffer(&self.observation_buffer, 0, None);
@@ -1680,6 +1988,16 @@ impl RobotWorld {
         frames: &[RobotMicrostep<'_>],
         offset: usize,
     ) -> Result<(), Error> {
+        let steps = self.submitted_steps..self.submitted_steps.saturating_add(MICROSTEP_FRAMES as u32);
+        if self
+            .interval
+            .as_deref()
+            .is_some_and(|interval| interval.always() || interval.has_commands(steps))
+        {
+            return Err(Error::InvalidInput(
+                "microstep batches don't support sleeping, step halving or scheduled commands",
+            ));
+        }
         let record_count = self.joints.len().max(1);
         let joint_phases = &mut self.microstep_joint_upload;
         let wrench_phases = &mut self.microstep_wrench_upload;
@@ -1917,7 +2235,7 @@ impl RobotWorld {
                 let joints = self
                     .joints
                     .iter()
-                    .map(|joint| observe_joint(joint, &bodies))
+                    .map(|joint| observe_joint(joint, &bodies, &self.base))
                     .collect();
                 RobotMicrostepState { bodies, joints }
             };
@@ -2099,7 +2417,7 @@ impl RobotWorld {
         let joints = self
             .joints
             .iter()
-            .map(|joint| observe_joint(joint, &state.bodies))
+            .map(|joint| observe_joint(joint, &state.bodies, &self.base))
             .collect();
         RobotSnapshot {
             state,
@@ -2636,7 +2954,7 @@ fn pack_motor(motor: PositionMotor) -> Option<[f32; 4]> {
     ])
 }
 
-fn observe_joint(joint: &HostJoint, bodies: &[Body]) -> JointState {
+fn observe_joint(joint: &HostJoint, bodies: &[Body], base: &GpuWorld) -> JointState {
     let [a_id, b_id, _, _] = joint.record.ids;
     let [a, b] = [bodies[a_id as usize], bodies[b_id as usize]];
     let qa = Quat::from_array(a.orientation);
@@ -2646,8 +2964,9 @@ fn observe_joint(joint: &HostJoint, bodies: &[Body]) -> JointState {
     let reference_a = qa * joint.observation_references[0];
     let reference_b = qb * joint.observation_references[1];
     let reference_b = reference_b - axis * reference_b.dot(axis);
-    let velocity = |body: Body| {
-        if body.inverse_mass == 0.0 {
+    let velocity = |id: u32| {
+        let body = bodies[id as usize];
+        if body.inverse_mass == 0.0 && !base.is_kinematic(id as usize) {
             Vec3::ZERO
         } else {
             Vec3::from_array(body.angular_velocity)
@@ -2657,7 +2976,7 @@ fn observe_joint(joint: &HostJoint, bodies: &[Body]) -> JointState {
         angle: axis
             .dot(reference_a.cross(reference_b))
             .atan2(reference_a.dot(reference_b)),
-        angular_velocity: axis.dot(velocity(b) - velocity(a)),
+        angular_velocity: axis.dot(velocity(b_id) - velocity(a_id)),
     }
 }
 
@@ -2702,12 +3021,33 @@ pub(crate) fn optional_body(body: Option<usize>, body_count: usize) -> Option<u3
     }
 }
 
+fn allows_collision(a: &Collider, b: &Collider, [left, right]: [i32; 2]) -> bool {
+    if left != 0 && left == right {
+        return left > 0;
+    }
+    a.membership & b.collision_mask != 0 && b.membership & a.collision_mask != 0
+}
+
+fn check_finest_step(dt: f32, halvings: u32) -> Result<(), Error> {
+    if halvings > 0 && dt / ((1u32 << halvings) as f32) < 2.0_f32.powi(-20) {
+        return Err(Error::InvalidInput("the finest retry must be at least 2^-20 seconds"));
+    }
+    Ok(())
+}
+
+const INVALID_DAMPING: &str = "damping must be between zero and 1e6 per second";
+
+fn valid_damping(damping: f32) -> bool {
+    (0.0..=1.0e6).contains(&damping)
+}
+
 fn collision_pairs(
     colliders: &[Collider],
     hulls: &[Option<CookedHull>],
     body_count: usize,
     joints: &[RevoluteJoint],
     constraints: &[Constraint],
+    groups: &[i32],
     disabled: &[[usize; 2]],
 ) -> Result<Vec<ContactRecord>, Error> {
     let mut excluded = HashSet::with_capacity(disabled.len() + joints.len());
@@ -2738,8 +3078,7 @@ fn collision_pairs(
         for (b_index, b) in colliders.iter().enumerate() {
             if a.body == b.body
                 || (b.body.is_some() && b_index < a_index)
-                || a.membership & b.collision_mask == 0
-                || b.membership & a.collision_mask == 0
+                || !allows_collision(a, b, [a_index, b_index].map(|i| groups.get(i).copied().unwrap_or(0)))
             {
                 continue;
             }
@@ -2828,7 +3167,7 @@ fn check_storage(
     Ok(size)
 }
 
-fn allocate(device: &wgpu::Device, label: &str, size: u64, usage: Usage) -> wgpu::Buffer {
+pub(crate) fn allocate(device: &wgpu::Device, label: &str, size: u64, usage: Usage) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -2837,7 +3176,7 @@ fn allocate(device: &wgpu::Device, label: &str, size: u64, usage: Usage) -> wgpu
     })
 }
 
-fn upload<T: Pod>(device: &wgpu::Device, label: &str, records: &[T], usage: Usage) -> wgpu::Buffer {
+pub(crate) fn upload<T: Pod>(device: &wgpu::Device, label: &str, records: &[T], usage: Usage) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(records),
@@ -2853,7 +3192,7 @@ fn bind(
     bind_slots(device, layout, (0..).zip(buffers.iter().copied()))
 }
 
-fn bind_slots<'a>(
+pub(crate) fn bind_slots<'a>(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     slots: impl IntoIterator<Item = (u32, &'a wgpu::Buffer)>,
