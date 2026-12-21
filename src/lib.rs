@@ -1,6 +1,8 @@
 //! Headless, GPU-resident rigid-body and XPBD chain stepping from Fidgets.
 
 mod chain;
+mod cord;
+pub mod cpu;
 mod gpu;
 mod large;
 mod live;
@@ -8,9 +10,11 @@ mod robot;
 mod robot_constraint;
 mod robot_hull;
 mod robot_interval;
+mod soft;
 mod world;
 
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
+pub use cord::{CordSnapshot, CordWorld};
 pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
 pub use live::{BodyId, ColliderId, ConstraintId, JointId, LiveWorld};
@@ -25,6 +29,7 @@ pub use robot_constraint::{
     PointJoint,
 };
 pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepReport};
+pub use soft::{Platen, SoftNodeState, SoftSettings, SoftSnapshot, SoftWorld, SurfaceLimit};
 pub use world::{Body, Plane, Settings, MAX_PLANES};
 
 /// Construction, validation, or device readback errors.

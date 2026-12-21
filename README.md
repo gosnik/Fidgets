@@ -116,6 +116,33 @@ interval. Workgroup barriers separate the two colors. `accepted_buffer`
 exposes the latest positions and velocities without CPU readback. Chains
 have no self-collision, rigid-body contact or coupling to the AVBD solver.
 
+## Soft bodies
+
+`SoftWorld` solves edges and tetrahedra with XPBD on the GPU, up to 131,072
+nodes and 262,144 constraints. A `SoftBodyDesc` gives nodes, topology and
+compliances, and a node of zero mass is fixed. Constraints of one color share
+no movable node and run together across as many workgroups as they need.
+`SoftWorld::lattice` builds one of the ten archived lattice shapes or the
+two-block press:
+
+```rust
+let mut world = SoftWorld::lattice(&context, LatticeShape::Arch)?;
+world.set_grab(Some((20, [0.4, 0.0, 1.5])))?;
+world.advance(120)?;
+let state = world.snapshot()?;
+```
+
+`set_platen` moves the press plate. Slots reserved in `SoftWorld::new` hold
+springs to points (`set_target`) and planes with friction for interpolated
+surface points (`set_surface_limit`), whose forces the snapshot returns. A step
+that breaks the speed or travel limits is rejected as a whole. Soft bodies
+do not collide with themselves, and a `SoftWorld` has no rigid bodies.
+
+`CordWorld` runs the archived translation-only AVBD cord of 33 nodes.
+
+The `cpu` module holds scalar ports of both solvers (`SoftBody`,
+`ElasticLattice`, `AvbdCord`) in the C++ order of operations. It needs no GPU.
+
 ## Source correspondence
 
 - `rotation.wgsl` ports the native implicit Euler midpoint, pivoted Newton solve,
@@ -137,6 +164,11 @@ have no self-collision, rigid-body contact or coupling to the AVBD solver.
   `rigid_joints.glsl`. `tests/robot_constraints.rs` compares them with
   trajectories from the archived C++ solver. `tests/reference/generate.sh`
   rebuilds those trajectories with `g++`.
+- `soft.wgsl` ports `elastic_solve.glsl` with the floor, platen and pointer of
+  `elastic.glsl`, and `cord.wgsl` ports `avbd_cord.glsl`. The C++ lattices
+  solve in authoring order and the GPU in color order, so paths differ slightly
+  between the two. `tests/soft_bodies.rs` compares the CPU ports with the C++
+  output, then the GPU with the CPU port in the same order.
 - `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and
   the island rules of `rigid_activity.glsl`. Islands come from a lock-free
   union on the GPU. `tests/robot_features.rs` compares impulses, damping and

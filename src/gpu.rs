@@ -1,9 +1,13 @@
-use std::{mem::size_of, sync::mpsc};
+use std::{
+    mem::size_of,
+    sync::{mpsc, Arc, OnceLock},
+};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::{
+    soft::SoftPipelines,
     world::{lane, valid_wrench, BodyRecord, PlaneRecord},
     Body, Error, Plane, Settings, MAX_PLANES,
 };
@@ -61,10 +65,21 @@ pub struct GpuContext {
     pub(crate) step: wgpu::ComputePipeline,
     pub(crate) chain_step: Option<wgpu::ComputePipeline>,
     pub(crate) commit: wgpu::ComputePipeline,
+    // Compiled on first use, since many worlds need neither.
+    soft: Arc<OnceLock<SoftPipelines>>,
+    cord: Arc<OnceLock<wgpu::ComputePipeline>>,
     spin_readback: bool,
 }
 
 impl GpuContext {
+    pub(crate) fn soft(&self) -> &SoftPipelines {
+        self.soft.get_or_init(|| SoftPipelines::new(&self.device))
+    }
+
+    pub(crate) fn cord(&self) -> &wgpu::ComputePipeline {
+        self.cord.get_or_init(|| crate::cord::pipeline(&self.device))
+    }
+
     /// Select a headless compute adapter and return its identity with the context.
     ///
     /// Set `FIDGETS_SPIN_READBACK=1` to poll briefly before blocking on readback.
@@ -161,6 +176,8 @@ impl GpuContext {
             step,
             commit,
             chain_step,
+            soft: Default::default(),
+            cord: Default::default(),
             spin_readback: false,
         })
     }
