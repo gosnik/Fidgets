@@ -559,6 +559,34 @@ impl GpuWorld {
             commands.copy_buffer_to_buffer(source, source_offset, staging, state_bytes, size);
             size
         });
+        self.map_state(commands, staging, extra_bytes, unpack)
+    }
+
+    /// Like `snapshot_from_encoder`, with the extra copies already recorded.
+    pub(crate) fn read_state<T>(
+        &self,
+        mut commands: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        extra_bytes: u64,
+        unpack: impl FnOnce(Snapshot, &[u8]) -> T,
+    ) -> Result<T, Error> {
+        let body_bytes = u64::from(self.body_count) * BODY_BYTES as u64;
+        if body_bytes != 0 {
+            commands.copy_buffer_to_buffer(&self.bodies, 0, staging, 0, body_bytes);
+        }
+        commands.copy_buffer_to_buffer(&self.status, 0, staging, body_bytes, STATUS_BYTES);
+        self.map_state(commands, staging, extra_bytes, unpack)
+    }
+
+    fn map_state<T>(
+        &self,
+        commands: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        extra_bytes: u64,
+        unpack: impl FnOnce(Snapshot, &[u8]) -> T,
+    ) -> Result<T, Error> {
+        let body_bytes = u64::from(self.body_count) * BODY_BYTES as u64;
+        let state_bytes = body_bytes + STATUS_BYTES;
         readback(
             &self.context,
             commands,

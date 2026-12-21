@@ -1,0 +1,142 @@
+// The same primal and dual rows as robot_solve.wgsl, one dispatch per color.
+// Color dispatches read `source` as the class, listed in color_order.
+fn load_multipliers(index: u32) -> JointMultipliers {
+    let stored = robot_scratch.joint_duals[index];
+    return JointMultipliers(stored.minus_lower.xyz, stored.plus_upper.xyz, stored.minus_lower.w, stored.plus_upper.w);
+}
+fn store_multipliers(index: u32, dual: JointMultipliers) {
+    robot_scratch.joint_duals[index].minus_lower = vec4<f32>(dual.anchor_minus, dual.lower);
+    robot_scratch.joint_duals[index].plus_upper = vec4<f32>(dual.anchor_plus, dual.upper);
+}
+fn write_joint_effort(index: u32, effort: f32) { robot_scratch.joint_duals[index].effort.x = effort; }
+
+@compute @workgroup_size(64)
+fn large_stage_joints(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live() || id.x >= stage.joints) { return; }
+    let joint = robot_joints[id.x];
+    var initial: JointMultipliers;
+    if (EXTENDED_WORLD && sleeping_joint(joint)) {
+        var rest: JointInitial;
+        robot_scratch.joint_initial[id.x] = rest;
+        write_joint_effort(id.x, 0.0);
+        robot_scratch.constraint_trial[id.x] = robot_scratch.constraint_history[id.x];
+    } else if (EXTENDED_WORLD && joint.ids.z != CONSTRAINT_REVOLUTE) {
+        stage_constraint(id.x, joint);
+    } else {
+        if (EXTENDED_WORLD) { initial = warm_revolute(id.x); }
+        stage_joint(id.x, joint);
+    }
+    store_multipliers(id.x, initial);
+}
+
+fn solve_body(id: u32) {
+    let trial = candidates[id];
+    var block = robot_block(trial, robot_scratch.targets[id], params.dt);
+    for (var arc = robot_scratch.adjacency[id]; arc < robot_scratch.adjacency[id + 1u]; arc += 1u) {
+        let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
+        if (EXTENDED_WORLD && robot_joints[joint_id].ids.z != CONSTRAINT_REVOLUTE) {
+            assemble_constraint(joint_id, robot_joints[joint_id], id, &block);
+            continue;
+        }
+        robot_joint_assemble(robot_joints[joint_id], robot_scratch.joint_initial[joint_id],
+            load_multipliers(joint_id), robot_scratch.joint_duals[joint_id].effort.x, id, &block);
+    }
+    for (var i = table(stage.body_ranges, 2u * id); i < table(stage.body_ranges, 2u * id + 1u); i += 1u) {
+        let entry = table(stage.incidence, i);
+        let first = (entry / 2u) * ROBOT_MANIFOLD_CAPACITY;
+        for (var point = first; point < first + ROBOT_MANIFOLD_CAPACITY; point += 1u) {
+            if (robot_contacts[point].ids.z == 0u) { break; }
+            add_contact_rows(&block, evaluate_contact(robot_contacts[point], entry % 2u == 1u));
+        }
+    }
+    let proposal = robot_primal(trial, block);
+    if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
+}
+
+fn color_member(index: u32) -> u32 {
+    let starts = stage.color_order;
+    let at = table(starts, stage.source) + index;
+    if (at >= table(starts, stage.source + 1u)) { return ROBOT_STATIC_BODY; }
+    return table(starts + 16u + params.body_count, at);
+}
+
+@compute @workgroup_size(64)
+fn large_solve_color(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live()) { return; }
+    let body = color_member(id.x);
+    if (body != ROBOT_STATIC_BODY) { solve_body(body); }
+}
+
+@compute @workgroup_size(1)
+fn large_solve_serial() {
+    if (!live()) { return; }
+    for (var i = 0u; ; i += 1u) {
+        let body = color_member(i);
+        if (body == ROBOT_STATIC_BODY) { break; }
+        solve_body(body);
+    }
+}
+
+@compute @workgroup_size(64)
+fn large_joint_duals(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live() || id.x >= stage.joints) { return; }
+    let joint = robot_joints[id.x];
+    if (EXTENDED_WORLD && joint.ids.z != CONSTRAINT_REVOLUTE) {
+        update_constraint(id.x, joint);
+    } else if (joint.ids.x != ROBOT_STATIC_BODY) {
+        store_multipliers(id.x, robot_joint_dual(joint, robot_scratch.joint_initial[id.x], load_multipliers(id.x)));
+    }
+}
+
+@compute @workgroup_size(64)
+fn large_contact_duals(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live() || id.x >= pair_count()) { return; }
+    let first = id.x * ROBOT_MANIFOLD_CAPACITY;
+    for (var point = first; point < first + ROBOT_MANIFOLD_CAPACITY; point += 1u) {
+        if (robot_contacts[point].ids.z == 0u) { break; }
+        update_contact(point);
+    }
+}
+
+@compute @workgroup_size(64)
+fn large_finalize(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live()) { return; }
+    if (id.x < params.body_count) { finalize_robot_body(id.x, candidates[id.x], robot_scratch.targets[id.x]); }
+    if (EXTENDED_WORLD && id.x < stage.joints) {
+        let joint = robot_joints[id.x];
+        if (joint.ids.z == CONSTRAINT_REVOLUTE && !sleeping_joint(joint)) { stage_revolute_history(id.x, load_multipliers(id.x)); }
+    }
+}
+
+// Publication runs after the accepted poses are committed.
+@compute @workgroup_size(64)
+fn large_publish_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live() || id.x >= pair_count()) { return; }
+    let first = id.x * ROBOT_MANIFOLD_CAPACITY;
+    robot_scratch.adjacency[stage.accepted + ACCEPTED_HEADER + stage.colliders + 1u + id.x] = table(stage.pair_partners, id.x);
+    for (var point = first; point < first + ROBOT_MANIFOLD_CAPACITY; point += 1u) {
+        var contact = robot_contacts[point];
+        if (contact.ids.z == 0u) {
+            robot_observations[point].ids = contact.ids;
+            continue;
+        }
+        observe_contact(&contact);
+        robot_observations[point] = contact;
+    }
+}
+
+@compute @workgroup_size(64)
+fn large_publish_state(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!live()) { return; }
+    if (id.x == 0u) {
+        robot_scratch.adjacency[stage.accepted] = pair_count();
+        robot_scratch.adjacency[stage.accepted + 1u] = robot_scratch.schedule.colors;
+        robot_scratch.adjacency[stage.accepted + 2u] = stage.shift;
+    }
+    if (id.x <= stage.colliders) {
+        robot_scratch.adjacency[stage.accepted + ACCEPTED_HEADER + id.x] = table(stage.pair_offsets, id.x);
+    }
+    if (EXTENDED_WORLD && id.x < stage.joints) {
+        robot_scratch.constraint_history[id.x] = robot_scratch.constraint_trial[id.x];
+    }
+}

@@ -9,7 +9,9 @@ cargo run --locked --release --example drop
 ```
 
 The example runs the independent sphere-and-plane workload. The tests also
-exercise articulated bodies, contact observations, and terrain rays.
+exercise articulated bodies, contact observations, and terrain rays. The
+`articulated` example times hinged chains and, given a side length, a pile of
+boxes: `cargo run --locked --release --example articulated 48`.
 
 ## GPU worlds
 
@@ -31,7 +33,7 @@ exercise articulated bodies, contact observations, and terrain rays.
   damping above a fixed base, and `GearJoint` couples two axles through any
   number of turns. Constrained bodies don't collide with each other until every
   joint between them has broken. `constraint_states` reads back multipliers,
-  gear angles and broken joints. Revolute joints and constraints share 128 slots.
+  gear angles and broken joints.
   `ConstraintSettings` holds the AVBD parameters, and its `revolute_warm_start`
   carries hinge multipliers between intervals.
 - `RobotScene` also switches on world features. All are off by default.
@@ -53,6 +55,21 @@ exercise articulated bodies, contact observations, and terrain rays.
     few cm/s, so they need higher limits than the defaults.
 
   Microstep batches refuse worlds that use sleeping, halving or pending commands.
+- A scene with more than 256 bodies, 128 joint slots or 16,384 eligible collider
+  pairs takes the large-graph path, up to 65,536 bodies, 32,768 joint slots and
+  131,072 colliders. A bounding-volume tree on the device then finds the
+  pairs in every step. `RobotScene::pair_capacity` reserves room for them, and
+  `pair_usage` tells how much was needed. A step that finds more pairs is
+  rejected. Smaller scenes keep the faster fixed schedule. Microstep
+  batches return `DeviceLimits` on a large world, and averaged contacts
+  cost one readback per step.
+- `LiveWorld` wraps a `RobotWorld` whose parts change between steps. Insert and
+  remove bodies, colliders, joints and constraints, or change collision filters,
+  groups and separated pairs. Handles such as `BodyId` stay valid across edits
+  and never refer to a later part in the same slot. Edits apply together at the
+  next step or snapshot. They build the world anew on the device and carry over
+  motion, contact and joint multipliers, soil, fractures, drives and
+  scheduled commands. `resume` continues a rejected world.
 - `RobotWorld::advance` queues a batch of fixed intervals with resident body,
   joint, and contact data. Use `set_motor` for position control,
   `set_joint_effort` for Hexapod-style torque commands, and `set_wrench` for
@@ -131,10 +148,14 @@ capsule and convex toe geometry, deformable terrain, and terrain rays extend
 the original solver.
   Accepted poses, manifold history, and reports share the interval acceptance gate.
 
-This port uses Fidgets' small-graph schedule for up to 256 bodies and 64 colors.
+Small worlds use Fidgets' small-graph schedule for up to 256 bodies and 64 colors.
 An exhausted color budget rejects the complete step. Topology filters and a GPU
-bounding-sphere cull precede the narrow phase. Revolute duals start cold each
-interval unless a scene enables warm starting. The larger graph path, device BVH, other material solvers, and
+bounding-sphere cull precede the narrow phase. Larger worlds sort collider
+centers along a Morton curve, fit a four-way tree of bounds over them and match
+the pairs found with the accepted ones to keep contact history. The solver
+runs eight parallel colors, then solves the bodies that found none in
+sequence. Revolute duals start cold each
+interval unless a scene enables warm starting. The other material solvers and
 cross-domain coupling remain to be ported. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the

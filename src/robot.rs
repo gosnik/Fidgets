@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     mem::size_of,
     sync::{Arc, OnceLock},
 };
@@ -10,6 +10,7 @@ use wgpu::{util::DeviceExt, BufferUsages as Usage};
 
 use crate::{
     gpu::{readback, rigid_shader},
+    large::{self, Filter, LargeGraph, LargeInputs, LargePipelines},
     robot_constraint::{Constraint, ConstraintSettings, ConstraintState},
     robot_hull::CookedHull,
     robot_interval::{
@@ -19,6 +20,9 @@ use crate::{
     world::{lane, valid_wrench, xyz, BodyRecord},
     Body, Error, GpuContext, GpuWorld, Settings, Snapshot, WorldStatus,
 };
+
+#[path = "robot_transfer.rs"]
+pub(crate) mod transfer;
 
 pub(crate) const NONE: u32 = u32::MAX;
 const WORKGROUP_SIZE: u32 = 64;
@@ -48,9 +52,12 @@ const PREPARE: &str = rigid_shader!(
     include_str!("robot_soil_data.wgsl"),
     include_str!("robot_soil.wgsl"),
     include_str!("robot_contact.wgsl"),
+    include_str!("robot_scratch.wgsl"),
     include_str!("robot_manifold.wgsl"),
     include_str!("robot_convex.wgsl"),
     include_str!("robot_prepare_pairs.wgsl"),
+    include_str!("robot_reach.wgsl"),
+    include_str!("robot_prepare_fixed.wgsl"),
     include_str!("robot_prepare.wgsl"),
 );
 const PREPARE_TERRAIN: &str = rigid_shader!(
@@ -59,16 +66,20 @@ const PREPARE_TERRAIN: &str = rigid_shader!(
     include_str!("robot_soil.wgsl"),
     include_str!("robot_heightfield.wgsl"),
     include_str!("robot_contact.wgsl"),
+    include_str!("robot_scratch.wgsl"),
     include_str!("robot_manifold.wgsl"),
     include_str!("robot_convex.wgsl"),
     include_str!("robot_height_manifold.wgsl"),
     include_str!("robot_prepare_terrain.wgsl"),
+    include_str!("robot_reach.wgsl"),
+    include_str!("robot_prepare_fixed.wgsl"),
     include_str!("robot_prepare.wgsl"),
 );
 const COLOR: &str = rigid_shader!(
     "const ROBOT_COLOR_BODY_CAPACITY: u32 = 256u;",
     include_str!("robot_collision.wgsl"),
     include_str!("robot_contact.wgsl"),
+    include_str!("robot_scratch.wgsl"),
     include_str!("robot_schedule.wgsl"),
 );
 macro_rules! robot_solve_shader {
@@ -78,9 +89,11 @@ macro_rules! robot_solve_shader {
             $($schedule,)?
             include_str!("robot_collision.wgsl"),
             include_str!("robot_contact.wgsl"),
+            include_str!("robot_scratch.wgsl"),
             include_str!("robot_primal.wgsl"),
             include_str!("robot_joint.wgsl"),
             include_str!("robot_constraint.wgsl"),
+            include_str!("robot_rows.wgsl"),
             include_str!("robot_solve.wgsl"),
             include_str!("robot_feedback.wgsl"),
         )
@@ -513,6 +526,8 @@ pub struct RobotGpuContext {
     extended: Arc<OnceLock<ExtendedPipelines>>,
     // Compiled for the first world with commands, retries or sleeping.
     interval: Arc<OnceLock<IntervalPipelines>>,
+    // Compiled for the first world beyond the small-graph limits.
+    large: Arc<OnceLock<LargePipelines>>,
 }
 
 struct ExtendedPipelines {
@@ -666,7 +681,13 @@ impl RobotGpuContext {
             pipeline_layout,
             extended: Arc::default(),
             interval: Arc::default(),
+            large: Arc::default(),
         })
+    }
+
+    fn large(&self) -> &LargePipelines {
+        self.large
+            .get_or_init(|| LargePipelines::new(&self.base.device, &self.state_layout, &self.layout))
     }
 
     fn extended(&self) -> &ExtendedPipelines {
@@ -733,6 +754,20 @@ pub struct RobotScene<'a> {
     /// Let resting groups of bodies fall asleep. An impulse, a new contact or
     /// joint, a moving support and any setter of the world wake them.
     pub sleeping: Option<Sleeping>,
+    /// Collider pairs whose bounds may overlap at once in a world beyond the
+    /// small-graph limits. Zero reserves 16 per dynamic collider. An interval
+    /// that finds more is rejected, and `pair_usage` reports the need.
+    pub pair_capacity: usize,
+}
+
+/// Pairs found by the device broad phase of a large world.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PairUsage {
+    /// Pairs in the last accepted interval.
+    pub active: usize,
+    /// The most pairs that any interval needed since creation or reset.
+    pub peak: usize,
+    pub capacity: usize,
 }
 
 struct MicrostepPass {
@@ -785,6 +820,8 @@ pub struct RobotWorld {
     collider_buffer: wgpu::Buffer,
     scratch: wgpu::Buffer,
     pair_count: u32,
+    /// Colliders of every pair of a small graph.
+    pairs: Vec<[u32; 2]>,
     contact_slots: u32,
     terrain_pairs: bool,
     body_count: usize,
@@ -796,6 +833,9 @@ pub struct RobotWorld {
     max_step_halvings: u32,
     sleeping: Option<Sleeping>,
     interval: Option<Box<Interval>>,
+    large: Option<Box<LargeGraph>>,
+    // Contact pairs that the next large snapshot copies without asking first.
+    large_report_pairs: usize,
     microstep_joint_upload: Vec<JointRecord>,
     microstep_wrench_upload: Vec<[f32; 4]>,
     submitted_steps: u32,
@@ -842,6 +882,7 @@ impl RobotWorld {
             damping,
             max_step_halvings,
             sleeping,
+            pair_capacity: _,
         } = scene;
         constraint_settings.validate()?;
         let extended = !constraints.is_empty()
@@ -876,11 +917,6 @@ impl RobotWorld {
             }
         }
         let device = &context.base.device;
-        if bodies.len() > MAX_GRAPH_BODIES {
-            return Err(Error::InvalidInput(
-                "robot worlds support at most 256 bodies",
-            ));
-        }
         let hulls = colliders
             .iter()
             .enumerate()
@@ -902,17 +938,6 @@ impl RobotWorld {
             },
         )?;
         check_storage(device, shape_records, size_of::<ColliderRecord>(), false)?;
-        if joints.len() > MAX_JOINT_COUNT {
-            return Err(Error::InvalidInput(
-                "robot worlds support at most 128 revolute joints",
-            ));
-        }
-        let constraint_offset = joints.len().max(1);
-        if !constraints.is_empty() && constraint_offset + constraints.len() > MAX_JOINT_COUNT {
-            return Err(Error::InvalidInput(
-                "robot worlds support at most 128 joint slots; constraints follow the revolute joints from slot one",
-            ));
-        }
         let mut shapes = vec![ColliderRecord::zeroed(); colliders.len() + 1];
         shapes.reserve_exact(shape_records - shapes.len());
         shapes[0].ids[0] = colliders.len() as u32;
@@ -951,16 +976,25 @@ impl RobotWorld {
                 pack_joint(*joint, bodies.len()).ok_or(Error::InvalidJoint(index))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut pair_records = collision_pairs(
-            colliders,
-            &hulls,
-            bodies.len(),
-            joints,
-            constraints,
-            collision_groups,
-            disabled_body_pairs,
-        )?;
+        let slot_count = joints.len().max(1) + constraints.len();
+        // Small graphs list their pairs here. Others leave that to the device.
+        let small_pairs = if bodies.len() > MAX_GRAPH_BODIES || slot_count > MAX_JOINT_COUNT {
+            None
+        } else {
+            collision_pairs(
+                colliders,
+                &hulls,
+                bodies.len(),
+                joints,
+                constraints,
+                collision_groups,
+                disabled_body_pairs,
+            )?
+        };
+        let is_large = small_pairs.is_none();
+        let mut pair_records = small_pairs.unwrap_or_default();
         let pair_count = pair_records.len() as u32;
+        let pairs: Vec<_> = pair_records.iter().map(|pair| [pair.ids[0], pair.ids[1]]).collect();
         let terrain_pairs = pair_records.iter().any(|pair| {
             pair.ids[..2].iter().any(|&id| {
                 matches!(
@@ -969,8 +1003,11 @@ impl RobotWorld {
                 )
             })
         });
-        let scratch_records =
-            graph_scratch(bodies.len(), &pair_records, colliders, joints, constraints);
+        let scratch_records = if is_large {
+            Vec::new()
+        } else {
+            graph_scratch(bodies.len(), &pair_records, colliders, joints, constraints)
+        };
         if joint_records.is_empty() {
             joint_records.push(EMPTY_JOINT);
         }
@@ -982,6 +1019,13 @@ impl RobotWorld {
                     .ok_or(Error::InvalidConstraint(index))?,
             );
         }
+        let mut base = GpuWorld::new(&context.base, settings, bodies, &[])?;
+        let large = is_large
+            .then(|| {
+                let inputs = large_inputs(scene, &hulls, slot_count, extended)?;
+                LargeGraph::new(device, context.large(), &base.status, inputs)
+            })
+            .transpose()?;
         if pair_records.is_empty() {
             pair_records.push(ContactRecord {
                 ids: [NONE; 4],
@@ -989,8 +1033,14 @@ impl RobotWorld {
             });
         }
         check_storage(device, joint_records.len(), size_of::<JointRecord>(), false)?;
-        let contact_slots = pair_records.len() * MANIFOLD_CAPACITY;
-        let history_bytes = check_storage(device, contact_slots + 1, CONTACT_BYTES, true)?;
+        let contact_slots = large
+            .as_ref()
+            .map_or(pair_records.len() * MANIFOLD_CAPACITY, |(graph, _)| {
+                graph.contact_slots()
+            });
+        // A large graph keeps its report header in the scratch buffer.
+        let history_records = contact_slots + usize::from(!is_large);
+        let history_bytes = check_storage(device, history_records, CONTACT_BYTES, true)?;
         let compact_bytes = check_storage(
             device,
             contact_slots + 2 + COMPACT_CONTACT_CAPACITY,
@@ -999,7 +1049,8 @@ impl RobotWorld {
         );
         // Small worlds already have a short report. Large worlds near the
         // device's buffer limit can keep using the original full snapshot.
-        let compact_feedback = contact_slots > COMPACT_CONTACT_CAPACITY && compact_bytes.is_ok();
+        let compact_feedback =
+            !is_large && contact_slots > COMPACT_CONTACT_CAPACITY && compact_bytes.is_ok();
         let normal_records = if compact_feedback {
             contact_slots + 2 + COMPACT_CONTACT_CAPACITY
         } else {
@@ -1012,7 +1063,7 @@ impl RobotWorld {
             CONTACT_BYTES,
             true,
         );
-        let averaged_contacts = aggregate_bytes.is_ok();
+        let averaged_contacts = !is_large && aggregate_bytes.is_ok();
         let observation_bytes = if compact_feedback {
             if averaged_contacts {
                 aggregate_bytes?
@@ -1028,14 +1079,14 @@ impl RobotWorld {
             shapes[0].ids[1] = aggregate_offset;
         }
         check_storage(device, scratch_records.len(), size_of::<u32>(), false)?;
-        let mut base = GpuWorld::new(&context.base, settings, bodies, &[])?;
         if !kinematic.is_empty() {
             base.set_kinematic(kinematic, bodies)?;
         }
         if damping != 0.0 {
             base.set_field(settings.gravity, damping)?;
         }
-        let staging_bytes = base.snapshot_bytes() + history_bytes;
+        // Large worlds read back only the contacts in use.
+        let staging_bytes = base.snapshot_bytes() + if is_large { 0 } else { history_bytes };
         if staging_bytes > device.limits().max_buffer_size {
             return Err(Error::DeviceLimits);
         }
@@ -1043,7 +1094,7 @@ impl RobotWorld {
             device,
             "Fidgets colliders",
             &shapes,
-            Usage::STORAGE | Usage::COPY_DST,
+            Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
         let joint_buffer = upload(
             device,
@@ -1063,16 +1114,16 @@ impl RobotWorld {
             (MICROSTEP_FRAMES * bodies.len().max(1) * 2 * size_of::<[f32; 4]>()) as u64,
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
         );
-        let contact_records: Vec<_> = pair_records
-            .iter()
-            .flat_map(|pair| [*pair; MANIFOLD_CAPACITY])
-            .collect();
-        let pair_buffer = upload(
-            device,
-            "Fidgets trial contact pairs",
-            &contact_records,
-            Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
-        );
+        let pair_usage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
+        let pair_buffer = if is_large {
+            allocate(device, "Fidgets trial contacts", history_bytes, pair_usage)
+        } else {
+            let contact_records: Vec<_> = pair_records
+                .iter()
+                .flat_map(|pair| [*pair; MANIFOLD_CAPACITY])
+                .collect();
+            upload(device, "Fidgets trial contact pairs", &contact_records, pair_usage)
+        };
         let observation_buffer = allocate(
             device,
             "Fidgets accepted contacts",
@@ -1142,12 +1193,21 @@ impl RobotWorld {
                 });
                 MicrostepPass { phases, history }
             });
-        let scratch = upload(
-            device,
-            "Fidgets inertial targets and constraint graph",
-            &scratch_records,
-            Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
-        );
+        let (large, scratch) = match large {
+            Some((graph, scratch)) => {
+                graph.reset(&context.base.queue, &scratch);
+                (Some(Box::new(graph)), scratch)
+            }
+            None => {
+                let scratch = upload(
+                    device,
+                    "Fidgets inertial targets and constraint graph",
+                    &scratch_records,
+                    Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+                );
+                (None, scratch)
+            }
+        };
         let state_bindings = bind_slots(
             device,
             &context.state_layout,
@@ -1202,6 +1262,7 @@ impl RobotWorld {
             collider_buffer,
             scratch,
             pair_count,
+            pairs,
             contact_slots: contact_slots as u32,
             terrain_pairs,
             body_count: bodies.len(),
@@ -1220,6 +1281,8 @@ impl RobotWorld {
             max_step_halvings,
             sleeping,
             interval: None,
+            large,
+            large_report_pairs: 0,
             microstep_joint_upload: Vec::new(),
             microstep_wrench_upload: Vec::new(),
             submitted_steps: 0,
@@ -1263,12 +1326,18 @@ impl RobotWorld {
                         0
                     },
                     history_records: if self.extended { slots } else { 0 },
-                    history_word: HISTORY_WORD,
-                    dirty_word: COLOR_CACHE_DIRTY_WORD - 2,
+                    history_word: self.history_word(),
+                    dirty_word: self.large.as_ref().map_or(COLOR_CACHE_DIRTY_WORD - 2, |large| {
+                        4 * large.schedule_lane() as usize
+                    }),
+                    pair_lanes: self
+                        .large
+                        .as_ref()
+                        .map(|large| (large.schedule_lane() + 1, large.accepted_lanes())),
                     body_count: self.body_count as u32,
                     joint_count: slots,
                     first_constraint: self.joints.len().max(1) as u32,
-                    edge_count: slots + self.pair_count,
+                    edge_count: slots + self.contact_slots / MANIFOLD_CAPACITY as u32,
                 },
             )?;
             self.interval = Some(Box::new(interval));
@@ -1451,7 +1520,9 @@ impl RobotWorld {
             (Some(pipelines), false) => &pipelines.publish,
             (Some(pipelines), true) => &pipelines.publish_aggregate,
         };
-        let local_solve = self.body_count <= LOCAL_SOLVE_LIMIT && slots <= LOCAL_SOLVE_LIMIT;
+        let large = self.large.as_deref();
+        let local_solve =
+            large.is_none() && self.body_count <= LOCAL_SOLVE_LIMIT && slots <= LOCAL_SOLVE_LIMIT;
         let solve = match (extended, local_solve) {
             (None, true) => &context.solve_local,
             (None, false) => &context.solve,
@@ -1459,6 +1530,10 @@ impl RobotWorld {
             (Some(pipelines), false) => &pipelines.solve,
         };
         let solve_step = |pass: &mut wgpu::ComputePass<'_>, state: &wgpu::BindGroup, activity: &[&Stage]| {
+            if let Some(large) = large {
+                large.solve(pass, [state, bindings], activity);
+                return;
+            }
             pass.set_pipeline(prepare);
             pass.set_bind_group(0, state, &[]);
             pass.set_bind_group(1, bindings, &[]);
@@ -1486,6 +1561,10 @@ impl RobotWorld {
             }
         };
         let publish_step = |pass: &mut wgpu::ComputePass<'_>, state: &wgpu::BindGroup| {
+            if let Some(large) = large {
+                large.publish(pass, [state, bindings]);
+                return;
+            }
             pass.set_pipeline(publish);
             pass.set_bind_group(0, state, &[]);
             pass.set_bind_group(1, bindings, &[]);
@@ -1584,6 +1663,10 @@ impl RobotWorld {
         self.submitted_steps = submitted_steps;
     }
 
+    fn history_word(&self) -> usize {
+        if self.large.is_some() { large::HISTORY_WORD } else { HISTORY_WORD }
+    }
+
     // Joint records, with a placeholder where constraints follow no joints.
     fn joint_slots(&self) -> usize {
         self.joints.len().max(1) + self.constraint_count
@@ -1604,7 +1687,7 @@ impl RobotWorld {
             Usage::MAP_READ | Usage::COPY_DST,
         );
         let mut commands = self.base.encoder();
-        let offset = (HISTORY_WORD + first * HISTORY_WORDS) * size_of::<u32>();
+        let offset = (self.history_word() + first * HISTORY_WORDS) * size_of::<u32>();
         commands.copy_buffer_to_buffer(&self.scratch, offset as u64, &staging, 0, size);
         readback(&self.context.base, commands, &staging, size, |bytes| {
             records::<HistoryRecord, { size_of::<HistoryRecord>() }>(bytes)
@@ -1738,12 +1821,16 @@ impl RobotWorld {
     pub fn reset(&mut self, bodies: &[Body]) -> Result<(), Error> {
         self.cancel_microstep_batch();
         self.base.reset(bodies)?;
-        self.context.base.queue.write_buffer(
-            &self.scratch,
-            (COLOR_CACHE_DIRTY_WORD * size_of::<u32>()) as u64,
-            bytemuck::bytes_of(&[1u32, 1]),
-        );
-        if self.extended {
+        if let Some(large) = &self.large {
+            large.reset(&self.context.base.queue, &self.scratch);
+        } else {
+            self.context.base.queue.write_buffer(
+                &self.scratch,
+                (COLOR_CACHE_DIRTY_WORD * size_of::<u32>()) as u64,
+                bytemuck::bytes_of(&[1u32, 1]),
+            );
+        }
+        if self.extended && self.large.is_none() {
             self.context.base.queue.write_buffer(
                 &self.scratch,
                 (HISTORY_WORD * size_of::<u32>()) as u64,
@@ -1754,7 +1841,9 @@ impl RobotWorld {
             interval.reset(&self.context.base.queue);
         }
         let mut commands = self.base.encoder();
-        commands.clear_buffer(&self.observation_buffer, 0, None);
+        if self.large.is_none() {
+            commands.clear_buffer(&self.observation_buffer, 0, None);
+        }
         self.context.base.queue.submit([commands.finish()]);
         let anchor = 0.0f32;
         let offset = std::mem::offset_of!(JointRecord, limits) + 3 * size_of::<f32>();
@@ -1778,6 +1867,9 @@ impl RobotWorld {
         }
         let mut commands = self.base.encoder();
         self.encode_advance(&mut commands, steps, self.compact_feedback, false)?;
+        if self.large.is_some() {
+            return self.large_snapshot(commands);
+        }
         if !self.compact_feedback {
             return self.full_snapshot(commands);
         }
@@ -1829,6 +1921,9 @@ impl RobotWorld {
     ) -> Result<RobotSnapshot, Error> {
         if steps == 0 {
             return self.snapshot();
+        }
+        if self.large.is_some() {
+            return self.averaged_large_contacts(steps);
         }
         if !self.averaged_contacts {
             return Err(Error::DeviceLimits);
@@ -2256,6 +2351,37 @@ impl RobotWorld {
         }
     }
 
+    /// Pairs move between slots in a large world, so its report is averaged
+    /// here from one snapshot per step.
+    fn averaged_large_contacts(&mut self, steps: u32) -> Result<RobotSnapshot, Error> {
+        let dt = self.base.settings().dt;
+        let mut merged = BTreeMap::<([usize; 2], u32), ContactSample>::new();
+        let mut accepted = 0;
+        loop {
+            let snapshot = self.advance_and_snapshot(1)?;
+            if snapshot.state.status == WorldStatus::Ready {
+                accepted += 1;
+                for mut contact in snapshot.contacts {
+                    contact.normal_impulse = contact.normal_force * dt;
+                    let key = (contact.colliders, contact.manifold_point);
+                    if let Some(previous) = merged.insert(key, contact) {
+                        let latest = merged.get_mut(&key).expect("just inserted");
+                        latest.normal_impulse += previous.normal_impulse;
+                        latest.generation_separation =
+                            latest.generation_separation.min(previous.generation_separation);
+                    }
+                }
+            }
+            if accepted == steps || snapshot.state.status == WorldStatus::Rejected {
+                let mut contacts: Vec<_> = merged.into_values().collect();
+                for contact in &mut contacts {
+                    contact.normal_force = contact.normal_impulse / (accepted.max(1) as f32 * dt);
+                }
+                return Ok(RobotSnapshot { contacts, ..snapshot });
+            }
+        }
+    }
+
     fn averaged_snapshot(&self, commands: wgpu::CommandEncoder) -> Result<RobotSnapshot, Error> {
         let point_bytes = self.contact_slots as usize * CONTACT_BYTES;
         let extra = Some((
@@ -2343,7 +2469,81 @@ impl RobotWorld {
     /// Read body state, accepted contacts, and joint angle/rate together.
     pub fn snapshot(&mut self) -> Result<RobotSnapshot, Error> {
         self.require_closed_microstep_batch()?;
+        if self.large.is_some() {
+            return self.large_snapshot(self.base.encoder());
+        }
         self.full_snapshot(self.base.encoder())
+    }
+
+    /// Copy the state and as many contacts as the last report held, and ask
+    /// again only when there are more.
+    fn large_snapshot(&mut self, mut commands: wgpu::CommandEncoder) -> Result<RobotSnapshot, Error> {
+        let large = self.large.as_ref().expect("only large worlds use this report");
+        let pair_bytes = MANIFOLD_CAPACITY * CONTACT_BYTES;
+        let [header, schedule] = large.report_offsets();
+        let guess = (self.large_report_pairs * 5 / 4 + 64).min(large.pair_capacity);
+        let state_bytes = self.base.snapshot_bytes();
+        let device = &self.context.base.device;
+        let usage = Usage::MAP_READ | Usage::COPY_DST;
+        let extra = 32 + (guess * pair_bytes) as u64;
+        let staging = allocate(device, "Fidgets large snapshot", state_bytes + extra, usage);
+        // Contacts go first in the copy order, behind the reserved header.
+        commands.copy_buffer_to_buffer(&self.scratch, header, &staging, state_bytes, 16);
+        commands.copy_buffer_to_buffer(&self.scratch, schedule + 16, &staging, state_bytes + 16, 16);
+        commands.copy_buffer_to_buffer(
+            &self.observation_buffer,
+            0,
+            &staging,
+            state_bytes + 32,
+            extra - 32,
+        );
+        let (state, [pairs, colors, rounds, _], mut contacts) =
+            self.base.read_state(commands, &staging, extra, |state, bytes| {
+                let header = bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[..16]);
+                let used = (header[0] as usize).min(guess) * pair_bytes;
+                (state, header, touching_contacts(&bytes[32..32 + used]))
+            })?;
+        let pairs = pairs as usize;
+        if pairs > guess {
+            let size = ((pairs - guess) * pair_bytes) as u64;
+            let staging = allocate(device, "Fidgets further contacts", size, usage);
+            let mut commands = self.base.encoder();
+            let offset = (guess * pair_bytes) as u64;
+            commands.copy_buffer_to_buffer(&self.observation_buffer, offset, &staging, 0, size);
+            contacts.extend(readback(&self.context.base, commands, &staging, size, touching_contacts)?);
+        }
+        self.large_report_pairs = pairs;
+        // The broad phase lists pairs in tree order.
+        contacts.sort_unstable_by_key(|contact| [contact.ids[0], contact.ids[1], contact.ids[3]]);
+        let schedule = RobotSchedule { colors, assignment_rounds: rounds };
+        Ok(self.unpack_snapshot(state, contacts.into_iter(), schedule))
+    }
+
+    /// Read how full the pair storage of a large world is. Small worlds list
+    /// their pairs in advance and return `None`.
+    pub fn pair_usage(&mut self) -> Result<Option<PairUsage>, Error> {
+        self.require_closed_microstep_batch()?;
+        let Some(large) = &self.large else {
+            return Ok(None);
+        };
+        let staging = allocate(
+            &self.context.base.device,
+            "Fidgets pair usage",
+            48,
+            Usage::MAP_READ | Usage::COPY_DST,
+        );
+        let [header, schedule] = large.report_offsets();
+        let mut commands = self.base.encoder();
+        commands.copy_buffer_to_buffer(&self.scratch, header, &staging, 0, 16);
+        commands.copy_buffer_to_buffer(&self.scratch, schedule, &staging, 16, 32);
+        let words = readback(&self.context.base, commands, &staging, 48, |bytes| {
+            bytemuck::pod_read_unaligned::<[u32; 12]>(bytes)
+        })?;
+        Ok(Some(PairUsage {
+            active: words[0] as usize,
+            peak: words[9] as usize,
+            capacity: large.pair_capacity,
+        }))
     }
 
     fn full_snapshot(&self, commands: wgpu::CommandEncoder) -> Result<RobotSnapshot, Error> {
@@ -2359,13 +2559,9 @@ impl RobotWorld {
                 let (points, counters) = bytes.split_at(point_bytes);
                 let [colors, assignment_rounds, _, _] =
                     bytemuck::pod_read_unaligned::<ContactRecord>(counters).ids;
-                let contacts = records::<ContactRecord, CONTACT_BYTES>(points).filter(|contact| {
-                    contact.ids[2] != 0
-                        && (contact.normal_force[3] > 0.0 || contact.point_gap[3] <= 0.0)
-                });
                 self.unpack_snapshot(
                     state,
-                    contacts,
+                    touching_contacts(points).into_iter(),
                     RobotSchedule {
                         colors,
                         assignment_rounds,
@@ -2905,6 +3101,24 @@ fn pack_joint_feedback(
     Some(record)
 }
 
+/// Whether a world accepts this collider when its body, if any, is body zero.
+pub(crate) fn check_collider(collider: &Collider) -> bool {
+    let hull = match &collider.shape {
+        ColliderShape::ConvexHull { points } => match CookedHull::build(points) {
+            Some(hull) => Some(hull),
+            None => return false,
+        },
+        _ => None,
+    };
+    pack_collider(collider, 1, 0, hull.as_ref()).is_some()
+        && collider.terrain_map.as_ref().is_none_or(|map| pack_terrain_map(map).is_some())
+}
+
+/// Whether a world accepts this joint between bodies zero and one.
+pub(crate) fn check_joint(joint: RevoluteJoint) -> bool {
+    pack_joint(joint, 2).is_some()
+}
+
 fn pack_joint(joint: RevoluteJoint, body_count: usize) -> Option<JointRecord> {
     let [a, b] = joint.bodies;
     let axis_a = unit(joint.axes[0])?;
@@ -3021,6 +3235,132 @@ pub(crate) fn optional_body(body: Option<usize>, body_count: usize) -> Option<u3
     }
 }
 
+fn touching_contacts(bytes: &[u8]) -> Vec<ContactRecord> {
+    records::<ContactRecord, CONTACT_BYTES>(bytes)
+        .filter(|contact| {
+            contact.ids[2] != 0 && (contact.normal_force[3] > 0.0 || contact.point_gap[3] <= 0.0)
+        })
+        .collect()
+}
+
+/// Describe the scene to the device broad phase.
+fn large_inputs(
+    scene: &RobotScene<'_>,
+    hulls: &[Option<CookedHull>],
+    joint_slots: usize,
+    extended: bool,
+) -> Result<LargeInputs, Error> {
+    let bodies = scene.bodies;
+    let dynamic = |collider: &Collider| {
+        collider.body.is_some_and(|body| bodies[body].inverse_mass > 0.0)
+    };
+    let mut globals = Vec::new();
+    let mut terrain = false;
+    let mut extent = [Vec3::INFINITY, Vec3::NEG_INFINITY];
+    for (index, collider) in scene.colliders.iter().enumerate() {
+        let is_field = matches!(collider.shape, ColliderShape::HeightField { .. });
+        terrain |= is_field;
+        if is_field || matches!(collider.shape, ColliderShape::HalfSpace) {
+            globals.push(index as u32);
+            continue;
+        }
+        let center = collider.body.map_or(Vec3::ZERO, |body| bodies[body].position.into())
+            + Vec3::from(collider.center);
+        extent = [extent[0].min(center), extent[1].max(center)];
+    }
+    for (terrain_index, field) in scene.colliders.iter().enumerate() {
+        if !matches!(field.shape, ColliderShape::HeightField { .. }) {
+            continue;
+        }
+        for (index, collider) in scene.colliders.iter().enumerate().filter(|(_, c)| dynamic(c)) {
+            if height_footprint_exceeds_window(&collider.shape, &field.shape, hulls[index].as_ref()) {
+                return Err(Error::HeightFieldFootprint { collider: index, terrain: terrain_index });
+            }
+        }
+    }
+    if !(extent[0].is_finite() && extent[1].is_finite()) {
+        extent = [Vec3::ZERO; 2];
+    }
+    let mut joint_arcs = vec![Vec::new(); bodies.len()];
+    let mut add_arcs = |slot: usize, endpoints: [Option<usize>; 2]| {
+        for side in 0..2 {
+            if let Some(arcs) = endpoints[side].and_then(|body| joint_arcs.get_mut(body)) {
+                let neighbor = endpoints[1 - side].map_or(NONE, |body| body as u32);
+                arcs.push([JOINT_ARC | slot as u32, neighbor]);
+            }
+        }
+    };
+    let excluded = excluded_bodies(
+        bodies.len(),
+        scene.joints,
+        scene.constraints,
+        scene.disabled_body_pairs,
+    )?;
+    for (slot, joint) in scene.joints.iter().enumerate() {
+        add_arcs(slot, joint.bodies.map(Some));
+    }
+    for (index, constraint) in scene.constraints.iter().enumerate() {
+        add_arcs(scene.joints.len().max(1) + index, constraint.endpoints());
+    }
+    let mut exclusions: Vec<_> = excluded.into_iter().map(|pair| pair.map(|id| id as u32)).collect();
+    exclusions.sort_unstable();
+    let filters = scene
+        .colliders
+        .iter()
+        .enumerate()
+        .map(|(index, collider)| Filter {
+            membership: collider.membership,
+            mask: collider.collision_mask,
+            group: scene.collision_groups.get(index).copied().unwrap_or(0),
+        })
+        .collect();
+    Ok(LargeInputs {
+        body_count: bodies.len(),
+        joint_slots,
+        filters,
+        globals,
+        terrain,
+        joint_arcs,
+        exclusions,
+        extent: extent.map(|corner| corner.to_array()),
+        pair_capacity: match scene.pair_capacity {
+            0 => LargeGraph::automatic_capacity(scene.colliders.iter().filter(|c| dynamic(c)).count()),
+            capacity => capacity,
+        },
+        iterations: scene.settings.iterations,
+        extended,
+    })
+}
+
+/// Body pairs that never collide.
+fn excluded_bodies(
+    body_count: usize,
+    joints: &[RevoluteJoint],
+    constraints: &[Constraint],
+    disabled: &[[usize; 2]],
+) -> Result<HashSet<[usize; 2]>, Error> {
+    let mut excluded = HashSet::with_capacity(disabled.len() + joints.len());
+    for constraint in constraints {
+        // The device filters pairs with an intact breakable joint.
+        if let ([Some(a), Some(b)], false) = (constraint.endpoints(), constraint.can_break()) {
+            excluded.insert([a.min(b), a.max(b)]);
+        }
+    }
+    for joint in joints {
+        let [a, b] = joint.bodies;
+        excluded.insert([a.min(b), a.max(b)]);
+    }
+    for &[a, b] in disabled {
+        if a == b || a >= body_count || b >= body_count {
+            return Err(Error::InvalidInput(
+                "disabled collision pairs require two distinct body indices",
+            ));
+        }
+        excluded.insert([a.min(b), a.max(b)]);
+    }
+    Ok(excluded)
+}
+
 fn allows_collision(a: &Collider, b: &Collider, [left, right]: [i32; 2]) -> bool {
     if left != 0 && left == right {
         return left > 0;
@@ -3041,6 +3381,7 @@ fn valid_damping(damping: f32) -> bool {
     (0.0..=1.0e6).contains(&damping)
 }
 
+/// List every eligible pair, or `None` past the small-graph limit.
 fn collision_pairs(
     colliders: &[Collider],
     hulls: &[Option<CookedHull>],
@@ -3049,26 +3390,8 @@ fn collision_pairs(
     constraints: &[Constraint],
     groups: &[i32],
     disabled: &[[usize; 2]],
-) -> Result<Vec<ContactRecord>, Error> {
-    let mut excluded = HashSet::with_capacity(disabled.len() + joints.len());
-    for constraint in constraints {
-        // The device filters pairs with an intact breakable joint.
-        if let ([Some(a), Some(b)], false) = (constraint.endpoints(), constraint.can_break()) {
-            excluded.insert([a.min(b), a.max(b)]);
-        }
-    }
-    for joint in joints {
-        let [a, b] = joint.bodies;
-        excluded.insert([a.min(b), a.max(b)]);
-    }
-    for &[a, b] in disabled {
-        if a == b || a >= body_count || b >= body_count {
-            return Err(Error::InvalidInput(
-                "disabled collision pairs require two distinct body indices",
-            ));
-        }
-        excluded.insert([a.min(b), a.max(b)]);
-    }
+) -> Result<Option<Vec<ContactRecord>>, Error> {
+    let excluded = excluded_bodies(body_count, joints, constraints, disabled)?;
     let mut pairs = Vec::new();
     for (a_index, a) in colliders
         .iter()
@@ -3094,9 +3417,7 @@ fn collision_pairs(
                 });
             }
             if pairs.len() == MAX_PAIR_COUNT {
-                return Err(Error::InvalidInput(
-                    "robot worlds support at most 16384 eligible collider pairs",
-                ));
+                return Ok(None);
             }
             let ids = [
                 a_index.min(b_index) as u32,
@@ -3111,7 +3432,7 @@ fn collision_pairs(
         }
     }
     pairs.sort_unstable_by_key(|pair| pair.ids);
-    Ok(pairs)
+    Ok(Some(pairs))
 }
 
 fn height_footprint_exceeds_window(

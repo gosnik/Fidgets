@@ -14,7 +14,7 @@ const SHADER: &str = rigid_shader!(include_str!("robot_interval.wgsl"));
 const WORKGROUP_SIZE: u32 = 64;
 const HISTORY_BYTES: usize = 80;
 const ACTIVITY_WORDS: usize = 8;
-const STATE_WORDS: usize = 24;
+const STATE_WORDS: usize = 28;
 const WAKE_WORD: usize = 7;
 const COUNTS_WORD: usize = 20;
 pub(crate) const REPORT_BYTES: u64 = 4 * STATE_WORDS as u64;
@@ -155,15 +155,26 @@ impl IntervalPipelines {
 
 pub(crate) struct Stage {
     pipeline: wgpu::ComputePipeline,
-    groups: [wgpu::BindGroup; 2],
+    groups: Vec<wgpu::BindGroup>,
     count: u32,
 }
 
 impl Stage {
+    /// One workgroup of a pipeline with a single bind group.
+    pub(crate) fn single(
+        device: &wgpu::Device,
+        pipeline: &wgpu::ComputePipeline,
+        slots: &[(u32, &wgpu::Buffer)],
+    ) -> Self {
+        let group = bind_slots(device, &pipeline.get_bind_group_layout(0), slots.iter().copied());
+        Self { pipeline: pipeline.clone(), groups: vec![group], count: 1 }
+    }
+
     pub(crate) fn run(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.groups[0], &[]);
-        pass.set_bind_group(1, &self.groups[1], &[]);
+        for (index, group) in (0..).zip(&self.groups) {
+            pass.set_bind_group(index, group, &[]);
+        }
         pass.dispatch_workgroups(self.count, 1, 1);
     }
 }
@@ -184,6 +195,9 @@ pub(crate) struct IntervalInputs<'a> {
     pub body_count: u32,
     pub joint_count: u32,
     pub first_constraint: u32,
+    /// Lanes of the trial pair count and of the accepted pair table, when the
+    /// world lists its pairs anew every step.
+    pub pair_lanes: Option<(u32, [u32; 2])>,
     pub edge_count: u32,
 }
 
@@ -218,7 +232,39 @@ pub(crate) struct Interval {
     first_apply: Stage,
 }
 
+/// The part of an [`Interval`] that outlives a rebuilt world.
+pub(crate) struct CarriedInterval {
+    pending: Vec<CommandRecord>,
+    report: Vec<u8>,
+}
+
 impl Interval {
+    pub(crate) fn carry(&self, report: &[u8]) -> CarriedInterval {
+        CarriedInterval { pending: self.pending.clone(), report: report.to_vec() }
+    }
+
+    /// Take over commands for surviving bodies and the last step report.
+    pub(crate) fn restore(
+        &mut self,
+        queue: &wgpu::Queue,
+        carried: &CarriedInterval,
+        bodies: &[Option<usize>],
+    ) {
+        self.pending = carried
+            .pending
+            .iter()
+            .filter_map(|command| {
+                let mut command = *command;
+                command.ids[1] = bodies[command.ids[1] as usize]? as u32;
+                Some(command)
+            })
+            .collect();
+        for words in [4..7, COUNTS_WORD..COUNTS_WORD + 3] {
+            let bytes = 4 * words.start..4 * words.end;
+            queue.write_buffer(&self.state, bytes.start as u64, &carried.report[bytes]);
+        }
+    }
+
     pub(crate) fn new(
         device: &wgpu::Device,
         pipelines: &IntervalPipelines,
@@ -245,7 +291,7 @@ impl Interval {
             inputs.body_count,
             inputs.joint_count,
             inputs.first_constraint,
-            0,
+            inputs.pair_lanes.map_or(u32::MAX, |lanes| lanes.0),
         ]);
         words[16..19].copy_from_slice(
             &[
@@ -260,7 +306,13 @@ impl Interval {
         } else {
             0
         };
-        let checkpoint_bytes = u64::from(bodies) * BODY_BYTES as u64
+        let table = match inputs.pair_lanes {
+            Some((_, table)) if halvings > 0 => table,
+            _ => [0; 2],
+        };
+        words[24..26].copy_from_slice(&table);
+        let checkpoint_bytes = u64::from(table[1]) * 16
+            + u64::from(bodies) * BODY_BYTES as u64
             + u64::from(contact_records) * CONTACT_BYTES as u64
             + u64::from(history_records) * HISTORY_BYTES as u64;
         let limits = device.limits();
@@ -311,7 +363,7 @@ impl Interval {
             };
             Stage {
                 pipeline: pipeline.clone(),
-                groups: [
+                groups: vec![
                     bind_slots(
                         device,
                         &pipeline.get_bind_group_layout(0),
@@ -327,7 +379,7 @@ impl Interval {
             }
         };
         let params = &base.params;
-        let copied = bodies.max(contact_records).max(history_records);
+        let copied = bodies.max(contact_records).max(history_records).max(table[1]);
         let edges = inputs.edge_count.max(bodies);
         let [reset, union, wake, apply] = &pipelines.activity;
         let substeps = (1..=halvings)

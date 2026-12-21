@@ -1,5 +1,4 @@
 // Capture the inertial targets and initialize all witnesses in each manifold.
-const CONTACT_MARGIN: f32 = 0.002;
 const CONTACT_WARM_START: f32 = 0.75;
 
 fn contact_inverse_mass(body: Body, arm: vec3<f32>, axis: vec3<f32>) -> f32 {
@@ -10,26 +9,17 @@ fn contact_inverse_mass(body: Body, arm: vec3<f32>, axis: vec3<f32>) -> f32 {
     return inverse_mass + dot(angular_axis, angular_response);
 }
 
-fn robot_bounding_radius(shape: RobotGeometry) -> f32 {
-    if (shape.kind == 0u || shape.kind == 4u) { return shape.radius + select(0.0, shape.half_length, shape.kind == 0u); }
-    return length(shape.extents);
-}
-
-fn motion_reach(body: Body, shape: RobotGeometry) -> f32 {
-    if (!moving_body(body)) { return 0.0; }
-    let arm = length(shape.center - body.position_radius.xyz) + robot_bounding_radius(shape);
-    return params.dt * (length(body.linear_velocity_inv_mass.xyz) + arm * length(body.angular_velocity.xyz));
-}
-
 fn empty_contact(pair: vec2<u32>, point: u32) -> RobotContactRecord {
     return RobotContactRecord(vec4<u32>(pair, 0u, point), vec4<f32>(0.0), vec4<f32>(0.0),
         vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
         vec4<u32>(0u), vec4<f32>(0.0, 0.0, CONTACT_UNCAPPED, 0.0));
 }
 
+const NO_CONTACT_HISTORY: u32 = 0xffffffffu;
 fn matching_contact(contact: RobotContactRecord, first: u32, used: u32) -> u32 {
     let normal = contact.normal_force.xyz;
     var nearest = ROBOT_MANIFOLD_CAPACITY;
+    if (first == NO_CONTACT_HISTORY) { return nearest; }
     var distance_squared = 2.0 * 0.03 * 0.03;
     for (var i = 0u; i < ROBOT_MANIFOLD_CAPACITY; i += 1u) {
         if ((used & (1u << i)) != 0u) { continue; }
@@ -96,7 +86,8 @@ fn robot_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     if (atomicLoad(&status.fault) != 0u) { return; }
     if (id.x < params.body_count) { robot_scratch.targets[id.x] = candidates[id.x]; }
     let first = id.x * ROBOT_MANIFOLD_CAPACITY;
-    if (first >= arrayLength(&robot_contacts)) { return; }
+    if (first >= contact_slot_count()) { return; }
+    let history_first = contact_history(id.x);
     let was_active = robot_contacts[first].ids.z != 0u;
     let pair = robot_contacts[first].ids.xy;
     var active_count = 0u;
@@ -108,7 +99,7 @@ fn robot_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         if (EXTENDED_WORLD && joined_bodies(ca.ids.x, cb.ids.x)) { return; }
         let a = robot_body(ca.ids.x, false);
         let b = robot_body(cb.ids.x, false);
-        if (EXTENDED_WORLD && was_active && sleeping_pair(a, b)) { return; }
+        if (EXTENDED_WORLD && sleeping_pair(a, b) && keep_contact(first, history_first)) { return; }
         if (a.linear_velocity_inv_mass.w + b.linear_velocity_inv_mass.w > 0.0) {
             var manifold = pair_geometry(ca, cb, a, b);
             let free_a = robot_body(ca.ids.x, true);
@@ -152,9 +143,9 @@ fn robot_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
                 var nearest = ROBOT_MANIFOLD_CAPACITY;
                 var history = empty_contact(pair, 0u);
                 if (geometry.gap <= CONTACT_MARGIN) {
-                    nearest = matching_contact(contact, first, used);
+                    nearest = matching_contact(contact, history_first, used);
                     if (nearest != ROBOT_MANIFOLD_CAPACITY) {
-                        history = robot_observations[first + nearest];
+                        history = robot_observations[history_first + nearest];
                         used |= 1u << nearest;
                     }
                 }

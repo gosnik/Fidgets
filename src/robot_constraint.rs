@@ -193,6 +193,18 @@ impl Constraint {
         }
     }
 
+    /// The same constraint between other bodies. Mounted springs and gears
+    /// need two of them.
+    pub(crate) fn attached(mut self, bodies: [Option<usize>; 2]) -> Option<Self> {
+        match &mut self {
+            Self::Point(joint) => joint.bodies = bodies,
+            Self::Spring(spring) => spring.bodies = bodies,
+            Self::Mounted(MountedSpring { bodies: ends, .. })
+            | Self::Gear(GearJoint { bodies: ends, .. }) => *ends = [bodies[0]?, bodies[1]?],
+        }
+        Some(self)
+    }
+
     pub(crate) fn can_break(&self) -> bool {
         matches!(self, Self::Point(joint) if joint.fracture != f32::INFINITY)
     }

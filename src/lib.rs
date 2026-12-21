@@ -2,6 +2,8 @@
 
 mod chain;
 mod gpu;
+mod large;
+mod live;
 mod robot;
 mod robot_constraint;
 mod robot_hull;
@@ -11,11 +13,12 @@ mod world;
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
 pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
+pub use live::{BodyId, ColliderId, ConstraintId, JointId, LiveWorld};
 pub use robot::{
-    Collider, ColliderShape, ContactSample, JointFeedbackDrive, JointState, PositionMotor, RayHit,
-    RayQuery, RevoluteJoint, RobotGpuContext, RobotMicrostep, RobotMicrostepState, RobotScene,
-    RobotSchedule, RobotSnapshot, RobotWorld, Soil, SoilContact, TerrainMaterial,
-    TerrainMaterialMap,
+    Collider, ColliderShape, ContactSample, JointFeedbackDrive, JointState, PairUsage,
+    PositionMotor, RayHit, RayQuery, RevoluteJoint, RobotGpuContext, RobotMicrostep,
+    RobotMicrostepState, RobotScene, RobotSchedule, RobotSnapshot, RobotWorld, Soil, SoilContact,
+    TerrainMaterial, TerrainMaterialMap,
 };
 pub use robot_constraint::{
     Constraint, ConstraintSettings, ConstraintState, DistanceSpring, GearJoint, MountedSpring,

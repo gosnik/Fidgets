@@ -24,9 +24,10 @@ struct IntervalState {
     dead: u32, base_steps: u32, restore: u32, level: u32,
     attempts: u32, restarts: u32, accepted_level: u32, wake: u32,
     contact_records: u32, history_records: u32, history_lane: u32, dirty_lane: u32,
-    body_count: u32, joint_count: u32, first_constraint: u32, unused: u32,
+    body_count: u32, joint_count: u32, first_constraint: u32, pair_lane: u32,
     sleep: vec4<f32>, // linear and angular thresholds, delay, unused
     awake: atomic<u32>, asleep: atomic<u32>, islands: atomic<u32>, aggregate_record: u32,
+    table_lane: u32, table_records: u32, padding: vec2<u32>,
     activity: array<atomic<u32>>,
 }
 struct Command {
@@ -105,7 +106,18 @@ fn copy_records(id: u32, restore: bool) {
         }
     }
     let contact_base = max(n, 1u) * BODY_LANES;
-    if (id < interval.contact_records) {
+    // Lists of pairs that change every step only fill part of their slots.
+    var contact_records = interval.contact_records;
+    if (interval.table_records != 0u) {
+        let table_base = contact_base + interval.contact_records * CONTACT_LANES + interval.history_records * HISTORY_LANES;
+        let header = select(graph[interval.table_lane].x, checkpoint[table_base].x, restore);
+        contact_records = min(contact_records, header * 8u);
+        if (id < interval.table_records) {
+            if (restore) { graph[interval.table_lane + id] = checkpoint[table_base + id]; }
+            else { checkpoint[table_base + id] = graph[interval.table_lane + id]; }
+        }
+    }
+    if (id < contact_records) {
         let live = id * CONTACT_LANES;
         let saved = contact_base + live;
         // Lane zero carries the active flag. An inactive record has no payload.
@@ -246,7 +258,9 @@ fn activity_edge(index: u32) -> vec2<u32> {
             graph[interval.history_lane + index * HISTORY_LANES].y != 0u) { return none; }
         return joint_lanes[index * 10u].xy;
     }
-    let contact = (index - interval.joint_count) * 8u * CONTACT_LANES;
+    let pair = index - interval.joint_count;
+    if (interval.pair_lane != 0xffffffffu && pair >= graph[interval.pair_lane].x) { return none; }
+    let contact = pair * 8u * CONTACT_LANES;
     if (contact >= arrayLength(&trial_contacts)) { return none; }
     let ids = trial_contacts[contact];
     if (ids.z == 0u) { return none; }
