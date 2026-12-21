@@ -78,6 +78,19 @@ fn prepare_ground_contact(contact: ptr<function, RobotContactRecord>, material: 
     (*contact).terrain = vec4<u32>(material.id, side, bitcast<u32>(offset), u32(material.flow.y > 0.0));
 }
 
+// Connected bodies do not collide. A pair with a breakable joint stays among
+// the candidates and starts to collide once the joint has fractured.
+fn joined_bodies(a: u32, b: u32) -> bool {
+    if (a == ROBOT_STATIC_BODY || b == ROBOT_STATIC_BODY) { return false; }
+    let end = robot_scratch.adjacency[a + 1u];
+    for (var i = robot_scratch.adjacency[a]; i < end; i += 1u) {
+        let arc = robot_arc(i);
+        if ((arc.x & ROBOT_JOINT_ARC) == 0u) { break; }
+        if (arc.y == b && robot_scratch.constraint_history[arc.x & ~ROBOT_JOINT_ARC].flags.y == 0u) { return true; }
+    }
+    return false;
+}
+
 @compute @workgroup_size(64)
 fn robot_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     if (atomicLoad(&status.fault) != 0u) { return; }
@@ -92,6 +105,7 @@ fn robot_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         let ca = robot_colliders[pair.x + 1u];
         let cb = robot_colliders[pair.y + 1u];
         if (!accepts_pair(ca, cb)) { return; }
+        if (EXTENDED_CONSTRAINTS && joined_bodies(ca.ids.x, cb.ids.x)) { return; }
         let a = robot_body(ca.ids.x, false);
         let b = robot_body(cb.ids.x, false);
         if (a.linear_velocity_inv_mass.w + b.linear_velocity_inv_mass.w > 0.0) {

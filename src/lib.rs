@@ -3,6 +3,7 @@
 mod chain;
 mod gpu;
 mod robot;
+mod robot_constraint;
 mod robot_hull;
 mod world;
 
@@ -11,8 +12,13 @@ pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
 pub use robot::{
     Collider, ColliderShape, ContactSample, JointFeedbackDrive, JointState, PositionMotor, RayHit,
-    RayQuery, RevoluteJoint, RobotGpuContext, RobotMicrostep, RobotMicrostepState, RobotSchedule,
-    RobotSnapshot, RobotWorld, Soil, SoilContact, TerrainMaterial, TerrainMaterialMap,
+    RayQuery, RevoluteJoint, RobotGpuContext, RobotMicrostep, RobotMicrostepState, RobotScene,
+    RobotSchedule, RobotSnapshot, RobotWorld, Soil, SoilContact, TerrainMaterial,
+    TerrainMaterialMap,
+};
+pub use robot_constraint::{
+    Constraint, ConstraintSettings, ConstraintState, DistanceSpring, GearJoint, MountedSpring,
+    PointJoint,
 };
 pub use world::{Body, Plane, Settings, MAX_PLANES};
 
@@ -37,6 +43,8 @@ pub enum Error {
     HeightFieldFootprint { collider: usize, terrain: usize },
     #[error("invalid joint or motor at index {0}")]
     InvalidJoint(usize),
+    #[error("invalid constraint at index {0}")]
+    InvalidConstraint(usize),
     #[error("invalid ray query at index {0}")]
     InvalidRay(usize),
     #[error("world exceeds the compute device's buffer or dispatch limits")]

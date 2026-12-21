@@ -261,9 +261,15 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
     }
     if (lane < arrayLength(&robot_joints)) {
         var initial: JointMultipliers;
-        joint_duals[lane] = initial;
         load_solve_joint(lane);
-        stage_joint(lane, solve_joint(lane));
+        let joint = solve_joint(lane);
+        if (EXTENDED_CONSTRAINTS && joint.ids.z != CONSTRAINT_REVOLUTE) {
+            stage_constraint(lane, joint);
+        } else {
+            if (EXTENDED_CONSTRAINTS) { initial = warm_revolute(lane); }
+            stage_joint(lane, joint);
+        }
+        joint_duals[lane] = initial;
     }
     storageBarrier();
     workgroupBarrier();
@@ -301,6 +307,10 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
                 block = robot_block(trial, solve_inertial_target(lane), params.dt);
                 for (var arc = robot_scratch.adjacency[lane]; arc < work.joint_end; arc += 1u) {
                     let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
+                    if (EXTENDED_CONSTRAINTS && solve_joint(joint_id).ids.z != CONSTRAINT_REVOLUTE) {
+                        assemble_constraint(joint_id, solve_joint(joint_id), lane, &block);
+                        continue;
+                    }
                     robot_joint_assemble(solve_joint(joint_id), solve_joint_initial(joint_id),
                         joint_duals[joint_id], joint_feedback_efforts[joint_id], lane, &block);
                 }
@@ -350,7 +360,9 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
         }
         if (lane < arrayLength(&robot_joints)) {
             let joint = solve_joint(lane);
-            if (joint.ids.x != ROBOT_STATIC_BODY) {
+            if (EXTENDED_CONSTRAINTS && joint.ids.z != CONSTRAINT_REVOLUTE) {
+                update_constraint(lane, joint);
+            } else if (joint.ids.x != ROBOT_STATIC_BODY) {
                 joint_duals[lane] = robot_joint_dual(joint, solve_joint_initial(lane), joint_duals[lane]);
             }
         }
@@ -359,6 +371,9 @@ fn robot_solve(@builtin(local_invocation_index) lane: u32) {
         workgroupBarrier();
         if (lane == 0u) { solve_state.fault = atomicLoad(&status.fault); }
         if (workgroupUniformLoad(&solve_state.fault) != 0u) { return; }
+    }
+    if (EXTENDED_CONSTRAINTS && lane < arrayLength(&robot_joints)) {
+        if (solve_joint(lane).ids.z == CONSTRAINT_REVOLUTE) { stage_revolute_history(lane, joint_duals[lane]); }
     }
     if (CACHE_SOLVE_POSES) {
         if (lane < params.body_count) {
@@ -404,6 +419,9 @@ fn robot_finalize(@builtin(global_invocation_id) id: vec3<u32>) {
 
 fn publish_robot_contacts(index: u32, aggregate: bool) {
     if (atomicLoad(&status.fault) != 0u) { return; }
+    if (EXTENDED_CONSTRAINTS && index < arrayLength(&robot_joints)) {
+        robot_scratch.constraint_history[index] = robot_scratch.constraint_trial[index];
+    }
     let history_end = arrayLength(&robot_contacts);
     var aggregate_start = 0u;
     if (aggregate) {

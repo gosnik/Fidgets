@@ -1,17 +1,22 @@
-use std::{collections::HashSet, mem::size_of, sync::Arc};
+use std::{
+    collections::HashSet,
+    mem::size_of,
+    sync::{Arc, OnceLock},
+};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
+use wgpu::{util::DeviceExt, BufferUsages as Usage};
 
 use crate::{
-    Body, Error, GpuContext, GpuWorld, Settings, Snapshot, WorldStatus,
     gpu::{readback, rigid_shader},
+    robot_constraint::{Constraint, ConstraintSettings, ConstraintState},
     robot_hull::CookedHull,
-    world::{BodyRecord, lane, valid_wrench, xyz},
+    world::{lane, valid_wrench, xyz, BodyRecord},
+    Body, Error, GpuContext, GpuWorld, Settings, Snapshot, WorldStatus,
 };
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_PAIR_COUNT: usize = 16_384;
 const MAX_JOINT_COUNT: usize = 128;
@@ -27,6 +32,11 @@ const BODY_BYTES: usize = size_of::<BodyRecord>();
 // Targets and vertex colors precede the schedule header. Its last two
 // words invalidate the coloring and the manifold worklist on reset.
 const COLOR_CACHE_DIRTY_WORD: usize = MAX_GRAPH_BODIES * (BODY_BYTES / size_of::<u32>() + 1) + 2;
+// Accepted constraint history follows the vertex colors, schedule header,
+// joint initials, contact work and color starts. A trial copy comes after it.
+const HISTORY_WORDS: usize = size_of::<HistoryRecord>() / size_of::<u32>();
+const HISTORY_WORD: usize =
+    COLOR_CACHE_DIRTY_WORD + 2 + MAX_JOINT_COUNT * 8 + MAX_GRAPH_BODIES * 4 + 68;
 const JOINT_ARC: u32 = 1 << 31;
 const HEIGHT_CONTACT_CELLS: u32 = 64;
 const PREPARE: &str = rigid_shader!(
@@ -66,6 +76,7 @@ macro_rules! robot_solve_shader {
             include_str!("robot_contact.wgsl"),
             include_str!("robot_primal.wgsl"),
             include_str!("robot_joint.wgsl"),
+            include_str!("robot_constraint.wgsl"),
             include_str!("robot_solve.wgsl"),
             include_str!("robot_feedback.wgsl"),
         )
@@ -421,17 +432,28 @@ struct ColliderRecord {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct JointRecord {
-    ids: [u32; 4],
-    anchor_a: [f32; 4],
-    anchor_b: [f32; 4],
-    axis_a: [f32; 4],
+pub(crate) struct JointRecord {
+    /// Body A, body B, constraint kind and flags. Zero is a revolute joint.
+    pub(crate) ids: [u32; 4],
+    pub(crate) anchor_a: [f32; 4],
+    pub(crate) anchor_b: [f32; 4],
+    pub(crate) axis_a: [f32; 4],
     axis_b: [f32; 4],
-    reference_a: [f32; 4],
-    reference_b: [f32; 4],
+    pub(crate) reference_a: [f32; 4],
+    pub(crate) reference_b: [f32; 4],
     limits: [f32; 4],
     motor: [f32; 4],
     feedback: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HistoryRecord {
+    flags: [u32; 4],
+    lambda_linear: [f32; 4],
+    lambda_angular: [f32; 4],
+    penalty_linear: [f32; 4],
+    penalty_angular: [f32; 4],
 }
 
 #[repr(C)]
@@ -482,6 +504,17 @@ pub struct RobotGpuContext {
     publish_aggregate: wgpu::ComputePipeline,
     raycast: wgpu::ComputePipeline,
     microstep_predict: Option<wgpu::ComputePipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    // Compiled for the first world that has constraints beyond cold revolutes.
+    extended: Arc<OnceLock<ExtendedPipelines>>,
+}
+
+struct ExtendedPipelines {
+    prepare: wgpu::ComputePipeline,
+    solve: wgpu::ComputePipeline,
+    solve_local: wgpu::ComputePipeline,
+    publish: wgpu::ComputePipeline,
+    publish_aggregate: wgpu::ComputePipeline,
 }
 
 impl RobotGpuContext {
@@ -624,14 +657,80 @@ impl RobotGpuContext {
             publish_aggregate,
             raycast,
             microstep_predict,
+            pipeline_layout,
+            extended: Arc::default(),
         })
     }
+
+    fn extended(&self) -> &ExtendedPipelines {
+        self.extended.get_or_init(|| {
+            let device = &self.base.device;
+            let shader = |label, source: &'static str| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            };
+            let prepare = shader("Fidgets jointed contact preparation", PREPARE);
+            let solver = shader("Fidgets constrained articulation", SOLVER);
+            let local = shader(
+                "Fidgets constrained articulation with local trial poses",
+                LOCAL_SOLVER,
+            );
+            let pipeline = |entry, module: &wgpu::ShaderModule| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&self.pipeline_layout),
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("EXTENDED_CONSTRAINTS", 1.0)],
+                        ..Default::default()
+                    },
+                    cache: None,
+                })
+            };
+            ExtendedPipelines {
+                prepare: pipeline("robot_prepare", &prepare),
+                solve: pipeline("robot_solve", &solver),
+                solve_local: pipeline("robot_solve", &local),
+                publish: pipeline("robot_publish", &solver),
+                publish_aggregate: pipeline("robot_publish_aggregate", &solver),
+            }
+        })
+    }
+}
+
+/// Everything that describes a [`RobotWorld`]. Fill in what a scene needs and
+/// take the rest from `Default`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RobotScene<'a> {
+    pub settings: Settings,
+    pub bodies: &'a [Body],
+    pub colliders: &'a [Collider],
+    pub joints: &'a [RevoluteJoint],
+    pub constraints: &'a [Constraint],
+    pub constraint_settings: ConstraintSettings,
+    pub disabled_body_pairs: &'a [[usize; 2]],
 }
 
 struct MicrostepPass {
     phases: [wgpu::BindGroup; MICROSTEP_FRAMES],
     history: wgpu::Buffer,
 }
+
+const EMPTY_JOINT: JointRecord = JointRecord {
+    ids: [NONE, NONE, 0, 0],
+    anchor_a: [0.0; 4],
+    anchor_b: [0.0; 4],
+    axis_a: [0.0; 4],
+    axis_b: [0.0; 4],
+    reference_a: [0.0; 4],
+    reference_b: [0.0; 4],
+    limits: [0.0; 4],
+    motor: [0.0; 4],
+    feedback: [0.0; 4],
+};
 
 // The GPU record retains the validated geometry. Joint observation
 // uses the original references, as supplied by the caller.
@@ -670,6 +769,8 @@ pub struct RobotWorld {
     body_count: usize,
     collider_bodies: Vec<Option<usize>>,
     joints: Vec<HostJoint>,
+    constraint_count: usize,
+    extended: bool,
     microstep_joint_upload: Vec<JointRecord>,
     microstep_wrench_upload: Vec<[f32; 4]>,
     submitted_steps: u32,
@@ -687,6 +788,33 @@ impl RobotWorld {
         joints: &[RevoluteJoint],
         disabled_body_pairs: &[[usize; 2]],
     ) -> Result<Self, Error> {
+        Self::from_scene(
+            context,
+            &RobotScene {
+                settings,
+                bodies,
+                colliders,
+                joints,
+                disabled_body_pairs,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Build a world that may also contain point joints, welds, springs and
+    /// gears, or warm-started revolute joints.
+    pub fn from_scene(context: &RobotGpuContext, scene: &RobotScene<'_>) -> Result<Self, Error> {
+        let &RobotScene {
+            settings,
+            bodies,
+            colliders,
+            joints,
+            constraints,
+            constraint_settings,
+            disabled_body_pairs,
+        } = scene;
+        constraint_settings.validate()?;
+        let extended = !constraints.is_empty() || constraint_settings.revolute_warm_start > 0.0;
         let device = &context.base.device;
         if bodies.len() > MAX_GRAPH_BODIES {
             return Err(Error::InvalidInput(
@@ -719,9 +847,22 @@ impl RobotWorld {
                 "robot worlds support at most 128 revolute joints",
             ));
         }
+        let constraint_offset = joints.len().max(1);
+        if !constraints.is_empty() && constraint_offset + constraints.len() > MAX_JOINT_COUNT {
+            return Err(Error::InvalidInput(
+                "robot worlds support at most 128 joint slots; constraints follow the revolute joints from slot one",
+            ));
+        }
         let mut shapes = vec![ColliderRecord::zeroed(); colliders.len() + 1];
         shapes.reserve_exact(shape_records - shapes.len());
         shapes[0].ids[0] = colliders.len() as u32;
+        shapes[0].center_radius = [
+            constraint_settings.alpha,
+            constraint_settings.beta_linear,
+            constraint_settings.beta_angular,
+            constraint_settings.gamma,
+        ];
+        shapes[0].rotation[0] = constraint_settings.revolute_warm_start;
         for (index, (collider, hull)) in colliders.iter().zip(&hulls).enumerate() {
             shapes[index + 1] =
                 pack_collider(collider, bodies.len(), shapes.len() as u32, hull.as_ref())
@@ -750,8 +891,14 @@ impl RobotWorld {
                 pack_joint(*joint, bodies.len()).ok_or(Error::InvalidJoint(index))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut pair_records =
-            collision_pairs(colliders, &hulls, bodies.len(), joints, disabled_body_pairs)?;
+        let mut pair_records = collision_pairs(
+            colliders,
+            &hulls,
+            bodies.len(),
+            joints,
+            constraints,
+            disabled_body_pairs,
+        )?;
         let pair_count = pair_records.len() as u32;
         let terrain_pairs = pair_records.iter().any(|pair| {
             pair.ids[..2].iter().any(|&id| {
@@ -761,12 +908,18 @@ impl RobotWorld {
                 )
             })
         });
-        let scratch_records = graph_scratch(bodies.len(), &pair_records, colliders, joints);
+        let scratch_records =
+            graph_scratch(bodies.len(), &pair_records, colliders, joints, constraints);
         if joint_records.is_empty() {
-            joint_records.push(JointRecord {
-                ids: [NONE; 4],
-                ..JointRecord::zeroed()
-            });
+            joint_records.push(EMPTY_JOINT);
+        }
+        let revolute_records = joint_records.len();
+        for (index, constraint) in constraints.iter().enumerate() {
+            joint_records.push(
+                constraint
+                    .pack(bodies)
+                    .ok_or(Error::InvalidConstraint(index))?,
+            );
         }
         if pair_records.is_empty() {
             pair_records.push(ContactRecord {
@@ -834,7 +987,7 @@ impl RobotWorld {
         let microstep_joint_buffer = allocate(
             device,
             "Fidgets microstep joints",
-            (MICROSTEP_FRAMES * joint_records.len() * size_of::<JointRecord>()) as u64,
+            (MICROSTEP_FRAMES * revolute_records * size_of::<JointRecord>()) as u64,
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
         );
         let microstep_wrench_buffer = allocate(
@@ -900,15 +1053,23 @@ impl RobotWorld {
                     let parameters = upload(
                         device,
                         "Fidgets microstep parameters",
-                        &[phase as u32, bodies.len() as u32, joint_records.len() as u32, 0],
+                        &[
+                            phase as u32,
+                            bodies.len() as u32,
+                            revolute_records as u32,
+                            0,
+                        ],
                         Usage::UNIFORM,
                     );
                     bind(
                         device,
                         &layout,
                         &[
-                            &joint_buffer, &microstep_joint_buffer,
-                            &microstep_wrench_buffer, &history, &parameters,
+                            &joint_buffer,
+                            &microstep_joint_buffer,
+                            &microstep_wrench_buffer,
+                            &history,
+                            &parameters,
                         ],
                     )
                 });
@@ -978,10 +1139,16 @@ impl RobotWorld {
             terrain_pairs,
             body_count: bodies.len(),
             collider_bodies: colliders.iter().map(|collider| collider.body).collect(),
-            joints: joints.iter().zip(joint_records).map(|(joint, record)| HostJoint {
-                record,
-                observation_references: joint.references.map(Vec3::from_array),
-            }).collect(),
+            joints: joints
+                .iter()
+                .zip(joint_records)
+                .map(|(joint, record)| HostJoint {
+                    record,
+                    observation_references: joint.references.map(Vec3::from_array),
+                })
+                .collect(),
+            constraint_count: constraints.len(),
+            extended,
             microstep_joint_upload: Vec::new(),
             microstep_wrench_upload: Vec::new(),
             submitted_steps: 0,
@@ -1026,24 +1193,35 @@ impl RobotWorld {
                     "submitted step count exceeds u32; reset the world to clear it",
                 ))?;
         let contact_groups = self.pair_count.max(1).div_ceil(WORKGROUP_SIZE);
-        let report_groups = self.contact_slots.div_ceil(WORKGROUP_SIZE);
+        let slots = self.joint_slots();
+        let report_items = if self.extended {
+            self.contact_slots.max(slots as u32)
+        } else {
+            self.contact_slots
+        };
+        let report_groups = report_items.div_ceil(WORKGROUP_SIZE);
         let body_groups = (self.body_count as u32).max(1).div_ceil(WORKGROUP_SIZE);
         let context = &self.context;
+        let extended = self.extended.then(|| context.extended());
+        let prepare = extended.map_or(&context.prepare, |pipelines| &pipelines.prepare);
         let bindings = &self.bindings;
         let state = &self.state_bindings;
         let terrain_pairs = self.terrain_pairs;
         let microstep = self.microstep_pass.as_ref().zip(microstep_offset);
-        let stage_groups = body_groups.max((self.joints.len().max(1) as u32).div_ceil(WORKGROUP_SIZE));
-        let publish = if aggregate_contacts {
-            &context.publish_aggregate
-        } else {
-            &context.publish
+        let stage_groups =
+            body_groups.max((self.joints.len().max(1) as u32).div_ceil(WORKGROUP_SIZE));
+        let publish = match (extended, aggregate_contacts) {
+            (None, false) => &context.publish,
+            (None, true) => &context.publish_aggregate,
+            (Some(pipelines), false) => &pipelines.publish,
+            (Some(pipelines), true) => &pipelines.publish_aggregate,
         };
-        let local_solve = self.body_count <= LOCAL_SOLVE_LIMIT && self.joints.len() <= LOCAL_SOLVE_LIMIT;
-        let solve = if local_solve {
-            &context.solve_local
-        } else {
-            &context.solve
+        let local_solve = self.body_count <= LOCAL_SOLVE_LIMIT && slots <= LOCAL_SOLVE_LIMIT;
+        let solve = match (extended, local_solve) {
+            (None, true) => &context.solve_local,
+            (None, false) => &context.solve,
+            (Some(pipelines), true) => &pipelines.solve_local,
+            (Some(pipelines), false) => &pipelines.solve,
         };
         let mut remaining = steps;
         self.base.encode_steps(
@@ -1061,7 +1239,7 @@ impl RobotWorld {
                 true
             },
             |pass| {
-                pass.set_pipeline(&context.prepare);
+                pass.set_pipeline(prepare);
                 pass.set_bind_group(0, state, &[]);
                 pass.set_bind_group(1, bindings, &[]);
                 pass.dispatch_workgroups(contact_groups.max(body_groups), 1, 1);
@@ -1106,6 +1284,40 @@ impl RobotWorld {
             self.submitted_steps = submitted_steps;
         }
         Ok(())
+    }
+
+    // Joint records, with a placeholder where constraints follow no joints.
+    fn joint_slots(&self) -> usize {
+        self.joints.len().max(1) + self.constraint_count
+    }
+
+    /// Read the accepted state of every constraint, in creation order.
+    pub fn constraint_states(&mut self) -> Result<Vec<ConstraintState>, Error> {
+        self.require_closed_microstep_batch()?;
+        if self.constraint_count == 0 {
+            return Ok(Vec::new());
+        }
+        let first = self.joints.len().max(1);
+        let size = (self.constraint_count * size_of::<HistoryRecord>()) as u64;
+        let staging = allocate(
+            &self.context.base.device,
+            "Fidgets constraint readback",
+            size,
+            Usage::MAP_READ | Usage::COPY_DST,
+        );
+        let mut commands = self.base.encoder();
+        let offset = (HISTORY_WORD + first * HISTORY_WORDS) * size_of::<u32>();
+        commands.copy_buffer_to_buffer(&self.scratch, offset as u64, &staging, 0, size);
+        readback(&self.context.base, commands, &staging, size, |bytes| {
+            records::<HistoryRecord, { size_of::<HistoryRecord>() }>(bytes)
+                .map(|state| ConstraintState {
+                    broken: state.flags[1] != 0,
+                    linear_multiplier: xyz(state.lambda_linear),
+                    angular_multiplier: xyz(state.lambda_angular),
+                    gear_angles: [state.lambda_linear[2], state.lambda_linear[3]],
+                })
+                .collect()
+        })
     }
 
     pub fn set_wrench(
@@ -1226,6 +1438,13 @@ impl RobotWorld {
             (COLOR_CACHE_DIRTY_WORD * size_of::<u32>()) as u64,
             bytemuck::bytes_of(&[1u32, 1]),
         );
+        if self.extended {
+            self.context.base.queue.write_buffer(
+                &self.scratch,
+                (HISTORY_WORD * size_of::<u32>()) as u64,
+                bytemuck::cast_slice(&vec![HistoryRecord::zeroed(); self.joint_slots()]),
+            );
+        }
         let mut commands = self.base.encoder();
         commands.clear_buffer(&self.observation_buffer, 0, None);
         self.context.base.queue.submit([commands.finish()]);
@@ -1481,10 +1700,7 @@ impl RobotWorld {
                 );
             }
             if self.joints.is_empty() {
-                joint_phases.push(JointRecord {
-                    ids: [NONE; 4],
-                    ..JointRecord::zeroed()
-                });
+                joint_phases.push(EMPTY_JOINT);
             }
             for &(force, torque) in frame.wrenches {
                 if !valid_wrench(force, torque) {
@@ -2038,18 +2254,28 @@ fn graph_scratch(
     pairs: &[ContactRecord],
     colliders: &[Collider],
     joints: &[RevoluteJoint],
+    constraints: &[Constraint],
 ) -> Vec<u32> {
     let mut incident = vec![Vec::new(); count];
     let mut add = |constraint, endpoints: [Option<usize>; 2]| {
         for side in 0..2 {
             if let Some(body) = endpoints[side] {
                 let neighbor = endpoints[1 - side].map_or(NONE, |index| index as u32);
-                incident[body].push([constraint, neighbor]);
+                // Validation reports a missing body once the graph is built.
+                if let Some(arcs) = incident.get_mut(body) {
+                    arcs.push([constraint, neighbor]);
+                }
             }
         }
     };
     for (index, joint) in joints.iter().enumerate() {
         add(JOINT_ARC | index as u32, joint.bodies.map(Some));
+    }
+    for (index, constraint) in constraints.iter().enumerate() {
+        add(
+            JOINT_ARC | (joints.len().max(1) + index) as u32,
+            constraint.endpoints(),
+        );
     }
     for (index, pair) in pairs.iter().enumerate() {
         add(
@@ -2060,11 +2286,7 @@ fn graph_scratch(
     // The WGSL scratch header has targets, colors, the schedule, two vec4s
     // of accepted-pose data per joint and cached contact work before the CSR.
     // Color starts cover 64 colors plus the end, padded to vec4 alignment.
-    let header_words = MAX_GRAPH_BODIES * (size_of::<BodyRecord>() / size_of::<u32>() + 1)
-        + 4
-        + MAX_JOINT_COUNT * 8
-        + MAX_GRAPH_BODIES * 4
-        + 68;
+    let header_words = HISTORY_WORD + 2 * MAX_JOINT_COUNT * HISTORY_WORDS;
     let mut words = vec![0; header_words + MAX_GRAPH_BODIES + 1];
     words[COLOR_CACHE_DIRTY_WORD..COLOR_CACHE_DIRTY_WORD + 2].copy_from_slice(&[1, 1]);
     let first_arc_word = words.len();
@@ -2455,11 +2677,11 @@ fn pack_ray(ray: RayQuery, body_count: usize) -> Option<RayRecord> {
     })
 }
 
-fn valid_vector(vector: [f32; 3]) -> bool {
+pub(crate) fn valid_vector(vector: [f32; 3]) -> bool {
     vector.into_iter().all(|value| value.abs() <= 1.0e9)
 }
 
-fn unit(values: [f32; 3]) -> Option<Vec3> {
+pub(crate) fn unit(values: [f32; 3]) -> Option<Vec3> {
     let vector = Vec3::from_array(values);
     (0.999..=1.001)
         .contains(&vector.length_squared())
@@ -2472,7 +2694,7 @@ fn perpendicular(axis: Vec3, reference: [f32; 3]) -> Option<Vec3> {
     (tangent.abs() < 0.001).then(|| (reference - axis * tangent).normalize())
 }
 
-fn optional_body(body: Option<usize>, body_count: usize) -> Option<u32> {
+pub(crate) fn optional_body(body: Option<usize>, body_count: usize) -> Option<u32> {
     match body {
         Some(index) if index < body_count && index < NONE as usize => Some(index as u32),
         Some(_) => None,
@@ -2485,9 +2707,16 @@ fn collision_pairs(
     hulls: &[Option<CookedHull>],
     body_count: usize,
     joints: &[RevoluteJoint],
+    constraints: &[Constraint],
     disabled: &[[usize; 2]],
 ) -> Result<Vec<ContactRecord>, Error> {
     let mut excluded = HashSet::with_capacity(disabled.len() + joints.len());
+    for constraint in constraints {
+        // The device filters pairs with an intact breakable joint.
+        if let ([Some(a), Some(b)], false) = (constraint.endpoints(), constraint.can_break()) {
+            excluded.insert([a.min(b), a.max(b)]);
+        }
+    }
     for joint in joints {
         let [a, b] = joint.bodies;
         excluded.insert([a.min(b), a.max(b)]);

@@ -19,6 +19,15 @@ struct JointInitial {
     minus_angle: vec4<f32>, // initial minus-anchor difference and hinge angle
     plus_valid: vec4<f32>, // initial plus-anchor difference and validity flag
 };
+// Accepted multipliers and penalties of one joint slot. flags.x marks a filled
+// record and flags.y a fractured joint.
+struct ConstraintHistory {
+    flags: vec4<u32>,
+    lambda_linear: vec4<f32>,
+    lambda_angular: vec4<f32>,
+    penalty_linear: vec4<f32>,
+    penalty_angular: vec4<f32>,
+};
 struct RobotColorCache {
     colors: u32,
     rounds: u32,
@@ -32,9 +41,14 @@ struct RobotScratch {
     joint_initial: array<JointInitial, 128>,
     contact_work: array<vec4<u32>, 256>,
     contact_color_starts: array<u32, 68>,
+    constraint_history: array<ConstraintHistory, 128>,
+    constraint_trial: array<ConstraintHistory, 128>,
     adjacency: array<u32>,
 };
 
+// Pipelines for worlds with point joints, springs, gears or warm-started
+// revolute joints set this constant. Other worlds compile the branches away.
+override EXTENDED_CONSTRAINTS: bool = false;
 const ROBOT_MANIFOLD_CAPACITY: u32 = 8u;
 const ROBOT_JOINT_ARC: u32 = 0x80000000u;
 const ROBOT_ADJACENCY_FIRST_ARC: u32 = 257u;

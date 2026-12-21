@@ -24,6 +24,16 @@ exercise articulated bodies, contact observations, and terrain rays.
   Convex toe point clouds cook once at scene creation. The GPU handles the
   hull's runtime contacts and raycasts using its vertices, faces and edges.
   The cooker accepts up to 16,384 input points and 512 hull vertices per collider.
+- `RobotWorld::from_scene` takes the same input as a `RobotScene`, plus
+  constraints. `PointJoint` covers ball joints, compliant joints and rigid
+  welds, and breaks once its angular multiplier exceeds `fracture`.
+  `DistanceSpring` acts along a line, `MountedSpring` adds shear resistance and
+  damping above a fixed base, and `GearJoint` couples two axles through any
+  number of turns. Constrained bodies don't collide with each other until every
+  joint between them has broken. `constraint_states` reads back multipliers,
+  gear angles and broken joints. Revolute joints and constraints share 128 slots.
+  `ConstraintSettings` holds the AVBD parameters, and its `revolute_warm_start`
+  carries hinge multipliers between intervals.
 - `RobotWorld::advance` queues a batch of fixed intervals with resident body,
   joint, and contact data. Use `set_motor` for position control,
   `set_joint_effort` for Hexapod-style torque commands, and `set_wrench` for
@@ -78,7 +88,7 @@ have no self-collision, rigid-body contact or coupling to the AVBD solver.
   and pose update from `rigid_primal.glsl`. Each body block gathers both joint
   and contact rows at the same trial pose. Contacts use projected normal and
   tangential multipliers, bounded adaptive penalties, and one-to-one warm
-  starting from accepted witnesses. Joint rows use the signed anchor Jacobian from
+  starting from accepted witnesses. Revolute rows use the signed anchor Jacobian from
   `rigid_joints.glsl` and the two-point hinge construction in `avbd_toy.cpp`.
 - The native hash-priority coloring assigns the smallest available color to
   each ready writable body using the active union of joint and contact edges.
@@ -87,6 +97,10 @@ have no self-collision, rigid-body contact or coupling to the AVBD solver.
   per step. During each solver iteration, up to 64 lanes evaluate points in
   parallel, including points on the same body. Each body then sums its normal
   and friction rows in their original order within the same dispatch.
+- `robot_constraint.wgsl` ports the ramped joint, spring, mount and gear rows of
+  `rigid_joints.glsl`. `tests/robot_constraints.rs` compares them with
+  trajectories from the archived C++ solver. `tests/reference/generate.sh`
+  rebuilds those trajectories with `g++`.
 - Box contact manifolds use Fidgets' separating axes and face clipping with up
   to eight points per pair. Plane and height-field support can also contribute
   several independent witnesses. GPU motors, torque commands, angular limits,
@@ -96,8 +110,8 @@ the original solver.
 
 This port uses Fidgets' small-graph schedule for up to 256 bodies and 64 colors.
 An exhausted color budget rejects the complete step. Topology filters and a GPU
-bounding-sphere cull precede the narrow phase. Joint duals start cold each
-interval. The larger graph path, device BVH, other material solvers, and
+bounding-sphere cull precede the narrow phase. Revolute duals start cold each
+interval unless a scene enables warm starting. The larger graph path, device BVH, other material solvers, and
 cross-domain coupling remain to be ported. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the
