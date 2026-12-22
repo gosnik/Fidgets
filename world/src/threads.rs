@@ -238,6 +238,7 @@ mod tests {
         assert!(seen.iter().all(|&count| count == 2999));
     }
 
+    #[cfg(feature = "threads")]
     #[test]
     #[should_panic(expected = "a physics thread panicked")]
     fn a_panic_reaches_the_caller() {

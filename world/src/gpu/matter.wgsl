@@ -151,7 +151,8 @@ struct Pin {
 @group(0) @binding(34) var<storage, read_write> kept: array<vec4<f32>>;
 // Their next velocity, and inverse mass.
 @group(0) @binding(35) var<storage, read_write> next: array<vec4<f32>>;
-// The other point, with the top bit set if the contact counts, and the push.
+// The other point, counted from 1, with the top bit set if the contact counts,
+// and the push. The first zero ends the list, so a cleared buffer has none.
 @group(0) @binding(36) var<storage, read_write> links: array<vec4<u32>>;
 @group(0) @binding(37) var<storage, read_write> point_cells: array<atomic<u32>>;
 @group(0) @binding(38) var<storage, read_write> point_members: array<vec4<u32>>;
@@ -538,7 +539,7 @@ fn find_links(@builtin(global_invocation_id) id: vec3<u32>) {
     var olds = 0u;
     while (olds < LINKS) {
         old[olds] = links[first + olds];
-        if (old[olds].x == NONE) { break; }
+        if (old[olds].x == 0u) { break; }
         olds += 1u;
     }
     let piece = piece_of(i);
@@ -570,19 +571,19 @@ fn find_links(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             var push = vec3<u32>(0u);
             for (var o = 0u; o < olds; o += 1u) {
-                if ((old[o].x & ~LINKED) == j) { push = old[o].yzw; }
+                if ((old[o].x & ~LINKED) == j + 1u) { push = old[o].yzw; }
             }
             // In the same order however they were found.
             var to = count;
-            while (to > 0u && (links[first + to - 1u].x) > j) {
+            while (to > 0u && links[first + to - 1u].x > j + 1u) {
                 links[first + to] = links[first + to - 1u];
                 to -= 1u;
             }
-            links[first + to] = vec4<u32>(j, push);
+            links[first + to] = vec4<u32>(j + 1u, push);
             count += 1u;
         }
     }
-    if (count < LINKS) { links[first + count].x = NONE; }
+    if (count < LINKS) { links[first + count].x = 0u; }
 }
 
 // The substeps.
@@ -701,8 +702,8 @@ fn look_at_points(@builtin(global_invocation_id) id: vec3<u32>) {
     var crowd = 0u;
     for (var at = i * LINKS; at < (i + 1u) * LINKS; at += 1u) {
         let link = links[at];
-        if (link.x == NONE) { break; }
-        let to = link.x & ~LINKED;
+        if (link.x == 0u) { break; }
+        let to = (link.x & ~LINKED) - 1u;
         let away = away_from(i, to);
         let sum = kept[i].w + abs(kept[to].w);
         let still = kept[to].w < 0.0;
@@ -711,7 +712,7 @@ fn look_at_points(@builtin(global_invocation_id) id: vec3<u32>) {
         let on = away.w < 0.5 * sum && (min(away.w, ahead) < 0.05 * sum || any(link.yzw != vec3<u32>(0u)));
         if (on) {
             crowd += 1u;
-            links[at].x = to | LINKED;
+            links[at].x = link.x | LINKED;
             let other = piece_of(to);
             if (other != piece) {
                 if (level > 1u) { atomicMax(&pieces[other].woken, level - 1u); }
@@ -720,7 +721,7 @@ fn look_at_points(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         } else {
-            links[at] = vec4<u32>(to, 0u, 0u, 0u);
+            links[at] = vec4<u32>(to + 1u, 0u, 0u, 0u);
         }
     }
     heads[i].crowd += crowd;
@@ -734,7 +735,7 @@ fn warm_points(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum = vec3<f32>(0.0);
     for (var at = i * LINKS; at < (i + 1u) * LINKS; at += 1u) {
         let link = links[at];
-        if (link.x == NONE) { break; }
+        if (link.x == 0u) { break; }
         sum += bitcast<vec3<f32>>(link.yzw);
     }
     let head = heads[i];
@@ -778,9 +779,9 @@ fn solve_links(@builtin(global_invocation_id) id: vec3<u32>) {
     var change = vec3<f32>(0.0);
     for (var at = i * LINKS; at < (i + 1u) * LINKS; at += 1u) {
         let link = links[at];
-        if (link.x == NONE) { break; }
+        if (link.x == 0u) { break; }
         if ((link.x & LINKED) == 0u) { continue; }
-        let to = link.x & ~LINKED;
+        let to = (link.x & ~LINKED) - 1u;
         let away = away_from(i, to);
         var speed = velocity;
         var response = share;
@@ -997,7 +998,7 @@ fn carry_links(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= matter.points) { return; }
     for (var at = i * LINKS; at < (i + 1u) * LINKS; at += 1u) {
-        if (links[at].x == NONE) { break; }
+        if (links[at].x == 0u) { break; }
         links[at] = vec4<u32>(links[at].x, bitcast<vec3<u32>>(matter.carry * bitcast<vec3<f32>>(links[at].yzw)));
     }
 }
@@ -1012,7 +1013,7 @@ fn finish_points(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicAdd(&status.broken_points, 1u);
         spots[i] = vec4<f32>(sought[i].xyz, spots[i].w);
         speeds[i] = vec4<f32>(0.0, 0.0, 0.0, speeds[i].w);
-        links[i * LINKS].x = NONE;
+        links[i * LINKS].x = 0u;
         heads[i].count = 0u;
         return;
     }

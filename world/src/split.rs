@@ -395,11 +395,17 @@ impl Split {
         #[cfg(not(target_family = "wasm"))]
         let clock = std::time::Instant::now();
         gpu.step(dt)?;
+        #[cfg(not(target_family = "wasm"))]
+        let sent = clock.elapsed();
         if wait {
             gpu.hear(true);
             #[cfg(not(target_family = "wasm"))]
             if trying {
-                self.judge.gpu.push(clock.elapsed().as_secs_f32() * 1000.0);
+                // The CPU has other things to do while the GPU works, unless
+                // it has to wait. So the longer of the two counts.
+                let took = clock.elapsed();
+                let took = if self.options.wait { took } else { sent.max(took - sent) };
+                self.judge.gpu.push(took.as_secs_f32() * 1000.0);
             }
             self.hear(world, true);
             world.report_at_once();
@@ -640,7 +646,7 @@ impl Split {
             judge.cpu.clear();
             judge.gpu.clear();
             let wins = gpu < 0.8 * cpu;
-            judge.limit = if wins { 0.0 } else { 2.0 * cpu };
+            judge.limit = if wins { 0.0 } else { 1.5 * cpu };
             judge.size = size;
             return wins;
         }

@@ -348,6 +348,10 @@ pub(crate) struct GpuMatter {
     /// Tells the stages of a search whether there is one.
     search_number: wgpu::BindGroup,
     no_hulls: wgpu::Texture,
+    /// New points, whose place in the buffers may still name what touched
+    /// others, and those that the next step clears.
+    forgotten: Vec<Range<u32>>,
+    cleared: Vec<Range<u32>>,
     entries: Vec<Entry>,
     points: Room,
     flows: Room,
@@ -454,6 +458,8 @@ impl GpuMatter {
             sums,
             search_number,
             no_hulls,
+            forgotten: Vec::new(),
+            cleared: Vec::new(),
             entries: Vec::new(),
             points: Room::default(),
             flows: Room::default(),
@@ -618,7 +624,7 @@ impl GpuMatter {
         self.write(queue, SPEEDS, first, &vec![[0.0, 0.0, 0.0, slot as f32]; places.len()]);
         let head = Head { start: 0, count: 0, crowd: 0, info: slot as u32 };
         self.write(queue, HEADS, first, &vec![head; places.len()]);
-        self.forget_links(queue, &points);
+        self.forgotten.push(points.clone());
         let flows: Vec<Flow> = points.take(slimy as usize).map(Flow::rest).collect();
         self.write(queue, FLOWS, first_flow, &flows);
         if let Some(soft) = soft {
@@ -639,14 +645,6 @@ impl GpuMatter {
         }
         self.fresh |= 1;
         Ok(MatterHandle { slot: slot as u32, generation })
-    }
-
-    /// Forget which points touched these.
-    fn forget_links(&self, queue: &wgpu::Queue, points: &Range<u32>) {
-        for point in points.clone() {
-            let at = u64::from(point) * LINKS * 16;
-            queue.write_buffer(&self.buffers[&LINK_LIST], at, bytemuck::bytes_of(&NONE));
-        }
     }
 
     fn remove(&mut self, queue: &wgpu::Queue, handle: MatterHandle) -> Result<(), Error> {
@@ -719,6 +717,7 @@ impl GpuMatter {
         let present = || self.entries.iter().filter(|entry| entry.kind.is_some());
         let Some(first) = present().next() else { return false };
         let reference = first.points.start;
+        self.cleared = std::mem::take(&mut self.forgotten);
         let radii = || present().filter_map(|entry| entry.kind).map(|kind| kind.radius);
         let largest = radii().fold(0.0, f32::max);
         let slack = SLACK * radii().fold(f32::INFINITY, f32::min);
@@ -801,6 +800,11 @@ impl GpuMatter {
     /// Buffers to clear before the step.
     pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.buffers[&NEARBY], 0, Some(16));
+        for points in self.cleared.iter().filter(|points| !points.is_empty()) {
+            let at = u64::from(points.start) * LINKS * 16;
+            let size = points.len() as u64 * LINKS * 16;
+            encoder.clear_buffer(&self.buffers[&LINK_LIST], at, Some(size));
+        }
     }
 
     /// The commands of a step.
@@ -862,6 +866,7 @@ impl GpuMatter {
             ..self.params
         };
         let grown = Self {
+            forgotten: self.forgotten.clone(),
             entries: self.entries.iter().map(clone).collect(),
             points: self.points.clone(),
             flows: self.flows.clone(),

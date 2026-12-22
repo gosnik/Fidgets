@@ -2050,3 +2050,29 @@ fn counting_workgroups_on_the_cpu_changes_nothing() {
     assert_eq!(indirect.0, direct.0);
     assert!(indirect.1 == direct.1, "the matter differs");
 }
+
+/// The place of something that is gone goes to the next, but not the pushes
+/// that it felt.
+#[test]
+fn new_grains_dont_feel_what_old_ones_did() {
+    let (device, queue, pipelines) = &*GPU;
+    let room = Capacity::bodies(16).with_points(256);
+    let mut world = GpuWorld::new(device, queue, pipelines, Settings::default(), room).unwrap();
+    floor(&mut world);
+    let sand = Grains { radius: 0.05, ..Grains::default() };
+    // A pile of ten, with a long way down for the same ones later.
+    let tower = |low: f32| (0..10).map(move |k| Vec3::new(0.0, low + 0.1 * k as f32, 0.0));
+    let old = world.add_grains(sand, &tower(0.05).collect::<Vec<_>>()).unwrap();
+    for _ in 0..20 {
+        world.step(STEP).unwrap();
+    }
+    world.remove_matter(old).unwrap();
+    let new = world.add_grains(sand, &tower(20.0).collect::<Vec<_>>()).unwrap();
+    for _ in 0..30 {
+        world.step(STEP).unwrap();
+    }
+    let points = world.read_points(new).unwrap();
+    for pair in points.velocities.windows(2) {
+        assert!(pair[0].distance(pair[1]) < 1.0e-3, "{pair:?}");
+    }
+}

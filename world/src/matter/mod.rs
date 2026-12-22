@@ -762,6 +762,22 @@ impl Matter {
         for handle in self.gone.drain(..) {
             gpu.remove_matter(handle)?;
         }
+        // At once for all, as the GPU copies everything to make room.
+        let mut more = [0, 0, 0, self.pins.len() as u32];
+        let new = |piece: &&Piece| piece.kind.is_some() && piece.away.is_none();
+        for piece in self.pieces.iter().filter(new) {
+            more[0] += piece.count as u32;
+            match &piece.source {
+                Source::Grains(_) => {}
+                Source::Soft(soft) => {
+                    more[2] += (soft.tetrahedra.len() + soft.springs.len()) as u32
+                }
+                Source::Slime(_) => more[1] += piece.count as u32,
+            }
+        }
+        if more[0] > 0 {
+            gpu.make_room_for_matter(more)?;
+        }
         for at in 0..self.pieces.len() {
             let piece = &self.pieces[at];
             if piece.kind.is_none() {
@@ -798,13 +814,6 @@ impl Matter {
         let positions = self.positions[range.clone()].to_vec();
         let velocities = self.velocities[range.clone()].to_vec();
         let masses = self.inverse_masses[range.clone()].iter().map(|mass| mass.recip()).collect();
-        let count = positions.len() as u32;
-        let (slime, elements) = match &piece.source {
-            Source::Grains(_) => (0, 0),
-            Source::Soft(soft) => (0, (soft.tetrahedra.len() + soft.springs.len()) as u32),
-            Source::Slime(_) => (count, 0),
-        };
-        gpu.make_room_for_matter([count, slime, elements, self.pins.len() as u32])?;
         let handle = match &piece.source {
             Source::Grains(grains) => gpu.add_grains(*grains, &positions)?,
             Source::Soft(soft) => gpu.add_soft(soft)?,
