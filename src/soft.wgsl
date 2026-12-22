@@ -55,8 +55,9 @@ fn soft_predict(@builtin(global_invocation_id) id: vec3u) {
     if (p.w > 0.0) {
         velocity += work[id.x].force.xyz * (dt * p.w);
         inertial = velocity + params.gravity_dt.xyz * dt;
-        next += velocity * dt;
-        next += params.gravity_dt.xyz * (dt * dt);
+        // Rounded like the prediction of a body, so what is attached to one
+        // stays with it even if a step moves it by less than its last digit.
+        next += inertial * dt;
     }
     if (!finite3(next) || !finite3(inertial)) { fail(); return; }
     work[id.x].position = vec4f(next, p.w);

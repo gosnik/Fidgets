@@ -15,6 +15,8 @@ mod robot;
 mod robot_constraint;
 mod robot_hull;
 mod robot_interval;
+pub mod scene;
+mod scene_world;
 mod soft;
 mod solid;
 mod surface;
@@ -23,7 +25,7 @@ mod world;
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
 pub use cord::{CordSnapshot, CordWorld};
 pub use coupled::{
-    CoupledMaterial, CoupledScene, CoupledSnapshot, CoupledSoftBody, CoupledWorld, SoftAttachment,
+    CoupledMaterial, CoupledScene, CoupledSnapshot, CoupledSoftBody, CoupledSoftState, CoupledWorld, SoftAttachment,
     SurfaceContactSample,
 };
 pub use coupled_pointer::{CoupledHit, CoupledPointer, CoupledTarget};
@@ -45,6 +47,7 @@ pub use robot_constraint::{
     PointJoint,
 };
 pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepReport};
+pub use scene_world::SceneWorld;
 pub use soft::{Platen, SoftNodeState, SoftSettings, SoftSnapshot, SoftWorld, SurfaceLimit};
 pub use solid::{Solid, SolidReaction};
 pub use surface::SurfaceMesher;

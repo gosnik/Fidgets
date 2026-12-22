@@ -82,7 +82,7 @@ struct MaterialContact {
 @group(0) @binding(6) var<storage, read_write> grain_status: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> material_status: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> report: array<atomic<u32>>;
-// Shapes, triangles, surface nodes, then first solid and attachment per body.
+// Shapes, soft bodies, triangles, surface nodes, then first solid and attachment per body.
 @group(0) @binding(9) var<storage, read> scene: array<vec4u>;
 // Accepted solids, solids in work, triangles.
 @group(0) @binding(10) var<storage, read_write> solids: array<Solid>;
@@ -145,12 +145,11 @@ fn allowed(a: vec3u, b: vec3u) -> bool {
     return (a.x & b.y) != 0u && (b.x & a.y) != 0u;
 }
 
-// Filter of the soft surface, which is in front of its triangles. The last word
-// is the friction, or -1 less the friction if only round bodies touch it.
-fn surface_filter() -> vec4u { return scene[params.lanes.x - 1u]; }
-fn surface_is_round() -> bool { return bitcast<f32>(surface_filter().w) < 0.0; }
-fn surface_friction() -> f32 {
-    let value = bitcast<f32>(surface_filter().w);
+// Filter of the soft body that owns a triangle. The last word is the friction,
+// or -1 less the friction if only round bodies touch it.
+fn surface_filter(triangle: u32) -> vec4u { return scene[scene[params.lanes.x + triangle].w]; }
+fn surface_friction(filter_bits: vec4u) -> f32 {
+    let value = bitcast<f32>(filter_bits.w);
     return select(value, -1.0 - value, value < 0.0);
 }
 

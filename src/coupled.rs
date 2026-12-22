@@ -1,4 +1,4 @@
-//! Rigid bodies, a soft body, grains and material points in one GPU world.
+//! Rigid bodies, soft bodies, grains and material points in one GPU world.
 //!
 //! Every step is accepted or rejected by all of them together.
 
@@ -14,7 +14,7 @@ use crate::{
     world::{bounded, lane, valid_wrench, xyz, BodyRecord},
     ColliderShape, Error, GrainSettings, GrainSnapshot, GrainWorld, Impulse, ImpulsePoint,
     MaterialSettings, MaterialSnapshot, MaterialWorld, RobotGpuContext, RobotScene, RobotSnapshot,
-    RobotWorld, SoftSettings, SoftSnapshot, SoftWorld, StepReport, WorldStatus,
+    RobotWorld, SoftNodeState, SoftSettings, SoftWorld, StepReport, WorldStatus,
 };
 
 const NONE: u32 = u32::MAX;
@@ -121,17 +121,21 @@ pub struct SoftAttachment {
     pub local_anchor: Vec3,
 }
 
-/// The soft body of a [`CoupledScene`].
+/// One of the soft bodies of a [`CoupledScene`].
 #[derive(Clone, Copy, Debug)]
 pub struct CoupledSoftBody<'a> {
     /// `collision` tells what the surface touches. Colliders of every supported
     /// shape count as shapes, and capsules also as spheres.
     pub description: &'a SoftBodyDesc,
-    /// The scene's step and gravity replace those in `settings.step`.
-    pub settings: SoftSettings,
-    /// Slots for [`SoftWorld::set_target`].
+    /// Slots for [`CoupledWorld::set_soft_target`].
     pub target_nodes: &'a [u32],
     pub attachments: &'a [SoftAttachment],
+}
+
+impl<'a> CoupledSoftBody<'a> {
+    pub fn new(description: &'a SoftBodyDesc) -> Self {
+        Self { description, target_nodes: &[], attachments: &[] }
+    }
 }
 
 /// The material points of a [`CoupledScene`].
@@ -152,7 +156,10 @@ pub struct CoupledScene<'a> {
     /// Colliders that only touch rigid bodies. Soft bodies, grains and material
     /// see boxes, capsules and half-spaces, so the others must be listed here.
     pub ignored_colliders: &'a [usize],
-    pub soft: Option<CoupledSoftBody<'a>>,
+    /// Soft bodies pass through each other.
+    pub soft: &'a [CoupledSoftBody<'a>],
+    /// For all soft bodies. The scene's step and gravity replace those in `step`.
+    pub soft_settings: SoftSettings,
     /// Makes room for grains. The scene's step and gravity replace those here.
     pub grains: Option<GrainSettings>,
     pub material: Option<CoupledMaterial<'a>>,
@@ -173,7 +180,8 @@ impl<'a> CoupledScene<'a> {
         Self {
             rigid,
             ignored_colliders: &[],
-            soft: None,
+            soft: &[],
+            soft_settings: SoftSettings::default(),
             grains: None,
             material: None,
             coupling_iterations: 16,
@@ -188,6 +196,8 @@ impl<'a> CoupledScene<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceContactSample {
     pub collider: usize,
+    /// Index of the soft body, which owns the triangle and the nodes.
+    pub soft: usize,
     pub triangle: u32,
     pub nodes: [u32; 3],
     /// Barycentric weights of the touched point.
@@ -199,16 +209,25 @@ pub struct SurfaceContactSample {
     pub force: Vec3,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoupledSoftState {
+    pub nodes: Vec<SoftNodeState>,
+    /// Force of each target slot on its node, averaged over the last step.
+    pub target_forces: Vec<[f32; 3]>,
+    /// Force of each attachment on its node, or zero while the world is
+    /// rejected. The body feels the opposite.
+    pub attachment_forces: Vec<Vec3>,
+}
+
 #[derive(Debug)]
 pub struct CoupledSnapshot {
     pub rigid: RobotSnapshot,
-    pub soft: Option<SoftSnapshot>,
+    /// In the order of the scene.
+    pub soft: Vec<CoupledSoftState>,
     pub grains: Option<GrainSnapshot>,
     pub material: Option<MaterialSnapshot>,
     /// Empty while the world is rejected.
     pub surface_contacts: Vec<SurfaceContactSample>,
-    /// Force of every attachment on its node. The body feels the opposite.
-    pub attachment_forces: Vec<Vec3>,
     /// Largest gap or slip between rigid and soft bodies after the last turn.
     pub interface_residual: f32,
     /// Farthest move of the soft side in the last turn.
@@ -273,7 +292,7 @@ impl SceneLanes {
     }
 }
 
-/// Rigid bodies with an optional soft body, grains and material points that
+/// Rigid bodies with optional soft bodies, grains and material points that
 /// push each other. A step that any part rejects changes none of them and
 /// freezes the world until [`resume`](Self::resume).
 pub struct CoupledWorld {
@@ -289,9 +308,7 @@ pub struct CoupledWorld {
     coupling_iterations: u32,
     /// Collider of every solid.
     solid_colliders: Vec<usize>,
-    /// Place of every attachment among those sorted by body.
-    attachment_order: Vec<usize>,
-    pub(crate) surface: Vec<[u32; 3]>,
+    pub(crate) merged: Merged,
     pub(crate) bodies: Vec<BodyInfo>,
     uniform: wgpu::Buffer,
     report: wgpu::Buffer,
@@ -334,63 +351,63 @@ impl CoupledWorld {
         let mut lanes = SceneLanes::default();
         let (solid_colliders, body_solids) = pack_shapes(scene, &mut lanes)?;
         let solids = solid_colliders.len();
-        let empty = SoftBodyDesc::default();
-        let description = scene.soft.map_or(&empty, |soft| soft.description);
-        let touching = description.collision != SoftCollision::Disabled;
-        let surface = if touching { &description.surface[..] } else { &[] };
-        let round = description.collision != SoftCollision::FrictionalShapes;
-        let friction = match description.collision {
-            SoftCollision::FrictionlessSpheres => 0.0,
-            _ => description.friction,
-        };
-        let filter = description.filter;
-        lanes.0.push([
-            filter.category,
-            filter.mask,
-            filter.group as u32,
-            (if round { -1.0 - friction } else { friction }).to_bits(),
-        ]);
+        let mut merged = Merged::new(scene.soft)?;
+        let first_filter = lanes.0.len();
+        for soft in scene.soft {
+            let SoftBodyDesc { filter, friction, collision, .. } = *soft.description;
+            let friction = match collision {
+                SoftCollision::FrictionlessSpheres => 0.0,
+                _ => friction,
+            };
+            let round = collision != SoftCollision::FrictionalShapes;
+            lanes.0.push([
+                filter.category,
+                filter.mask,
+                filter.group as u32,
+                (if round { -1.0 - friction } else { friction }).to_bits(),
+            ]);
+        }
         let first_triangle = lanes.0.len();
-        lanes.0.extend(surface.iter().map(|&[a, b, c]| [a, b, c, 0]));
-        // One triangle speaks for every node on the surface.
+        lanes.0.extend(merged.touching.iter().map(|&index| {
+            let face = &merged.surface[index];
+            let [a, b, c] = face.nodes;
+            [a, b, c, (first_filter + face.soft) as u32]
+        }));
+        // One triangle speaks for every node on a surface.
         let first_node = lanes.0.len();
-        let mut listed = vec![false; description.nodes.len()];
-        for (triangle, nodes) in (0..).zip(surface) {
-            for (corner, &node) in (0..).zip(nodes) {
-                let listed = listed.get_mut(node as usize).ok_or(NODE_MISSING)?;
-                if !std::mem::replace(listed, true) {
+        let mut listed = vec![false; merged.description.nodes.len()];
+        for (triangle, &index) in (0..).zip(&merged.touching) {
+            for (corner, &node) in (0..).zip(&merged.surface[index].nodes) {
+                if !std::mem::replace(&mut listed[node as usize], true) {
                     lanes.0.push([triangle, corner, node, 0]);
                 }
             }
         }
         let surface_nodes = lanes.0.len() - first_node;
-        let (attachments, body_attachments, attachment_order) =
-            pack_attachments(scene.soft.as_ref(), bodies)?;
+        let (attachments, body_attachments) = merged.pack_attachments(bodies)?;
         let first_link = lanes.0.len();
         lanes.0.extend(body_solids.iter().zip(&body_attachments).map(|(&s, &a)| [s, a, 0, 0]));
 
-        let soft = scene
-            .soft
-            .map(|soft| {
+        let nodes = merged.description.nodes.len();
+        let soft = (nodes > 0)
+            .then(|| {
+                let iterations = scene.soft_settings.step.iterations;
                 let settings = SoftSettings {
-                    step: crate::Settings { iterations: soft.settings.step.iterations, ..step },
-                    ..soft.settings
+                    step: crate::Settings { iterations, ..step },
+                    ..scene.soft_settings
                 };
-                let description =
-                    SoftBodyDesc { collision: SoftCollision::Disabled, ..description.clone() };
-                let mut targets = soft.target_nodes.to_vec();
+                let mut targets = merged.targets.clone();
                 targets.extend(attachments.iter().map(|attachment| attachment.ids[1]));
-                SoftWorld::with_pointer(base, settings, &description, &targets, &[], true)
+                SoftWorld::with_pointer(base, settings, &merged.description, &targets, &[], true)
             })
             .transpose()?;
-        let triangles = surface.len();
-        let nodes = description.nodes.len();
+        let triangles = merged.touching.len();
         let solid_records = vec![SolidRecord::zeroed(); (2 * solids + triangles).max(1)];
         let grains = scene
             .grains
             .map(|settings| {
                 let settings = GrainSettings { dt: step.dt, gravity: step.gravity, ..settings };
-                let around = [triangles, if touching { nodes } else { 0 }].map(|n| n as u32);
+                let around = [triangles, if triangles > 0 { nodes } else { 0 }].map(|n| n as u32);
                 GrainWorld::surrounded(base, settings, solid_records.clone(), solids, Some(around))
             })
             .transpose()?;
@@ -427,12 +444,7 @@ impl CoupledWorld {
             grid: grid.map_or([0.0; 4], |grid| lane(grid.origin.to_array(), grid.spacing)),
             grid_size: [x, y, z, material_contacts as u32],
             lanes: [first_triangle, first_node, first_link, surface_nodes].map(|n| n as u32),
-            places: [
-                scene.soft.map_or(0, |soft| soft.target_nodes.len()) as u32,
-                large.coupled_word as u32,
-                0,
-                0,
-            ],
+            places: [merged.targets.len() as u32, large.coupled_word as u32, 0, 0],
             ..Params::zeroed()
         };
 
@@ -535,8 +547,7 @@ impl CoupledWorld {
             max_interface_residual: scene.max_interface_residual,
             coupling_iterations: scene.coupling_iterations,
             solid_colliders,
-            attachment_order,
-            surface: description.surface.clone(),
+            merged,
             bodies: bodies
                 .iter()
                 .enumerate()
@@ -564,9 +575,37 @@ impl CoupledWorld {
         &mut self.rigid
     }
 
-    /// The soft part, for its targets, forces and buffers.
+    /// All soft bodies in one world, for its buffers and
+    /// [`soft_nodes`](Self::soft_nodes).
     pub fn soft(&mut self) -> Option<&mut SoftWorld> {
         self.soft.as_mut()
+    }
+
+    /// Where the nodes of a soft body are among those of all.
+    pub fn soft_nodes(&self, soft: usize) -> Option<std::ops::Range<u32>> {
+        self.merged.parts.get(soft).map(|part| part.nodes.clone())
+    }
+
+    /// Soft body and local index of a triangle that a grain touches.
+    pub fn surface_owner(&self, triangle: u32) -> Option<(usize, u32)> {
+        let face = &self.merged.surface[*self.merged.touching.get(triangle as usize)?];
+        Some((face.soft, face.triangle))
+    }
+
+    /// Pull the node of a target slot toward a point with a spring in N/m, or
+    /// let it go.
+    pub fn set_soft_target(
+        &mut self,
+        soft: usize,
+        slot: usize,
+        target: Option<([f32; 3], f32)>,
+    ) -> Result<(), Error> {
+        let slots = self.merged.parts.get(soft).map(|part| part.targets.clone());
+        let slot = slots.and_then(|mut slots| slots.nth(slot));
+        match (slot, &mut self.soft) {
+            (Some(slot), Some(world)) => world.set_target(slot, target),
+            _ => Err(Error::InvalidInput("invalid soft body target")),
+        }
     }
 
     /// The grains, which come and go between steps.
@@ -893,35 +932,12 @@ impl CoupledWorld {
                     .map(|record| self.sample(record)),
             );
         }
-        let mut attachment_forces = vec![Vec3::ZERO; self.attachment_order.len()];
-        if fault == 0 && !attachment_forces.is_empty() {
-            let size = self.attachments.size();
-            let records: Vec<AttachmentRecord> =
-                read_ranges(&self.context.base, &[(&self.attachments, 0, size)], |parts| {
-                    unpack_records(parts[0])
-                })?;
-            let dt = self.params.gravity_dt[3];
-            for (force, &place) in attachment_forces.iter_mut().zip(&self.attachment_order) {
-                let record = records[place];
-                *force = Vec3::from(xyz(record.dual)) * (record.local_mass[3] / (dt * dt));
-            }
-        }
         Ok(CoupledSnapshot {
             rigid: self.rigid.snapshot()?,
-            soft: self
-                .soft
-                .as_mut()
-                .map(|soft| {
-                    let mut snapshot = soft.snapshot()?;
-                    // The last targets are the attachments.
-                    snapshot.target_forces.truncate(self.params.places[0] as usize);
-                    Ok::<_, Error>(snapshot)
-                })
-                .transpose()?,
+            soft: self.soft_states(fault == 0)?,
             grains: self.grains.as_mut().map(|grains| grains.snapshot(true)).transpose()?,
             material: self.material.as_mut().map(MaterialWorld::snapshot).transpose()?,
             surface_contacts,
-            attachment_forces,
             interface_residual: f32::from_bits(residual),
             interface_update: f32::from_bits(update),
             surface_pairs,
@@ -932,14 +948,42 @@ impl CoupledWorld {
         })
     }
 
+    fn soft_states(&mut self, accepted: bool) -> Result<Vec<CoupledSoftState>, Error> {
+        let Some(world) = &mut self.soft else { return Ok(Vec::new()) };
+        let snapshot = world.snapshot()?;
+        let order = &self.merged.attachment_places;
+        let mut forces = vec![Vec3::ZERO; order.len()];
+        if accepted && !order.is_empty() {
+            let size = self.attachments.size();
+            let records: Vec<AttachmentRecord> =
+                read_ranges(&self.context.base, &[(&self.attachments, 0, size)], |parts| {
+                    unpack_records(parts[0])
+                })?;
+            let dt = self.params.gravity_dt[3];
+            for (force, &place) in forces.iter_mut().zip(order) {
+                let record = records[place];
+                *force = Vec3::from(xyz(record.dual)) * (record.local_mass[3] / (dt * dt));
+            }
+        }
+        let part = |part: &Part| CoupledSoftState {
+            nodes: snapshot.nodes[part.nodes.start as usize..part.nodes.end as usize].to_vec(),
+            target_forces: snapshot.target_forces[part.targets.clone()].to_vec(),
+            attachment_forces: forces[part.attachments.clone()].to_vec(),
+        };
+        Ok(self.merged.parts.iter().map(part).collect())
+    }
+
     fn sample(&self, record: &ContactRecord) -> SurfaceContactSample {
         let normal = Vec3::from(xyz(record.normal_penalty));
         let pull = normal * record.local_dual[3] + Vec3::from(xyz(record.tangent_dual));
         let [a, b, c, _] = record.nodes;
+        let face = &self.merged.surface[self.merged.touching[record.key[1] as usize]];
+        let first = self.merged.parts[face.soft].nodes.start;
         SurfaceContactSample {
             collider: self.solid_colliders[record.key[0] as usize],
-            triangle: record.key[1],
-            nodes: [a, b, c],
+            soft: face.soft,
+            triangle: face.triangle,
+            nodes: [a, b, c].map(|node| node - first),
             weights: xyz(record.weights_limit),
             point: xyz(record.point_radius).into(),
             normal,
@@ -987,8 +1031,6 @@ impl Subdivided for CoupledWorld {
         &mut self.restarts
     }
 }
-
-const NODE_MISSING: Error = Error::InvalidInput("a soft surface needs existing nodes");
 
 /// The most fundamental reason of a fault word.
 fn failure(fault: u32, only_material: bool) -> Option<StepFailure> {
@@ -1054,41 +1096,128 @@ fn pack_shapes(
     Ok((order, firsts))
 }
 
-type PackedAttachments = (Vec<AttachmentRecord>, Vec<u32>, Vec<usize>);
+/// What one soft body owns of the merged lists.
+pub(crate) struct Part {
+    pub nodes: std::ops::Range<u32>,
+    targets: std::ops::Range<usize>,
+    attachments: std::ops::Range<usize>,
+}
 
-/// Sort the attachments by body. Also returns the first of every body, and the
-/// place of each attachment.
-fn pack_attachments(
-    soft: Option<&CoupledSoftBody<'_>>,
-    bodies: &[crate::Body],
-) -> Result<PackedAttachments, Error> {
-    let given = soft.map_or(&[][..], |soft| soft.attachments);
-    let mut order: Vec<_> = (0..given.len()).collect();
-    order.sort_by_key(|&index| given[index].body);
-    let mut places = vec![0; given.len()];
-    let mut records = Vec::with_capacity(given.len());
-    for (place, &index) in order.iter().enumerate() {
-        places[index] = place;
-        let SoftAttachment { node, body, local_anchor } = given[index];
-        let mass = soft
-            .and_then(|soft| soft.description.nodes.get(node as usize))
-            .map(|node| node.mass)
-            .filter(|&mass| mass > 0.0);
-        let (Some(mass), true) = (mass, bounded(local_anchor.to_array(), 1.0e6)) else {
-            return Err(Error::InvalidInput("attachments need a movable node and finite anchor"));
+/// A triangle with merged nodes, its soft body and its index there.
+pub(crate) struct Face {
+    pub nodes: [u32; 3],
+    pub soft: usize,
+    pub triangle: u32,
+}
+
+/// All soft bodies as one.
+pub(crate) struct Merged {
+    /// Without surface or collision.
+    description: SoftBodyDesc,
+    pub parts: Vec<Part>,
+    pub surface: Vec<Face>,
+    /// Triangles that touch things.
+    touching: Vec<usize>,
+    targets: Vec<u32>,
+    attachments: Vec<SoftAttachment>,
+    /// Place of every attachment among those sorted by body.
+    attachment_places: Vec<usize>,
+}
+
+impl Merged {
+    fn new(soft: &[CoupledSoftBody<'_>]) -> Result<Self, Error> {
+        let mut merged = Self {
+            description: SoftBodyDesc::default(),
+            parts: Vec::new(),
+            surface: Vec::new(),
+            touching: Vec::new(),
+            targets: Vec::new(),
+            attachments: Vec::new(),
+            attachment_places: Vec::new(),
         };
-        let inverse_mass = bodies.get(body).ok_or(Error::InvalidBody(body))?.inverse_mass;
-        let mass = if inverse_mass > 0.0 { (mass / inverse_mass).sqrt() } else { mass };
-        records.push(AttachmentRecord {
-            ids: [body as u32, node, 0, 0],
-            local_mass: lane(local_anchor.to_array(), mass),
-            ..AttachmentRecord::zeroed()
-        });
+        let all = &mut merged.description;
+        for (index, soft) in soft.iter().enumerate() {
+            let description = soft.description;
+            description.validate()?;
+            let first = all.nodes.len() as u32;
+            let last = first + description.nodes.len() as u32;
+            let known = |node: &u32| *node < last - first;
+            if !soft.target_nodes.iter().chain(soft.attachments.iter().map(|a| &a.node)).all(known)
+            {
+                return Err(Error::InvalidInput("a target or attachment lacks its soft node"));
+            }
+            all.nodes.extend_from_slice(&description.nodes);
+            all.edges.extend(description.edges.iter().map(|edge| edge.map(|node| node + first)));
+            all.tetrahedra
+                .extend(description.tetrahedra.iter().map(|cell| cell.map(|node| node + first)));
+            let spread = |values: &[f32], value: f32, count: usize| match values {
+                [] => vec![value; count],
+                _ => values.to_vec(),
+            };
+            all.edge_compliances.extend(spread(
+                &description.edge_compliances,
+                description.edge_compliance,
+                description.edges.len(),
+            ));
+            all.volume_compliances.extend(spread(
+                &description.volume_compliances,
+                description.volume_compliance,
+                description.tetrahedra.len(),
+            ));
+            let faces = merged.surface.len();
+            merged.surface.extend((0..).zip(&description.surface).map(|(triangle, nodes)| Face {
+                nodes: nodes.map(|node| node + first),
+                soft: index,
+                triangle,
+            }));
+            if description.collision != SoftCollision::Disabled {
+                merged.touching.extend(faces..merged.surface.len());
+            }
+            let [targets, attachments] = [merged.targets.len(), merged.attachments.len()];
+            merged.targets.extend(soft.target_nodes.iter().map(|node| node + first));
+            merged.attachments.extend(
+                soft.attachments.iter().map(|a| SoftAttachment { node: a.node + first, ..*a }),
+            );
+            merged.parts.push(Part {
+                nodes: first..last,
+                targets: targets..merged.targets.len(),
+                attachments: attachments..merged.attachments.len(),
+            });
+        }
+        Ok(merged)
     }
-    let firsts = (0..=bodies.len())
-        .map(|body| records.partition_point(|record| (record.ids[0] as usize) < body) as u32)
-        .collect();
-    Ok((records, firsts, places))
+
+    /// Sort the attachments by body. Also returns the first of every body.
+    fn pack_attachments(
+        &mut self,
+        bodies: &[crate::Body],
+    ) -> Result<(Vec<AttachmentRecord>, Vec<u32>), Error> {
+        let mut order: Vec<_> = (0..self.attachments.len()).collect();
+        order.sort_by_key(|&index| self.attachments[index].body);
+        self.attachment_places = vec![0; order.len()];
+        let mut records = Vec::with_capacity(order.len());
+        for (place, &index) in order.iter().enumerate() {
+            self.attachment_places[index] = place;
+            let SoftAttachment { node, body, local_anchor } = self.attachments[index];
+            let mass = self.description.nodes[node as usize].mass;
+            if !(mass > 0.0 && bounded(local_anchor.to_array(), 1.0e6)) {
+                return Err(Error::InvalidInput(
+                    "attachments need a movable node and finite anchor",
+                ));
+            }
+            let inverse_mass = bodies.get(body).ok_or(Error::InvalidBody(body))?.inverse_mass;
+            let mass = if inverse_mass > 0.0 { (mass / inverse_mass).sqrt() } else { mass };
+            records.push(AttachmentRecord {
+                ids: [body as u32, node, 0, 0],
+                local_mass: lane(local_anchor.to_array(), mass),
+                ..AttachmentRecord::zeroed()
+            });
+        }
+        let firsts = (0..=bodies.len())
+            .map(|body| records.partition_point(|record| (record.ids[0] as usize) < body) as u32)
+            .collect();
+        Ok((records, firsts))
+    }
 }
 
 const _: () = {

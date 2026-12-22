@@ -67,10 +67,11 @@ fn couple_moved_solids(@builtin(global_invocation_id) id: vec3u) {
 fn write_triangle(index: u32, corners: array<vec4f, 3>, velocities: array<vec3f, 3>) {
     let nodes = scene[params.lanes.x + index];
     let at = 2u * params.counts.y + index;
+    let filter_bits = surface_filter(index);
     solids[at] = Solid(corners[0], corners[1], corners[2],
         vec4f(velocities[0], bitcast<f32>(nodes.x)), vec4f(velocities[1], bitcast<f32>(nodes.y)),
         vec4f(velocities[2], bitcast<f32>(nodes.z)),
-        vec4u(surface_filter().xyz, bitcast<u32>(surface_friction())));
+        vec4u(filter_bits.xyz, bitcast<u32>(surface_friction(filter_bits))));
 }
 
 @compute @workgroup_size(64)

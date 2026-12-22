@@ -14,10 +14,11 @@ pub enum CoupledTarget {
     /// A fixed or kinematic body, or a collider of the world. It hides what is
     /// behind it.
     FixedBody(Option<usize>),
-    Node(u32),
-    FixedNode(u32),
+    /// Soft body and node.
+    Node(usize, u32),
+    FixedNode(usize, u32),
     /// Inside of a soft body's triangle, which hides what is behind it.
-    Surface(u32),
+    Surface(usize, u32),
     Grain(GrainId),
     /// One of the material points.
     Material(usize),
@@ -26,7 +27,7 @@ pub enum CoupledTarget {
 impl CoupledTarget {
     /// Whether the pointer can drag it.
     pub fn is_movable(&self) -> bool {
-        matches!(self, Self::Body(_) | Self::Node(_) | Self::Grain(_) | Self::Material(_))
+        matches!(self, Self::Body(_) | Self::Node(..) | Self::Grain(_) | Self::Material(_))
     }
 }
 
@@ -73,19 +74,21 @@ impl CoupledWorld {
                 None => point,
             });
         }
-        if let Some(soft) = &snapshot.soft {
-            for (index, node) in (0..).zip(&soft.nodes) {
+        for (soft, state) in snapshot.soft.iter().enumerate() {
+            for (index, node) in (0..).zip(&state.nodes) {
                 let target = if node.inverse_mass > 0.0 {
-                    CoupledTarget::Node(index)
+                    CoupledTarget::Node(soft, index)
                 } else {
-                    CoupledTarget::FixedNode(index)
+                    CoupledTarget::FixedNode(soft, index)
                 };
                 nearest.marker(target, Vec3::from(node.position), node_radius);
             }
-            for (index, face) in (0..).zip(&self.surface) {
-                let corners = face.map(|node| Vec3::from(soft.nodes[node as usize].position));
-                nearest.triangle(CoupledTarget::Surface(index), corners);
-            }
+        }
+        for face in &self.merged.surface {
+            let first = self.merged.parts[face.soft].nodes.start;
+            let nodes = &snapshot.soft[face.soft].nodes;
+            let corners = face.nodes.map(|node| nodes[(node - first) as usize].position.into());
+            nearest.triangle(CoupledTarget::Surface(face.soft, face.triangle), corners);
         }
         for (id, grain) in snapshot.grains.iter().flat_map(|grains| &grains.grains) {
             let target = CoupledTarget::Grain(*id);
@@ -157,7 +160,7 @@ impl CoupledPointer {
         let Some(hit) = hit else { return Ok(()) };
         let centered = matches!(
             hit.target,
-            CoupledTarget::Node(_) | CoupledTarget::FixedNode(_) | CoupledTarget::Material(_)
+            CoupledTarget::Node(..) | CoupledTarget::FixedNode(..) | CoupledTarget::Material(_)
         );
         let Some(drag) = Drag::new(&ray, hit.point, hit.local, centered) else { return Ok(()) };
         self.hit = Some(hit);
@@ -207,9 +210,10 @@ impl CoupledPointer {
             CoupledTarget::Body(body) => {
                 world.set_body_target(body, Some((hit.local, position, stiffness)))?;
             }
-            CoupledTarget::Node(node) => {
+            CoupledTarget::Node(soft, node) => {
+                let first = world.merged.parts[soft].nodes.start;
                 if let Some(soft) = world.soft() {
-                    soft.set_pointer(Some((node, position.to_array(), stiffness)));
+                    soft.set_pointer(Some((first + node, position.to_array(), stiffness)));
                 }
             }
             CoupledTarget::Grain(grain) => {
@@ -247,7 +251,7 @@ impl CoupledPointer {
         let (Some(hit), Some(grip)) = (hit, grip) else { return Ok(()) };
         match hit.target {
             CoupledTarget::Body(body) => world.set_body_target(body, None)?,
-            CoupledTarget::Node(_) => {
+            CoupledTarget::Node(..) => {
                 if let Some(soft) = world.soft() {
                     soft.set_pointer(None);
                 }

@@ -19,3 +19,18 @@ for name in joints world soft engine toys pointer; do
     g++ $flags "tests/reference/$name.cpp" "$out"/obj/*.o -o "$out/$name"
     "$out/$name" > "tests/reference/$name.txt"
 done
+
+# Canonical text and final positions of the scenes.
+g++ $flags archive/tools/scene_runner.cpp "$out"/obj/*.o -o "$out/scene_runner"
+mkdir -p tests/reference/scenes
+for scene in archive/assets/scenes/*.fscene tests/reference/everything.fscene; do
+    name="tests/reference/scenes/$(basename "$scene" .fscene)"
+    "$out/scene_runner" "$scene" --canonical > "$name.fscene"
+    "$out/scene_runner" "$scene" 600 > "$name.json" &
+done
+wait
+
+# Scenes that the app builds in code.
+g++ $flags tests/reference/recipes.cpp "$out"/obj/*.o -o "$out/recipes"
+mkdir -p tests/reference/recipes
+"$out/recipes" tests/reference/recipes

@@ -1720,9 +1720,6 @@ impl PhysicsWorld {
         for force in &state.forces {
             let idle = match &force.kind {
                 ForceKind::Attachment(_) | ForceKind::Surface(_) => true,
-                ForceKind::Joint(joint) => {
-                    joint.linear_stiffness == 0.0 && joint.angular_stiffness == 0.0
-                }
                 ForceKind::Manifold(manifold) => manifold.contacts.is_empty(),
                 _ => false,
             };

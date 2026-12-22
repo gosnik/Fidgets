@@ -187,12 +187,12 @@ divided as in a `GrainWorld`.
 
 ## Coupled worlds
 
-`CoupledWorld` steps rigid bodies, a soft body, grains and material points
+`CoupledWorld` steps rigid bodies, soft bodies, grains and material points
 together on the GPU, so that they push each other:
 
 ```rust
 let mut world = CoupledWorld::new(&context, &CoupledScene {
-    soft: Some(CoupledSoftBody { description: &cloth, settings, target_nodes: &[], attachments: &pins }),
+    soft: &[CoupledSoftBody { attachments: &pins, ..CoupledSoftBody::new(&cloth) }, CoupledSoftBody::new(&net)],
     grains: Some(GrainSettings::default()),
     material: Some(CoupledMaterial { settings: slime, grid, points: &points }),
     ..CoupledScene::new(RobotScene { bodies: &bodies, colliders: &colliders, ..Default::default() })
@@ -217,9 +217,45 @@ bodies solve in turns, `coupling_iterations` times per step, and
 turn repeats all rigid and soft iterations, so a coupled step costs much more
 than a step of a part alone. Coupled worlds have no sleeping.
 
+Every soft body keeps its own nodes, materials, friction, collision policy and
+filter, and targets, attachments, snapshots, contacts and picks name it by its
+index. Soft bodies pass through each other, as in the C++ engine. There is one
+material domain at most.
+
 `CoupledPointer` drags bodies, soft nodes, grains and material with a mouse ray:
 `begin` on press, `move_to` on motion, `advance` before every step and `release`.
 `pick` only looks. `cpu::WorldPointer` does the same for a `PhysicsWorld`.
+
+## Scenes
+
+`scene::Scene` reads the `.fscene` files of the C++ engine, versions 1 to 9, and
+writes version 9 with the same bytes as its writer. `Scene::instantiate` makes a
+`cpu::PhysicsWorld` with the timed commands of the scene, and `SceneWorld` runs
+the scene on the GPU:
+
+```rust
+let scene = Scene::read(&std::fs::read_to_string("tray.fscene")?)?;
+let mut gpu = SceneWorld::new(&context, &scene)?;
+gpu.advance(120)?;
+```
+
+The reader is a little stricter than the C++ one: each number must be a whole
+word, and names must be UTF-8. `SceneWorld` takes one material at most. Stacked
+boxes rest in contact there, while they sink a margin of 1 cm into each other on
+the CPU.
+
+`cargo run --release --bin scene_runner -- FILE [STEPS]` steps a scene on the
+CPU without a window and prints where everything ends, as JSON. `--canonical`
+in place of the steps rewrites the scene. The output equals that of the C++
+runner byte for byte.
+
+`cargo run --release --example scene_timing -- FILE...` compares both backends
+with real time. On an RTX 5080 the tray and the mechanism board of the C++ app
+(steps of 8.33 ms, 4 iterations in 4 turns) take about 1.4 ms and 0.9 ms per
+step on the GPU, and its combined playground 1.1 ms per step of 3.75 ms. The
+grain and membrane tray needs steps of 0.125 ms and takes 1.1 ms for each, so it
+is far from real time on the GPU. All of these small scenes are faster on the
+CPU, where that tray runs at 6 times real time.
 
 ## CPU solvers
 
@@ -270,6 +306,10 @@ material points in one world with step halving, sleeping and stable handles.
   forces start cold every step. `tests/coupled.rs` compares the coupled GPU world
   with the CPU world, and `tests/cpu_pointer.rs` compares picks and drags with
   the C++ pointer.
+- `scene.rs` ports `scene.cpp` and `scene_world.rs` the setup of
+  `compute/rigid_world.cpp`. `tests/scene.rs` compares the text and the runner
+  with the C++ output for every archived scene and recipe, and
+  `tests/scene_world.rs` compares both backends.
 - `cpu/world.rs` ports `PhysicsWorld`. `tests/cpu_world.rs` and
   `tests/cpu_toys.rs` compare it and the two toys with the C++ output.
 - `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and

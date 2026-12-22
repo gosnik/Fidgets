@@ -37,9 +37,9 @@ struct Case {
     turns: u32,
     residual_limit: f32,
     bodies: Vec<BodyDesc>,
-    soft: Option<SoftBodyDesc>,
-    /// Node, body and local anchor.
-    attachments: Vec<(u32, usize, Vec3)>,
+    soft: Vec<SoftBodyDesc>,
+    /// Soft body, node, body and local anchor.
+    attachments: Vec<(usize, u32, usize, Vec3)>,
     grains: Vec<GrainDesc>,
     points: Vec<MpmPoint>,
 }
@@ -53,7 +53,7 @@ impl Default for Case {
             turns: 24,
             residual_limit: 0.0,
             bodies: Vec::new(),
-            soft: None,
+            soft: Vec::new(),
             attachments: Vec::new(),
             grains: Vec::new(),
             points: Vec::new(),
@@ -64,7 +64,7 @@ impl Default for Case {
 struct Cpu {
     world: PhysicsWorld,
     bodies: Vec<BodyId>,
-    mesh: Option<MeshId>,
+    meshes: Vec<MeshId>,
     grains: Vec<GrainId>,
     material: Option<MpmId>,
 }
@@ -124,14 +124,15 @@ impl Case {
         world.set_coupling_iterations(self.turns, 0.0).unwrap();
         world.set_surface_warm_starting(false);
         let bodies: Vec<_> = self.bodies.iter().map(|b| world.create_body(b).unwrap()).collect();
-        let mesh = self.soft.clone().map(|soft| world.create_mesh(soft).unwrap());
-        for &(node, body, anchor) in &self.attachments {
-            world.attach(mesh.unwrap(), node, bodies[body], anchor).unwrap();
+        let meshes: Vec<_> =
+            self.soft.iter().map(|soft| world.create_mesh(soft.clone()).unwrap()).collect();
+        for &(mesh, node, body, anchor) in &self.attachments {
+            world.attach(meshes[mesh], node, bodies[body], anchor).unwrap();
         }
         let grains = self.grains.iter().map(|grain| world.create_grain(grain).unwrap()).collect();
         let material =
             (!self.points.is_empty()).then(|| world.create_mpm(GRID, self.points.clone()).unwrap());
-        Cpu { world, bodies, mesh, grains, material }
+        Cpu { world, bodies, meshes, grains, material }
     }
 
     fn gpu(&self) -> Gpu {
@@ -142,11 +143,15 @@ impl Case {
         let mut bodies = Vec::new();
         let mut colliders = Vec::new();
         let mut kinematic = Vec::new();
+        let mut groups = Vec::new();
         for (index, desc) in self.bodies.iter().enumerate() {
             let (body, shape) = rigid_body(desc);
             bodies.push(body);
             let mut collider = Collider::new(Some(index), shape);
             collider.friction = desc.friction;
+            collider.membership = desc.filter.category;
+            collider.collision_mask = desc.filter.mask;
+            groups.push(desc.filter.group);
             colliders.push(collider);
             if desc.motion == Motion::Kinematic {
                 kinematic.push(index);
@@ -157,18 +162,22 @@ impl Case {
             gravity: [0.0, 0.0, self.gravity],
             iterations: self.iterations,
         };
-        let attachments: Vec<_> = self
-            .attachments
+        let mut attachments = vec![Vec::new(); self.soft.len()];
+        for &(mesh, node, body, local_anchor) in &self.attachments {
+            attachments[mesh].push(SoftAttachment { node, body, local_anchor });
+        }
+        let soft: Vec<_> = self
+            .soft
             .iter()
-            .map(|&(node, body, local_anchor)| SoftAttachment { node, body, local_anchor })
+            .zip(&attachments)
+            .map(|(soft, attachments)| CoupledSoftBody {
+                attachments,
+                ..CoupledSoftBody::new(soft)
+            })
             .collect();
         let mut scene = CoupledScene {
-            soft: self.soft.as_ref().map(|description| CoupledSoftBody {
-                description,
-                settings: SoftSettings { step: settings, damping: 0.0, ..SoftSettings::default() },
-                target_nodes: &[],
-                attachments: &attachments,
-            }),
+            soft: &soft,
+            soft_settings: SoftSettings { step: settings, damping: 0.0, ..SoftSettings::default() },
             grains: (!self.grains.is_empty())
                 .then(|| GrainSettings { damping: 0.0, ..GrainSettings::default() }),
             material: (!self.points.is_empty()).then_some(CoupledMaterial {
@@ -183,6 +192,7 @@ impl Case {
                 bodies: &bodies,
                 colliders: &colliders,
                 kinematic_bodies: &kinematic,
+                collision_groups: &groups,
                 ..RobotScene::default()
             })
         };
@@ -217,8 +227,8 @@ impl Case {
             let spin = state.angular_velocity - Vec3::from(body.angular_velocity);
             add(v(turn, 0.0, 0.0), spin * 0.1);
         }
-        if let (Some(mesh), Some(soft)) = (cpu.mesh, &snapshot.soft) {
-            for (a, b) in cpu.world.mesh(mesh).unwrap().nodes().iter().zip(&soft.nodes) {
+        for (mesh, soft) in cpu.meshes.iter().zip(&snapshot.soft) {
+            for (a, b) in cpu.world.mesh(*mesh).unwrap().nodes().iter().zip(&soft.nodes) {
                 add(a.position - Vec3::from(b.position), a.velocity - Vec3::from(b.velocity));
             }
         }
@@ -360,18 +370,18 @@ fn attachments_match_the_cpu_solver() {
                 ..cube(Vec3::splat(0.2), v(0.45, 0.45, 1.6), 1.0)
             },
         ],
-        soft: Some(cloth),
-        attachments: vec![(15, 1, v(0.0, 0.0, -0.1)), (0, 0, v(0.0, 0.05, 0.15))],
+        soft: vec![cloth],
+        attachments: vec![(0, 15, 1, v(0.0, 0.0, -0.1)), (0, 0, 0, v(0.0, 0.05, 0.15))],
         ..Case::default()
     };
     let (worst, snapshot, _) = case.compare(80);
     within(worst, [1.0e-3, 1.0e-2]);
     assert!(snapshot.interface_residual < 1.0e-6);
     // The nodes are where the bodies hold them.
-    for &(node, body, anchor) in &case.attachments {
+    for &(_, node, body, anchor) in &case.attachments {
         let state = &snapshot.rigid.state.bodies[body];
         let held = Vec3::from(state.position) + Quat::from_array(state.orientation) * anchor;
-        let node = Vec3::from(snapshot.soft.as_ref().unwrap().nodes[node as usize].position);
+        let node = Vec3::from(snapshot.soft[0].nodes[node as usize].position);
         assert!((held - node).length() < 1.0e-5);
     }
 }
@@ -385,15 +395,15 @@ fn a_hanging_weight_pulls_its_attachment_with_its_weight() {
     let weight = cube(Vec3::splat(0.4), v(0.0, 0.0, 1.3), 100.0);
     let case = Case {
         bodies: vec![weight],
-        soft: Some(rope),
-        attachments: vec![(1, 0, v(0.0, 0.0, 0.2))],
+        soft: vec![rope],
+        attachments: vec![(0, 1, 0, v(0.0, 0.0, 0.2))],
         ..Case::default()
     };
     let mut world = case.gpu().world;
     let mut mean = Vec3::ZERO;
     for _ in 0..40 {
         world.advance(3).unwrap();
-        mean += ready(&mut world).attachment_forces[0] / 40.0;
+        mean += ready(&mut world).soft[0].attachment_forces[0] / 40.0;
     }
     let expected = mass(&weight) * case.gravity;
     assert!((mean - v(0.0, 0.0, expected)).length() < 0.03 * -expected, "{mean} {expected}");
@@ -419,7 +429,7 @@ fn contact_case() -> Case {
                 ..ball(0.3, v(0.4, -0.4, 0.7), 1.0)
             },
         ],
-        soft: Some(mat(6, 0.3, v(-0.75, -0.75, 1.0), true)),
+        soft: vec![mat(6, 0.3, v(-0.75, -0.75, 1.0), true)],
         ..Case::default()
     }
 }
@@ -451,12 +461,164 @@ fn soft_contacts_match_the_cpu_solver() {
 }
 
 #[test]
+fn several_soft_bodies_keep_apart_and_match_the_cpu_solver() {
+    let sheet = |x: f32, collision, friction, filter| SoftBodyDesc {
+        collision,
+        friction,
+        filter,
+        ..mat(5, 0.25, v(x - 0.5, -0.5, 1.0), true)
+    };
+    let any = CollisionFilter::default();
+    // Slippery and soft, rough with one stiff edge, only for balls, and one
+    // that some bodies ignore.
+    let mut slick = sheet(-3.0, SoftCollision::FrictionalShapes, 0.05, any);
+    slick.edge_compliance = 1.0e-3;
+    let mut rough = sheet(-1.5, SoftCollision::FrictionalShapes, 1.5, any);
+    rough.edge_compliances = vec![1.0e-4; rough.edges.len()];
+    rough.edge_compliances[20] = 1.0e-7;
+    let round = sheet(0.0, SoftCollision::FrictionlessSpheres, 0.9, any);
+    let picky = CollisionFilter { mask: 2, ..any };
+    let picky = sheet(1.5, SoftCollision::FrictionalSpheres, 0.7, picky);
+    let mut strand = SoftBodyDesc { edge_compliance: 1.0e-4, ..SoftBodyDesc::default() };
+    for x in [-3.0, -2.6, -2.2] {
+        strand.nodes.push(SoftNodeDesc::new(v(x, 0.0, 1.9), 0.5));
+    }
+    strand.edges = vec![[0, 1], [1, 2]];
+    let slide = v(0.8, 0.1, -0.6);
+    let brick = |x: f32| BodyDesc {
+        velocity: slide,
+        ..cube(v(0.3, 0.3, 0.2), v(x - 0.1, 0.02, 1.15), 200.0)
+    };
+    let drop = |x: f32, category| BodyDesc {
+        velocity: slide,
+        filter: CollisionFilter { category, ..any },
+        ..ball(0.3, v(x - 0.1, 0.03, 1.2), 200.0)
+    };
+    let case = Case {
+        bodies: vec![
+            brick(-3.0),
+            brick(-1.5),
+            brick(0.0),
+            drop(0.05, 1),
+            drop(1.5, 2),
+            BodyDesc { position: v(1.7, -0.3, 1.3), ..drop(1.5, 1) },
+        ],
+        soft: vec![slick, rough, round, picky, strand],
+        attachments: vec![(4, 0, 0, v(0.0, 0.0, 0.75)), (4, 2, 0, v(0.8, 0.0, 0.75))],
+        ..Case::default()
+    };
+    // The third brick would overlap the ball next to it.
+    let case = Case {
+        bodies: case
+            .bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| match index {
+                2 => BodyDesc { position: v(-0.3, -0.3, 1.15), ..*body },
+                _ => *body,
+            })
+            .collect(),
+        ..case
+    };
+    for steps in [40, 80] {
+        let (worst, snapshot, cpu) = case.compare(steps);
+        within(worst, [1.0e-3, 1.5e-2]);
+        let contacts = cpu.world.surface_contacts();
+        assert_eq!(snapshot.surface_contacts.len(), contacts.len());
+        for (soft, mesh) in cpu.meshes.iter().enumerate() {
+            for (collider, body) in cpu.bodies.iter().enumerate() {
+                let expected =
+                    contacts.iter().filter(|c| c.mesh == *mesh && c.body == *body).count();
+                let mine = snapshot.surface_contacts.iter();
+                let mine = mine.filter(|c| c.soft == soft && c.collider == collider);
+                assert_eq!(mine.clone().count(), expected, "{soft} {collider}");
+                for contact in mine {
+                    let nodes = case.soft[soft].surface[contact.triangle as usize];
+                    assert_eq!(contact.nodes, nodes);
+                }
+                let touches = [(0, 0), (1, 1), (2, 3), (3, 4)].contains(&(soft, collider));
+                if steps == 40 {
+                    assert_eq!(expected > 0, touches, "{soft} {collider}");
+                }
+            }
+        }
+    }
+    let (_, snapshot, _) = case.compare(40);
+    // The rough sheet slows its brick more than the slippery one.
+    let speed = |body: usize| snapshot.rigid.state.bodies[body].linear_velocity[0];
+    assert!(speed(1) < speed(0) - 0.1, "{} {}", speed(1), speed(0));
+    // The filtered ball falls on through its sheet, and so does the brick.
+    let (_, late, _) = case.compare(80);
+    let height = |body: usize| late.rigid.state.bodies[body].position[2];
+    assert!(height(4) > 0.95 && height(5) < 0.9 && height(2) < 0.8);
+    assert!(snapshot.soft[4].attachment_forces.iter().all(|force| force.length() > 0.01));
+}
+
+#[test]
+fn targets_and_the_pointer_move_only_their_own_soft_body() {
+    let sheets: Vec<_> = [-1.5, 0.0, 1.5].map(|x| mat(3, 0.3, v(x, 0.0, 1.0), false)).into();
+    let slots: [&[u32]; 3] = [&[0], &[2, 8], &[4]];
+    let soft: Vec<_> = sheets
+        .iter()
+        .zip(slots)
+        .map(|(sheet, target_nodes)| CoupledSoftBody {
+            target_nodes,
+            ..CoupledSoftBody::new(sheet)
+        })
+        .collect();
+    let settings = Settings { gravity: [0.0; 3], ..Settings::default() };
+    let rigid = RobotScene { settings, ..RobotScene::default() };
+    let scene = CoupledScene { soft: &soft, ..CoupledScene::new(rigid) };
+    let mut world = CoupledWorld::new(context(), &scene).unwrap();
+    let start = ready(&mut world).soft;
+    // Node 8 is the second slot of the second sheet.
+    let goal = Vec3::from(start[1].nodes[8].position) + v(0.0, 0.0, 0.3);
+    world.set_soft_target(1, 1, Some((goal.to_array(), 2000.0))).unwrap();
+    assert!(world.set_soft_target(1, 2, None).is_err());
+    assert!(world.set_soft_target(3, 0, None).is_err());
+    let height = |state: &CoupledSnapshot, soft: usize, node: usize| {
+        state.soft[soft].nodes[node].position[2]
+    };
+    world.advance(30).unwrap();
+    let pulled = ready(&mut world);
+    assert!(height(&pulled, 1, 8) > 1.1);
+    // Nothing but rounding moves the others.
+    let still = |state: &CoupledSnapshot, soft: usize| {
+        state.soft[soft]
+            .nodes
+            .iter()
+            .zip(&start[soft].nodes)
+            .all(|(a, b)| Vec3::from(a.position).distance(b.position.into()) < 1.0e-6)
+    };
+    assert!(still(&pulled, 0) && still(&pulled, 2));
+    world.set_soft_target(1, 1, None).unwrap();
+
+    // Grab the middle node of the third sheet from above and drag it.
+    let down = |x: f32, y: f32| PointerRay::new(v(x, y, 4.0), v(0.0, 0.0, -1.0));
+    let mut pointer = CoupledPointer::new();
+    pointer.begin(&mut world, down(1.8, 0.3), PointerSettings::default()).unwrap();
+    let target = pointer.selection().map(|hit| hit.target);
+    assert_eq!(target, Some(CoupledTarget::Node(2, 4)));
+    pointer.move_to(down(1.8, 0.8)).unwrap();
+    for _ in 0..60 {
+        pointer.advance(&mut world, settings.dt).unwrap();
+        world.advance(1).unwrap();
+    }
+    let dragged = ready(&mut world);
+    assert!(dragged.soft[2].nodes[4].position[1] > 0.4);
+    assert!(still(&dragged, 0));
+    // Its surface is what a ray beside the nodes hits.
+    let hit = world.pick(down(-1.4, 0.05), 0.02).unwrap().unwrap();
+    assert_eq!(hit.target, CoupledTarget::Surface(0, 0));
+}
+
+#[test]
 fn a_fast_ball_does_not_tunnel_through_a_mat() {
     let bullet = ball(0.2, v(0.03, 0.05, 1.4), 100.0);
     let case = Case {
         dt: 1.0 / 120.0,
         bodies: vec![BodyDesc { velocity: v(0.0, 0.0, -30.0), ..bullet }],
-        soft: Some(mat(6, 0.3, v(-0.75, -0.75, 1.0), true)),
+        soft: vec![mat(6, 0.3, v(-0.75, -0.75, 1.0), true)],
         ..Case::default()
     };
     // A quarter of a meter per step, through a surface without thickness.
@@ -466,7 +628,7 @@ fn a_fast_ball_does_not_tunnel_through_a_mat() {
         assert!(snapshot.rigid.state.bodies[0].position[2] > 0.9);
     }
     // Without the mat it is far below.
-    let free = Case { soft: None, ..case };
+    let free = Case { soft: Vec::new(), ..case };
     let mut world = free.gpu().world;
     world.advance(10).unwrap();
     assert!(ready(&mut world).rigid.state.bodies[0].position[2] < -1.0);
@@ -512,7 +674,7 @@ fn grains_push_soft_surfaces_like_the_cpu_solver() {
     let case = Case {
         dt: 1.0 / 7680.0,
         gravity: 0.0,
-        soft: Some(cloth),
+        soft: vec![cloth],
         grains: pile([3, 3, 2], v(-0.12, -0.11, 0.57))
             .into_iter()
             .map(|grain| GrainDesc { velocity: v(0.2, 0.0, -0.8), ..grain })
@@ -588,8 +750,8 @@ fn bodies_and_a_soft_surface_conserve_momentum() {
             BodyDesc { velocity: v(0.0, 0.0, -1.0), ..ball(0.3, v(0.1, 0.1, 0.8), 300.0) },
             cube(Vec3::splat(0.2), v(-0.4, -0.4, 0.38), 300.0),
         ],
-        soft: Some(cloth),
-        attachments: vec![(0, 2, v(0.0, 0.0, 0.12))],
+        soft: vec![cloth],
+        attachments: vec![(0, 0, 2, v(0.0, 0.0, 0.12))],
         ..Case::default()
     };
     let ([linear, angular], surface, _, last) = drift(&case, 6, 10);
@@ -609,7 +771,7 @@ fn grains_and_material_conserve_momentum_with_what_they_touch() {
         gravity: 0.0,
         turns: 2,
         bodies: vec![BodyDesc { velocity: v(0.0, 0.2, 1.0), ..plate }],
-        soft: Some(mat(5, 0.2, v(-0.4, -0.4, 0.4), false)),
+        soft: vec![mat(5, 0.2, v(-0.4, -0.4, 0.4), false)],
         grains: vec![
             GrainDesc { velocity: v(0.0, 0.0, -1.5), ..grain(v(-0.25, 0.2, 0.5), 0.08) },
             GrainDesc { velocity: v(0.0, 0.3, 2.0), ..grain(v(0.05, 0.0, 0.6), 0.06) },
@@ -631,7 +793,7 @@ fn capsules_and_half_spaces_hold_soft_bodies_and_grains() {
     let mut cloth = mat(6, 0.2, v(-0.5, -0.5, 0.5), false);
     cloth.friction = 0.5;
     let grains = vec![grain(v(0.0, 0.0, 0.7), 0.08), grain(v(1.5, 0.0, 0.1), 0.08)];
-    let case = Case { dt: 1.0 / 3840.0, soft: Some(cloth), grains, turns: 6, ..Case::default() };
+    let case = Case { dt: 1.0 / 3840.0, soft: vec![cloth], grains, turns: 6, ..Case::default() };
     let half = std::f32::consts::FRAC_1_SQRT_2;
     let mut bar = Collider::new(None, ColliderShape::Capsule { radius: 0.15, half_length: 0.6 });
     bar.center = [0.0, 0.0, 0.3];
@@ -651,7 +813,7 @@ fn capsules_and_half_spaces_hold_soft_bodies_and_grains() {
     for _ in 0..8 {
         world.advance(240).unwrap();
         let snapshot = ready(&mut world);
-        for node in &snapshot.soft.as_ref().unwrap().nodes {
+        for node in &snapshot.soft[0].nodes {
             let [x, y, z] = node.position;
             assert!(z > -2.0e-3, "{z}");
             let near = v(x, 0.0, z) - v(0.0, 0.0, 0.3);
@@ -660,7 +822,7 @@ fn capsules_and_half_spaces_hold_soft_bodies_and_grains() {
     }
     let snapshot = ready(&mut world);
     let height = |x: f32| {
-        let nodes = &snapshot.soft.as_ref().unwrap().nodes;
+        let nodes = &snapshot.soft[0].nodes;
         nodes
             .iter()
             .filter(|n| (n.position[0].abs() - x).abs() < 0.1)
@@ -697,7 +859,7 @@ fn one_refused_part_rejects_the_step_in_every_part() {
         dt: 1.0 / 1920.0,
         turns: 4,
         bodies: vec![cube(Vec3::splat(0.2), v(0.0, 0.0, 2.0), 100.0)],
-        soft: Some(soft),
+        soft: vec![soft],
         grains: vec![hard],
         points: block([3, 3, 3], v(-1.0, -1.0, 1.0), Vec3::ZERO),
         ..Case::default()
@@ -771,8 +933,7 @@ fn filters_and_modes_choose_what_touches() {
         let contacts = ready(&mut world).surface_contacts;
         [0, 1].map(|body| contacts.iter().any(|contact| contact.collider == body))
     };
-    let soft =
-        |case: &mut Case, change: &dyn Fn(&mut SoftBodyDesc)| change(case.soft.as_mut().unwrap());
+    let soft = |case: &mut Case, change: &dyn Fn(&mut SoftBodyDesc)| change(&mut case.soft[0]);
     assert_eq!(touches(&|_| {}), [true, true]);
     assert_eq!(
         touches(&|case| soft(case, &|s| s.collision = SoftCollision::FrictionalSpheres)),
@@ -812,10 +973,11 @@ fn unsupported_scenes_are_refused() {
     assert!(refused(&|scene| scene.rigid.max_step_halvings = 1));
     assert!(refused(&|scene| scene.ignored_colliders = &[7]));
     assert!(refused(&|scene| scene.surface_pair_capacity = usize::MAX));
-    static BAD: [SoftAttachment; 1] =
-        [SoftAttachment { node: 0, body: 0, local_anchor: Vec3::ZERO }];
-    // Node 0 is pinned.
-    assert!(refused(&|scene| scene.soft.as_mut().unwrap().attachments = &BAD));
+    // Node 0 is pinned, and there is no node 36.
+    for attachment in [(0, 0, 0, Vec3::ZERO), (0, 36, 0, Vec3::ZERO), (0, 14, 9, Vec3::ZERO)] {
+        let bad = Case { attachments: vec![attachment], ..contact_case() };
+        assert!(bad.gpu_with(|_| {}).is_err());
+    }
 }
 
 /// Drag what is at `aim` sideways in both worlds and compare the way.
@@ -847,7 +1009,7 @@ fn drag(case: &Case, aim: Vec3, steps: u32, limits: [f32; 2]) -> CoupledTarget {
     let mut expected: Vec<Vec3> =
         cpu.bodies.iter().map(|id| cpu.world.body(*id).unwrap().position).collect();
     expected.extend(
-        cpu.mesh.iter().flat_map(|id| cpu.world.mesh(*id).unwrap().nodes()).map(|n| n.position),
+        cpu.meshes.iter().flat_map(|id| cpu.world.mesh(*id).unwrap().nodes()).map(|n| n.position),
     );
     expected.extend(cpu.grains.iter().map(|id| cpu.world.grain(*id).unwrap().position));
     expected.extend(
@@ -888,9 +1050,9 @@ fn the_pointer_drags_bodies_and_nodes_like_the_cpu_pointer() {
     assert_eq!(target, CoupledTarget::Body(0));
     let mut soft = mat(4, 0.3, v(-0.45, -0.45, 1.0), false);
     soft.collision = SoftCollision::Disabled;
-    let cloth = Case { gravity: 0.0, soft: Some(soft), turns: 1, ..Case::default() };
+    let cloth = Case { gravity: 0.0, soft: vec![soft], turns: 1, ..Case::default() };
     let target = drag(&cloth, v(0.15, -0.45, 1.0), 60, [2.0e-3, 0.1]);
-    assert_eq!(target, CoupledTarget::Node(2));
+    assert_eq!(target, CoupledTarget::Node(0, 2));
 }
 
 #[test]
@@ -922,10 +1084,10 @@ fn picks_see_fixed_things_and_surfaces_in_front() {
         world.pick(ray, 0.02).unwrap().map(|hit| hit.target)
     };
     assert_eq!(pick(0.03, 0.05), Some(CoupledTarget::Body(0)));
-    assert_eq!(pick(0.45, 0.45), Some(CoupledTarget::Node(28)));
-    assert_eq!(pick(0.75, 0.75), Some(CoupledTarget::FixedNode(35)));
+    assert_eq!(pick(0.45, 0.45), Some(CoupledTarget::Node(0, 28)));
+    assert_eq!(pick(0.75, 0.75), Some(CoupledTarget::FixedNode(0, 35)));
     // The kinematic ball is below the mat.
-    assert!(matches!(pick(0.4, -0.35), Some(CoupledTarget::Surface(_))));
+    assert!(matches!(pick(0.4, -0.35), Some(CoupledTarget::Surface(0, _))));
     assert_eq!(pick(2.0, 2.0), None);
     assert!(world.pick(PointerRay::new(Vec3::ZERO, Vec3::ZERO), 0.02).is_err());
 }

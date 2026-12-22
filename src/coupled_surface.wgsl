@@ -58,22 +58,26 @@ fn bounds_meet(path: Path, a: array<vec3f, 3>, b: array<vec3f, 3>) -> bool {
 }
 
 // Whether a solid may touch a triangle, or a half-space a surface node.
-struct Search { path: Path, normal: vec3f, items: u32, half_space: bool, }
+struct Search { path: Path, normal: vec3f, bits: vec3u, items: u32, round: bool, half_space: bool, }
 
 fn search_of(solid: u32) -> Search {
     let shape = shape_of(solid);
     let last = trial_pose(shape.body);
     var search: Search;
-    if (allowed(shape.bits, surface_filter().xyz)) { search.items = params.counts.z; }
+    search.bits = shape.bits;
+    search.round = shape.kind == SPHERE || shape.kind == CAPSULE;
     search.half_space = shape.kind == HALF_SPACE;
-    if (search.half_space && search.items > 0u) { search.items = params.lanes.w; }
-    if (surface_is_round() && shape.kind != SPHERE && shape.kind != CAPSULE) { search.items = 0u; }
+    search.items = select(params.counts.z, params.lanes.w, search.half_space);
     search.path = Path(place(accepted_pose(shape.body), shape.center), place(last, shape.center),
         shape.half_radius.w + MARGIN);
     search.normal = rotate(times(last.rotation, shape.rotation), vec3f(0.0, 1.0, 0.0));
     return search;
 }
 fn may_touch(search: Search, item: u32) -> bool {
+    var owner = item;
+    if (search.half_space) { owner = scene[params.lanes.y + item].x; }
+    let filter_bits = surface_filter(owner);
+    if (!allowed(search.bits, filter_bits.xyz) || (!search.round && bitcast<f32>(filter_bits.w) < 0.0)) { return false; }
     if (search.half_space) {
         let node = soft_work[scene[params.lanes.y + item].z].predicted.xyz;
         return dot(node - search.path.end, search.normal) < MARGIN;
@@ -153,7 +157,7 @@ fn store_patch(pair: u32, slot: u32, solid: u32, item: u32, nodes: vec3u, shape:
     contact.normal_penalty = vec4f(found.normal, mass / (dt * dt));
     contact.point_radius = vec4f(blend(last, found.weights), found.radius);
     contact.initial_friction = vec4f(blend(first_corners(nodes), found.weights),
-        sqrt(surface_friction() * shape.friction));
+        sqrt(surface_friction(surface_filter(item)) * shape.friction));
     contact.local_dual = vec4f(found.local, 0.0);
     contact.center_bound = vec4f(found.center, 0.0);
     contact.weights_limit = vec4f(found.weights, 0.0);

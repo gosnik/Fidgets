@@ -74,7 +74,7 @@ pub enum GrainPartner {
     Grain(GrainId),
     /// Index of a solid.
     Solid(u32),
-    /// Triangle of a coupled soft body.
+    /// Triangle of a coupled soft body. `CoupledWorld::surface_owner` tells which.
     Surface(u32),
 }
 
