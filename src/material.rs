@@ -127,6 +127,10 @@ impl PointRecord {
     }
 }
 
+pub(crate) fn unpack_points(bytes: &[u8]) -> Vec<MpmPoint> {
+    unpack_records(bytes).iter().map(PointRecord::unpack).collect()
+}
+
 pub(crate) struct MaterialPipelines {
     kernels: Kernels,
     begin: wgpu::ComputePipeline,
@@ -444,16 +448,21 @@ impl MaterialWorld {
         &self.points
     }
 
+    /// The accepted points in front of their working copy.
+    pub(crate) fn point_range(&self) -> (&wgpu::Buffer, u64, u64) {
+        (&self.points, 0, self.initial.len() as u64 * POINT_BYTES)
+    }
+
     pub fn snapshot(&mut self) -> Result<MaterialSnapshot, Error> {
         let ranges = [
-            (&self.points, 0, self.initial.len() as u64 * POINT_BYTES),
+            self.point_range(),
             (&self.reactions, 0, self.reactions.size()),
             (&self.status, 0, 4 * STATUS_WORDS),
         ];
         let solids = self.params.counts[0] as usize;
         let scale = self.params.scales[3];
         read_ranges(&self.context, &ranges, |parts| {
-            let points = unpack_records(parts[0]).iter().map(PointRecord::unpack).collect();
+            let points = unpack_points(parts[0]);
             let words: Vec<u32> = unpack_records(parts[1]);
             let totals = SUM_WORDS as usize * solids;
             let energy = totals + TOTAL_WORDS as usize * solids;

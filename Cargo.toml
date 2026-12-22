@@ -13,5 +13,8 @@ parry3d = "0.17.6"
 thiserror = "2"
 wgpu = "=30.0.2"
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-time = "1.1"
+
 [dev-dependencies]
 pollster = "0.4"

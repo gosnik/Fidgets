@@ -20,6 +20,7 @@ mod scene_world;
 mod soft;
 mod solid;
 mod surface;
+mod view;
 mod world;
 
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
@@ -51,6 +52,7 @@ pub use scene_world::SceneWorld;
 pub use soft::{Platen, SoftNodeState, SoftSettings, SoftSnapshot, SoftWorld, SurfaceLimit};
 pub use solid::{Solid, SolidReaction};
 pub use surface::SurfaceMesher;
+pub use view::{BodyPose, CoupledView, Viewable, Viewer};
 pub use world::{Body, Plane, Settings, MAX_PLANES};
 
 /// Construction, validation, or device readback errors.

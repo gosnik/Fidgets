@@ -2,10 +2,11 @@
 
 use crate::{
     cpu::{
-        conjugate, grain_damping, point_radius, rotate, Drag, GrainId, Nearest, PointerRay,
-        PointerSettings, Quat, Vec3,
+        conjugate, grain_damping, point_radius, rotate, Drag, GrainId, GrainState, MpmPoint,
+        Nearest, PointerRay, PointerSettings, Quat, Vec3,
     },
-    CoupledSnapshot, CoupledWorld, Error, GrainLoad, MaterialTarget, RayQuery,
+    CoupledSnapshot, CoupledView, CoupledWorld, Error, GrainLoad, MaterialTarget, RayQuery,
+    SoftNodeState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,8 +75,24 @@ impl CoupledWorld {
                 None => point,
             });
         }
-        for (soft, state) in snapshot.soft.iter().enumerate() {
-            for (index, node) in (0..).zip(&state.nodes) {
+        let soft: Vec<_> = snapshot.soft.iter().map(|soft| &soft.nodes[..]).collect();
+        let grains = snapshot.grains.as_ref().map_or(&[][..], |grains| &grains.grains);
+        let points = snapshot.material.as_ref().map_or(&[][..], |material| &material.points);
+        self.add_deformable(&mut nearest, &soft, grains, points, node_radius);
+        Ok(into_hit(nearest))
+    }
+
+    /// Everything but the rigid bodies.
+    pub(crate) fn add_deformable(
+        &self,
+        nearest: &mut Nearest<'_, CoupledTarget>,
+        soft_nodes: &[&[SoftNodeState]],
+        grains: &[(GrainId, GrainState)],
+        points: &[MpmPoint],
+        node_radius: f32,
+    ) {
+        for (soft, nodes) in soft_nodes.iter().enumerate() {
+            for (index, node) in (0..).zip(*nodes) {
                 let target = if node.inverse_mass > 0.0 {
                     CoupledTarget::Node(soft, index)
                 } else {
@@ -86,25 +103,28 @@ impl CoupledWorld {
         }
         for face in &self.merged.surface {
             let first = self.merged.parts[face.soft].nodes.start;
-            let nodes = &snapshot.soft[face.soft].nodes;
+            let nodes = soft_nodes[face.soft];
             let corners = face.nodes.map(|node| nodes[(node - first) as usize].position.into());
             nearest.triangle(CoupledTarget::Surface(face.soft, face.triangle), corners);
         }
-        for (id, grain) in snapshot.grains.iter().flat_map(|grains| &grains.grains) {
+        for (id, grain) in grains {
             let target = CoupledTarget::Grain(*id);
             nearest.grain(target, grain.position, grain.rotation, grain.radius);
         }
-        for (index, point) in snapshot.material.iter().flat_map(|m| m.points.iter().enumerate()) {
+        for (index, point) in points.iter().enumerate() {
             let radius = point_radius(point.rest_volume * point.volume_ratio);
             nearest.marker(CoupledTarget::Material(index), point.position, radius);
         }
-        Ok(nearest.hit.map(|(target, point, local, distance)| CoupledHit {
-            target,
-            point,
-            local,
-            distance,
-        }))
     }
+}
+
+pub(crate) fn into_hit(nearest: Nearest<'_, CoupledTarget>) -> Option<CoupledHit> {
+    nearest.hit.map(|(target, point, local, distance)| CoupledHit {
+        target,
+        point,
+        local,
+        distance,
+    })
 }
 
 struct Grip {
@@ -156,13 +176,42 @@ impl CoupledPointer {
         settings.validate()?;
         let snapshot = world.snapshot()?;
         let hit = world.pick_in(&snapshot, &ray, settings.node_radius)?;
+        let grains = snapshot.grains.as_ref().map_or(&[][..], |grains| &grains.grains);
+        let points = snapshot.material.as_ref().map_or(&[][..], |material| &material.points);
+        self.press(world, hit, &ray, settings, grains, points)
+    }
+
+    /// Press on what [`SceneWorld::pick`](crate::SceneWorld::pick) found in the
+    /// same view. Does not wait for the GPU.
+    pub fn begin_in_view(
+        &mut self,
+        world: &mut CoupledWorld,
+        view: &CoupledView,
+        hit: Option<CoupledHit>,
+        ray: PointerRay,
+        settings: PointerSettings,
+    ) -> Result<(), Error> {
+        let ray = ray.validated()?;
+        settings.validate()?;
+        self.press(world, hit, &ray, settings, &view.grains, &view.material)
+    }
+
+    fn press(
+        &mut self,
+        world: &mut CoupledWorld,
+        hit: Option<CoupledHit>,
+        ray: &PointerRay,
+        settings: PointerSettings,
+        grains: &[(GrainId, GrainState)],
+        points: &[MpmPoint],
+    ) -> Result<(), Error> {
         self.release(world)?;
         let Some(hit) = hit else { return Ok(()) };
         let centered = matches!(
             hit.target,
             CoupledTarget::Node(..) | CoupledTarget::FixedNode(..) | CoupledTarget::Material(_)
         );
-        let Some(drag) = Drag::new(&ray, hit.point, hit.local, centered) else { return Ok(()) };
+        let Some(drag) = Drag::new(ray, hit.point, hit.local, centered) else { return Ok(()) };
         self.hit = Some(hit);
         if !hit.target.is_movable() {
             return Ok(());
@@ -170,16 +219,15 @@ impl CoupledPointer {
         let mut grip = Grip { drag, settings, grain: (1.0, 1.0), points: Vec::new() };
         match hit.target {
             CoupledTarget::Grain(held) => {
-                let grains = snapshot.grains.iter().flat_map(|grains| &grains.grains);
-                for (_, grain) in grains.filter(|(id, _)| *id == held) {
+                for (_, grain) in grains.iter().filter(|(id, _)| *id == held) {
                     grip.grain = (grain.mass, grain.inertia);
                 }
             }
             CoupledTarget::Material(_) => {
-                if let (Some(state), Some(material)) = (&snapshot.material, world.material()) {
+                if let Some(material) = world.material() {
                     let reach = 4.0 * material.grid().spacing;
                     let offsets =
-                        state.points.iter().map(|point| point.position - drag.target()).enumerate();
+                        points.iter().map(|point| point.position - drag.target()).enumerate();
                     grip.points = offsets.filter(|(_, offset)| offset.length() <= reach).collect();
                 }
             }

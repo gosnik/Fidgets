@@ -297,6 +297,13 @@ impl ElasticLattice {
         *target = target.clamp(Vec3::new(-3.0, -2.0, 0.15), Vec3::new(3.0, 2.0, 4.0));
     }
 
+    /// Change the velocity of all free nodes.
+    pub fn push(&mut self, velocity: Vec3) {
+        for node in self.body.nodes.iter_mut().filter(|node| node.inverse_mass > 0.0) {
+            node.velocity += velocity;
+        }
+    }
+
     pub fn step(&mut self) {
         let dt = Self::DT;
         let press = self.is_press();

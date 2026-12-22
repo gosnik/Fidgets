@@ -201,3 +201,79 @@ fn clear_leaves_an_empty_world_that_can_be_filled_again() {
     }
     assert!((w.body(body).unwrap().position.z - 0.2).abs() < 0.02);
 }
+
+#[test]
+fn friction_poses_and_iterations_change_a_running_world() {
+    use fidgets_physics::cpu::{BodyDesc, Motion, PhysicsWorld, Quat, Vec3, WorldConfig};
+    let slide = |change: Option<f32>| {
+        let config = WorldConfig { damping: 0.0, ..WorldConfig::default() };
+        let mut world = PhysicsWorld::new(config).unwrap();
+        let floor = world
+            .create_body(&BodyDesc {
+                motion: Motion::Fixed,
+                size: Vec3::new(20.0, 4.0, 0.4),
+                position: Vec3::new(0.0, 0.0, -0.2),
+                friction: 0.6,
+                ..BodyDesc::default()
+            })
+            .unwrap();
+        let block = world
+            .create_body(&BodyDesc {
+                size: Vec3::new(0.6, 0.6, 0.3),
+                position: Vec3::new(-6.0, 0.0, 0.15),
+                velocity: Vec3::new(2.0, 0.0, 0.0),
+                friction: 0.6,
+                ..BodyDesc::default()
+            })
+            .unwrap();
+        for id in [floor, block] {
+            if let Some(friction) = change {
+                world.set_body_friction(id, friction).unwrap();
+            }
+        }
+        for _ in 0..120 {
+            world.step().unwrap();
+        }
+        (world.body(block).unwrap().position.x + 6.0, world, floor, block)
+    };
+    // It stops, or loses nothing.
+    let (rough, ..) = slide(None);
+    let (smooth, mut world, floor, block) = slide(Some(0.0));
+    assert!((0.01..0.9).contains(&rough), "{rough}");
+    assert!((smooth - 2.0).abs() < 0.01, "{smooth}");
+    assert!(world.set_body_friction(block, -1.0).is_err());
+    assert!(world.set_body_friction(block, f32::NAN).is_err());
+
+    // On a tilted floor without friction it slides down at g sin(a).
+    let tilt = Quat::from_rotation_y(0.2);
+    let block_position = world.body(block).unwrap().position;
+    let still = [Vec3::ZERO; 3];
+    let below = [block_position - tilt * Vec3::Z * 0.35, Vec3::ZERO, Vec3::ZERO];
+    world.set_body_state(floor, below, tilt).unwrap();
+    assert!(world.set_body_state(floor, [Vec3::ZERO, Vec3::X, Vec3::ZERO], tilt).is_err());
+    assert!(world.set_body_state(floor, [Vec3::NAN; 3], tilt).is_err());
+    assert!(world.set_body_state(block, still, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)).is_err());
+    for _ in 0..60 {
+        world.step().unwrap();
+    }
+    let before = world.body(block).unwrap().velocity.x;
+    for _ in 0..60 {
+        world.step().unwrap();
+    }
+    let gained = world.body(block).unwrap().velocity.x - before;
+    assert!((gained - 0.5 * 4.0 * 0.2_f32.sin() * 0.2_f32.cos()).abs() < 0.02, "{gained}");
+
+    world.set_iterations(3).unwrap();
+    assert_eq!(world.config().iterations, 3);
+    assert!(world.set_iterations(0).is_err());
+    world.step().unwrap();
+    let moving = [Vec3::new(0.0, 0.0, 9.0), Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 4.0)];
+    world.set_body_state(block, moving, Quat::IDENTITY).unwrap();
+    world.step().unwrap();
+    // Free flight, with one step of gravity.
+    let state = world.body(block).unwrap();
+    let dt = 1.0 / 120.0;
+    let expected = Vec3::new(dt, 2.0 * dt, 9.0 + (3.0 - 4.0 * dt) * dt);
+    assert!((state.position - expected).length() < 1e-4, "{state:?}");
+    assert!((state.angular_velocity.z - 4.0).abs() < 1e-3, "{state:?}");
+}

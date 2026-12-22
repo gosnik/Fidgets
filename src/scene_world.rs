@@ -1,12 +1,16 @@
 //! Runs a [`Scene`] on the GPU, after `compute/rigid_world.cpp`.
 
 use crate::{
-    cpu::{BodyDesc, GrainLimits, Motion, PointSpace, Shape, Vec3},
+    coupled_pointer::into_hit,
+    cpu::{
+        BodyDesc, GrainLimits, Motion, Nearest, PointSpace, PointerRay, PointerSettings, Quat,
+        Shape, Vec3,
+    },
     scene::{Scene, SceneConstraint, SceneImpulse, SceneVelocity},
-    Body, Collider, ColliderShape, Constraint, CoupledMaterial, CoupledScene, CoupledSoftBody,
-    CoupledWorld, DistanceSpring, Error, GearJoint, GrainSettings, Impulse, ImpulsePoint,
-    MaterialSettings, MountedSpring, PointJoint, RobotGpuContext, RobotScene, Settings,
-    SoftAttachment, SoftSettings, StepReport,
+    Body, Collider, ColliderShape, Constraint, CoupledHit, CoupledMaterial, CoupledScene,
+    CoupledSoftBody, CoupledTarget, CoupledView, CoupledWorld, DistanceSpring, Error, GearJoint,
+    GrainSettings, Impulse, ImpulsePoint, MaterialSettings, MountedSpring, PointJoint,
+    RobotGpuContext, RobotScene, Settings, SoftAttachment, SoftSettings, StepReport,
 };
 
 enum Command {
@@ -32,6 +36,9 @@ pub struct SceneWorld {
     /// Step it only through the `SceneWorld`, which would miss commands
     /// otherwise.
     pub world: CoupledWorld,
+    shapes: Vec<(Motion, Shape, Vec3)>,
+    /// Constraints of the world that stand for those of the scene.
+    constraints: Vec<Option<usize>>,
     /// Latest first.
     commands: Vec<Command>,
     step: u64,
@@ -172,8 +179,11 @@ impl SceneWorld {
             }
         }
         let (mut constraints, mut disabled) = (Vec::new(), Vec::new());
+        let mut places = Vec::new();
         for constraint in &scene.constraints {
+            let place = constraints.len();
             add_constraint(scene, constraint, &mut constraints, &mut disabled);
+            places.push((constraints.len() > place).then_some(place));
         }
         let mut attachments = vec![Vec::new(); scene.meshes.len()];
         for attachment in &scene.attachments {
@@ -203,10 +213,7 @@ impl SceneWorld {
                 },
                 grains: (!scene.grains.is_empty()).then(|| GrainSettings {
                     damping: config.damping,
-                    limits: GrainLimits {
-                        grains: scene.grains.len() as u32,
-                        ..config.grains
-                    },
+                    limits: GrainLimits { grains: scene.grains.len() as u32, ..config.grains },
                     ..GrainSettings::default()
                 }),
                 material: scene.materials.first().map(|material| CoupledMaterial {
@@ -242,7 +249,41 @@ impl SceneWorld {
         let mut commands: Vec<_> = impulses.chain(velocities).collect();
         commands.reverse();
         commands.sort_by_key(|command| std::cmp::Reverse(command.step()));
-        Ok(Self { world, commands, step: 0 })
+        let shapes = scene.bodies.iter().map(|(_, desc)| (desc.motion, desc.shape, desc.size));
+        Ok(Self { world, shapes: shapes.collect(), constraints: places, commands, step: 0 })
+    }
+
+    /// Find the first thing on a ray in a view of this world. Unlike
+    /// [`CoupledWorld::pick`] this does not wait for the GPU.
+    pub fn pick(
+        &self,
+        view: &CoupledView,
+        ray: PointerRay,
+        node_radius: f32,
+    ) -> Result<Option<CoupledHit>, Error> {
+        let ray = ray.validated()?;
+        PointerSettings { node_radius, ..Default::default() }.validate()?;
+        let mut nearest = Nearest::new(&ray);
+        for (index, (pose, &(motion, shape, size))) in
+            view.bodies.iter().zip(&self.shapes).enumerate()
+        {
+            let target = if motion == Motion::Dynamic {
+                CoupledTarget::Body(index)
+            } else {
+                CoupledTarget::FixedBody(Some(index))
+            };
+            let rotation = Quat::from_array(pose.orientation);
+            nearest.solid(target, shape, size, pose.position.into(), rotation);
+        }
+        let soft: Vec<_> = view.soft.iter().map(|nodes| &nodes[..]).collect();
+        self.world.add_deformable(&mut nearest, &soft, &view.grains, &view.material, node_radius);
+        Ok(into_hit(nearest))
+    }
+
+    /// Let go of the two ends of a joint of the scene for good.
+    pub fn release_constraint(&mut self, index: usize) -> Result<(), Error> {
+        let place = self.constraints.get(index).copied().flatten();
+        self.world.rigid().release_constraint(place.ok_or(Error::InvalidConstraint(index))?)
     }
 
     /// Number of steps so far, however they were divided.
@@ -280,11 +321,16 @@ impl SceneWorld {
 
     /// Queue steps of the scene's size.
     pub fn advance(&mut self, steps: u32) -> Result<(), Error> {
+        self.advance_divided(steps, 0)
+    }
+
+    /// Queue steps of the scene's size that are divided into `2^level` parts.
+    pub fn advance_divided(&mut self, steps: u32, level: u32) -> Result<(), Error> {
         let end = self.step + u64::from(steps);
         while self.step < end {
             self.apply_commands()?;
             let next = self.commands.last().map_or(end, |command| command.step().min(end));
-            self.world.advance((next - self.step) as u32)?;
+            self.world.advance_divided((next - self.step) as u32, level)?;
             self.step = next;
         }
         Ok(())

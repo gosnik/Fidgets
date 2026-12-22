@@ -7,12 +7,15 @@ use wgpu::BufferUsages as Usage;
 
 use crate::{
     cpu::{MpmGrid, MpmPoint, SoftBodyDesc, SoftCollision, StepFailure, Vec3},
+    gpu::GpuContext,
     kernel::{dispatch, read_ranges, step_within, unpack_records, Subdivided},
     large::COUPLED_WORDS,
+    material::unpack_points,
     robot::{allocate, bind_slots, upload},
+    soft::unpack_nodes,
     solid::SolidRecord,
     world::{bounded, lane, valid_wrench, xyz, BodyRecord},
-    ColliderShape, Error, GrainSettings, GrainSnapshot, GrainWorld, Impulse, ImpulsePoint,
+    BodyPose, ColliderShape, CoupledView, Error, GrainSettings, GrainSnapshot, GrainWorld, Impulse, ImpulsePoint,
     MaterialSettings, MaterialSnapshot, MaterialWorld, RobotGpuContext, RobotScene, RobotSnapshot,
     RobotWorld, SoftNodeState, SoftSettings, SoftWorld, StepReport, WorldStatus,
 };
@@ -312,6 +315,8 @@ pub struct CoupledWorld {
     pub(crate) bodies: Vec<BodyInfo>,
     uniform: wgpu::Buffer,
     report: wgpu::Buffer,
+    /// Stand for the status of parts that the scene lacks.
+    absent_status: Vec<wgpu::Buffer>,
     contacts: wgpu::Buffer,
     attachments: wgpu::Buffer,
     grabs: wgpu::Buffer,
@@ -558,6 +563,7 @@ impl CoupledWorld {
                 .collect(),
             uniform,
             report,
+            absent_status: spare[..3].to_vec(),
             contacts,
             attachments: attachment_buffer,
             grabs,
@@ -726,6 +732,21 @@ impl CoupledWorld {
         Ok(())
     }
 
+    /// Queue fixed steps that are divided into `2^level` parts each. Together
+    /// with [`resume_in_view`](Self::resume_in_view) it gets past rejected steps
+    /// without waiting for the GPU.
+    pub fn advance_divided(&mut self, steps: u32, level: u32) -> Result<(), Error> {
+        if level > 16 || self.dt / ((1u32 << level) as f32) < 2.0f32.powi(-20) {
+            return Err(Error::InvalidInput("too many subdivisions of the step"));
+        }
+        let parts = steps.checked_mul(1 << level).ok_or(Error::InvalidInput("too many steps"))?;
+        let dt = self.dt;
+        self.use_step(dt / (1u32 << level) as f32);
+        let queued = self.advance(parts);
+        self.use_step(dt);
+        queued
+    }
+
     /// Cover the scene's step once. After a rejection, the rest of the interval
     /// continues in steps of half the size, up to `2^levels` smaller. Waits for
     /// the GPU. If even those steps are rejected, the accepted ones stay and the
@@ -743,11 +764,22 @@ impl CoupledWorld {
         Ok(())
     }
 
+    /// Like [`resume`](Self::resume) after the rejection that a view shows, but
+    /// without waiting for the GPU. A view without a failure changes nothing.
+    pub fn resume_in_view(&mut self, view: &CoupledView) {
+        if view.failure.is_some() {
+            self.clear_fault_after(view.completed_steps);
+        }
+    }
+
     fn clear_fault_after(&mut self, completed: u32) {
         let queue = &self.context.base.queue;
         // Fault and the mark of a refused step.
         queue.write_buffer(&self.report, 0, &[0; 4]);
         queue.write_buffer(&self.report, 36, &[0; 4]);
+        for status in &self.absent_status {
+            queue.write_buffer(status, 0, &[0; 4]);
+        }
         self.rigid.clear_fault(completed);
         if let Some(soft) = &self.soft {
             soft.clear_fault();
@@ -786,7 +818,17 @@ impl CoupledWorld {
         // Dispatches of the pairs, of their contacts and of the material's.
         let run_listed = |pass: &mut wgpu::ComputePass<'_>, stage: Stage, list: u64| {
             bind(pass, stage);
-            pass.dispatch_workgroups_indirect(&self.dispatches, 16 * list);
+            let capacity = match list {
+                0 => self.params.sizes[1],
+                1 => 4 * self.params.sizes[1],
+                _ => self.params.grid_size[3],
+            };
+            let groups = capacity.div_ceil(64);
+            if base.direct_dispatches && groups <= 65_535 {
+                pass.dispatch_workgroups(groups, 1, 1);
+            } else {
+                pass.dispatch_workgroups_indirect(&self.dispatches, 16 * list);
+            }
         };
         let [bodies, solids, triangles, nodes] = self.params.counts;
         let [attachments, _, grain_count, grid_nodes] = self.params.sizes;
@@ -946,6 +988,47 @@ impl CoupledWorld {
             failure: failure(fault, self.material.is_some() && self.grains.is_none()),
             completed_steps,
         })
+    }
+
+    pub(crate) fn gpu(&self) -> &GpuContext {
+        &self.context.base
+    }
+
+    pub(crate) fn view_ranges(&self) -> Vec<(&wgpu::Buffer, u64, u64)> {
+        let soft = self.soft.as_ref().map(SoftWorld::accepted_buffer);
+        let grains = self.grains.as_ref().map(GrainWorld::accepted_buffer);
+        // Something has to stand for a missing part.
+        let none = (&self.report, 0, 0);
+        let parts = [
+            soft.map_or(none, |buffer| (buffer, 0, buffer.size())),
+            grains.map_or(none, |buffer| (buffer, 0, buffer.size())),
+            self.material.as_ref().map_or(none, MaterialWorld::point_range),
+        ];
+        let bodies = (self.bodies.len() * size_of::<BodyRecord>()) as u64;
+        let mut ranges = vec![(&self.report, 0, 8), (self.rigid.body_buffer(), 0, bodies)];
+        ranges.extend(parts);
+        ranges
+    }
+
+    pub(crate) fn unpack_view(&self, parts: &[&[u8]]) -> CoupledView {
+        let [fault, completed_steps]: [u32; 2] = bytemuck::pod_read_unaligned(parts[0]);
+        let records: Vec<BodyRecord> = unpack_records(parts[1]);
+        let bodies = records.iter().map(|record| {
+            let body = record.unpack();
+            BodyPose { position: body.position, orientation: body.orientation }
+        });
+        let nodes = unpack_nodes(parts[2]);
+        let soft = self.merged.parts.iter().map(|part| {
+            nodes[part.nodes.start as usize..part.nodes.end as usize].to_vec()
+        });
+        CoupledView {
+            bodies: bodies.collect(),
+            soft: soft.collect(),
+            grains: self.grains.as_ref().map_or(Vec::new(), |grains| grains.unpack_states(parts[3])),
+            material: unpack_points(parts[4]),
+            completed_steps,
+            failure: failure(fault, self.material.is_some() && self.grains.is_none()),
+        }
     }
 
     fn soft_states(&mut self, accepted: bool) -> Result<Vec<CoupledSoftState>, Error> {

@@ -602,6 +602,18 @@ impl GrainWorld {
         &self.states
     }
 
+    /// Live grains among the leading states.
+    pub(crate) fn unpack_states(&self, bytes: &[u8]) -> Vec<(GrainId, GrainState)> {
+        let states: Vec<StateRecord> = unpack_records(bytes);
+        self.grains
+            .iter()
+            .filter_map(|(slot, desc)| {
+                let state = states.get(slot as usize)?;
+                Some((self.id(slot), unpack_state(state, desc)))
+            })
+            .collect()
+    }
+
     /// Read the accepted state. Contacts are read only if `contacts` is set.
     pub fn snapshot(&mut self, contacts: bool) -> Result<GrainSnapshot, Error> {
         let status = self.read_status()?;
@@ -616,12 +628,7 @@ impl GrainWorld {
         ];
         let (grains, reactions, elastic_energy, ends) =
             read_ranges(&self.context, &ranges, |parts| {
-                let states: Vec<StateRecord> = unpack_records(parts[0]);
-                let grains: Vec<_> = self
-                    .grains
-                    .iter()
-                    .map(|(slot, desc)| (self.id(slot), unpack_state(&states[slot as usize], desc)))
-                    .collect();
+                let grains = self.unpack_states(parts[0]);
                 let words: Vec<u32> = unpack_records(parts[1]);
                 let solids = solids as usize;
                 let totals = SUM_WORDS as usize * solids;

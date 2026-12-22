@@ -829,6 +829,7 @@ pub struct RobotWorld {
     collider_bodies: Vec<Option<usize>>,
     joints: Vec<HostJoint>,
     constraint_count: usize,
+    point_joints: Vec<bool>,
     extended: bool,
     max_step_halvings: u32,
     sleeping: Option<Sleeping>,
@@ -1037,6 +1038,7 @@ impl RobotWorld {
             .then(|| {
                 let inputs = LargeInputs {
                     coupled,
+                    direct: context.base.direct_dispatches,
                     ..large_inputs(scene, &hulls, slot_count, extended)?
                 };
                 LargeGraph::new(device, context.large(), &base.status, inputs)
@@ -1293,6 +1295,7 @@ impl RobotWorld {
                 })
                 .collect(),
             constraint_count: constraints.len(),
+            point_joints: constraints.iter().map(|c| matches!(c, Constraint::Point(_))).collect(),
             extended,
             max_step_halvings,
             sleeping,
@@ -1708,6 +1711,20 @@ impl RobotWorld {
     // Joint records, with a placeholder where constraints follow no joints.
     fn joint_slots(&self) -> usize {
         self.joints.len().max(1) + self.constraint_count
+    }
+
+    /// Let go of the two ends of a [`PointJoint`](crate::PointJoint) for good, as
+    /// if it had broken. The bodies still don't collide with each other.
+    pub fn release_constraint(&mut self, index: usize) -> Result<(), Error> {
+        self.require_closed_microstep_batch()?;
+        if !self.point_joints.get(index).copied().unwrap_or(false) {
+            return Err(Error::InvalidConstraint(index));
+        }
+        let slot = self.joints.len().max(1) + index;
+        let flag = std::mem::offset_of!(HistoryRecord, flags) + size_of::<u32>();
+        let offset = (self.history_word() + slot * HISTORY_WORDS) * size_of::<u32>() + flag;
+        self.context.base.queue.write_buffer(&self.scratch, offset as u64, &1u32.to_ne_bytes());
+        Ok(())
     }
 
     /// Read the accepted state of every constraint, in creation order.
@@ -2502,6 +2519,10 @@ impl RobotWorld {
             contact.normal_impulse = impulse;
         }
         snapshot
+    }
+
+    pub(crate) fn body_buffer(&self) -> &wgpu::Buffer {
+        &self.base.bodies
     }
 
     /// Read body state, accepted contacts, and joint angle/rate together.
@@ -3368,6 +3389,7 @@ fn large_inputs(
         iterations: scene.settings.iterations,
         extended,
         coupled: false,
+        direct: false,
     })
 }
 

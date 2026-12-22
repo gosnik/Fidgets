@@ -489,7 +489,8 @@ fn surface_merge(@builtin(global_invocation_id) id: vec3u) {
         let contact = contacts[at];
         if (contact.key.w == 0u) { continue; }
         let feature = feature_of(contact.nodes.xyz, contact.weights_limit.xyz).nodes;
-        var bucket = (feature.x * 73856093u ^ feature.y * 19349663u ^ feature.z * 83492791u) % size;
+        var bucket =
+            ((feature.x * 73856093u) ^ (feature.y * 19349663u) ^ (feature.z * 83492791u)) % size;
         var known = false;
         for (; pairs[table + bucket] != 0u; bucket = (bucket + 1u) % size) {
             let other = contacts[pairs[table + bucket] - 1u];

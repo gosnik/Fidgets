@@ -121,20 +121,32 @@ impl CordWorld {
         commands.copy_buffer_to_buffer(&self.status, 0, &staging, STATE_BYTES, 8);
         readback(&self.context, commands, &staging, size, |bytes| {
             let (state, status) = bytes.split_at(STATE_BYTES as usize);
-            let [fault, completed_steps] = bytemuck::pod_read_unaligned::<[u32; 2]>(status);
-            let (positions, velocities) = state
-                .chunks_exact(32)
-                .map(|bytes| {
-                    let [position, velocity] = bytemuck::pod_read_unaligned::<[[f32; 4]; 2]>(bytes);
-                    (xyz(position), xyz(velocity))
-                })
-                .unzip();
-            CordSnapshot {
-                positions,
-                velocities,
-                status: if fault == 0 { WorldStatus::Ready } else { WorldStatus::Rejected },
-                completed_steps,
-            }
+            unpack(state, status)
         })
+    }
+
+    pub(crate) fn gpu(&self) -> &GpuContext {
+        &self.context
+    }
+
+    pub(crate) fn state_ranges(&self) -> Vec<(&wgpu::Buffer, u64, u64)> {
+        vec![(&self.nodes, 0, STATE_BYTES), (&self.status, 0, 8)]
+    }
+}
+
+pub(crate) fn unpack(state: &[u8], status: &[u8]) -> CordSnapshot {
+    let [fault, completed_steps] = bytemuck::pod_read_unaligned::<[u32; 2]>(status);
+    let (positions, velocities) = state
+        .chunks_exact(32)
+        .map(|bytes| {
+            let [position, velocity] = bytemuck::pod_read_unaligned::<[[f32; 4]; 2]>(bytes);
+            (xyz(position), xyz(velocity))
+        })
+        .unzip();
+    CordSnapshot {
+        positions,
+        velocities,
+        status: if fault == 0 { WorldStatus::Ready } else { WorldStatus::Rejected },
+        completed_steps,
     }
 }

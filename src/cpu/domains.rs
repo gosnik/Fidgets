@@ -177,7 +177,7 @@ impl PhysicsWorld {
                 contact.before = contact.point(meshes);
                 surface(&mut step, contact.force).surface = contact.before;
             }
-            let start = self.policy.profiling.then(std::time::Instant::now);
+            let start = self.policy.profiling.then(super::world::Instant::now);
             for _ in 0..tuning.iterations {
                 self.profile.iterations += 1;
                 step.iterate();

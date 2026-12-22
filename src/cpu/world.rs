@@ -4,8 +4,14 @@
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(super) use std::time::Instant;
+// The clock of the standard library panics in browsers.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(super) use web_time::Instant;
 
 use super::{
     activity::{Activity, Rules},
@@ -561,6 +567,14 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Set the iterations of the rigid solver, 1 to the most a world allows.
+    pub fn set_iterations(&mut self, iterations: u32) -> Result<(), Error> {
+        let config = WorldConfig { iterations, ..self.config };
+        config.validate()?;
+        self.config = config;
+        Ok(())
+    }
+
     /// Budget of the exchange between rigid and soft solvers, 1 to 256. A zero
     /// tolerance always spends all of it.
     pub fn set_coupling_iterations(
@@ -690,6 +704,49 @@ impl PhysicsWorld {
         bodies.order.retain(|slot| *slot != id.slot);
         self.prune();
         true
+    }
+
+    /// Set how strongly a body rubs against others from the next step on.
+    pub fn set_body_friction(&mut self, id: BodyId, friction: f32) -> Result<(), Error> {
+        if !(friction.is_finite() && friction >= 0.0) {
+            return Err(Error::InvalidInput("invalid friction"));
+        }
+        self.rigid(id).ok_or(STALE)?;
+        let body = self.state.bodies.get_mut(id.slot);
+        if body.friction != friction {
+            body.friction = friction;
+            self.state.activity = Activity::default();
+        }
+        Ok(())
+    }
+
+    /// Move a body at once, with new velocities. Everything attached to it
+    /// stays attached.
+    pub fn set_body_state(
+        &mut self,
+        id: BodyId,
+        [position, velocity, angular_velocity]: [Vec3; 3],
+        rotation: Quat,
+    ) -> Result<(), Error> {
+        let body = self.rigid(id).ok_or(STALE)?;
+        let moves = velocity != Vec3::ZERO || angular_velocity != Vec3::ZERO;
+        if (body.motion == Motion::Fixed && moves)
+            || !within_extent(position)
+            || !finite(velocity)
+            || !finite(angular_velocity)
+            || !(rotation.is_finite() && rotation.length_squared() > 1.0e-12)
+        {
+            return Err(Error::InvalidInput("invalid body state"));
+        }
+        let body = self.state.bodies.get_mut(id.slot);
+        if body.rotation != rotation {
+            body.rotation = normalize(rotation);
+        }
+        body.position = position;
+        body.velocity = velocity;
+        body.spin = angular_velocity;
+        self.state.activity = Activity::default();
+        Ok(())
     }
 
     pub fn body_filter(&self, id: BodyId) -> Option<CollisionFilter> {

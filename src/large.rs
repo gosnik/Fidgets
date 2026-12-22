@@ -296,12 +296,15 @@ pub(crate) struct LargeInputs {
     pub extended: bool,
     /// Reserve words for terms of a coupled world.
     pub coupled: bool,
+    /// Dispatch lists at full capacity.
+    pub direct: bool,
 }
 
 /// Mirrors `COUPLED_WORDS`.
 pub(crate) const COUPLED_WORDS: usize = 33;
 
 pub(crate) struct LargeGraph {
+    direct: bool,
     pub(crate) pair_capacity: usize,
     extent: [[f32; 3]; 2],
     colliders: usize,
@@ -653,6 +656,7 @@ impl LargeGraph {
             )
         };
         let result = Self {
+            direct: inputs.direct,
             pair_capacity,
             extent: inputs.extent,
             colliders,
@@ -685,6 +689,13 @@ impl LargeGraph {
             pass.set_bind_group(2, &self.stage_bindings, &[step.offset]);
             match step.size {
                 Size::Groups(count) => pass.dispatch_workgroups(count, 1, 1),
+                Size::Pairs if self.direct => {
+                    pass.dispatch_workgroups(self.pair_capacity.div_ceil(64) as u32, 1, 1);
+                }
+                Size::Color(color) if self.direct => {
+                    let bodies = if color == PARALLEL_COLORS as u32 { 1 } else { self.body_count };
+                    pass.dispatch_workgroups(bodies.div_ceil(64) as u32, 1, 1);
+                }
                 Size::Pairs => pass.dispatch_workgroups_indirect(&self.args, 0),
                 Size::Color(color) => {
                     pass.dispatch_workgroups_indirect(&self.args, 16 * u64::from(1 + color));

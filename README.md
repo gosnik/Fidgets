@@ -1,7 +1,9 @@
 # Fidgets Physics
 
-`fidgets-physics` is a native, headless Rust port of the GPU physics engine in
+`fidgets-physics` is a headless Rust port of the physics engine in
 `pipe_dreams/fidgets`. Build and run it with Cargo on a `wgpu` compute adapter.
+The [app](#app) is a crate of its own in [`app/`](app/), so the physics crate
+needs no windowing library.
 
 ```sh
 cargo test --locked
@@ -256,6 +258,68 @@ step on the GPU, and its combined playground 1.1 ms per step of 3.75 ms. The
 grain and membrane tray needs steps of 0.125 ms and takes 1.1 ms for each, so it
 is far from real time on the GPU. All of these small scenes are faster on the
 CPU, where that tray runs at 6 times real time.
+
+## Views without waiting
+
+`snapshot` waits for the GPU, which a browser forbids and a frame can't afford.
+A `Viewer` follows a `CoupledWorld`, `SoftWorld` or `CordWorld` instead:
+
+```rust
+if let Some(view) = viewer.poll(&scene.world)? {
+    draw(&view);
+}
+```
+
+Views lag a frame or two behind. `SceneWorld::pick` finds what a mouse ray hits
+in a view, and `CoupledPointer::begin_in_view` grabs it there. After a rejected
+step `resume_in_view` continues without a readback, and `advance_divided` takes
+the next steps in 2, 4, 8… parts. `release_constraint` lets go of one joint.
+
+Browsers check every indirect dispatch, which can take longer than the
+physics. `GpuContext::set_direct_dispatches` has coupled and large worlds
+dispatch whole lists, with the same results. It is the default in a browser.
+
+## App
+
+`app/` holds the 25 scenes of the C++ app: the 13 toys, the diagnostic and
+coupled scenes and the combined playground.
+
+```sh
+cd app
+cargo run --release                         # the playground
+cargo run --release -- --scene 3            # one of 0 to 24
+cargo run --release -- --help               # all options
+cargo run --release --features box3d -- --physics box3d
+```
+
+Drag to grab, drag with the right button to orbit, scroll to zoom. Coupled
+scenes and the playground run on the GPU, or on the CPU without compute shaders
+or with `--compute off`. The rigid toys, the sand and the slime always run on the
+CPU, and so does the grain membrane tray, which the GPU can't keep up with.
+The two material scenes take steps of 1 ms, at most 2 or 8 per frame as in the
+C++ app, so they play at about an eighth and half of real time at 60 frames per
+second. After a pull that is too fast for one step the GPU scenes go on in smaller steps.
+
+The feature `box3d` adds [Box3D](https://github.com/erincatto/box3d) as a second
+solver for rigid toys. It compiles the C sources in `box3d-sys` and needs CMake and
+Clang. As in the C++ app, Box3D refuses the spring platform (sheared
+springs) and the gear board (gears).
+
+For a browser, build with [Trunk](https://trunkrs.dev) and serve `app/dist`:
+
+```sh
+cd app
+trunk build
+```
+
+The page uses WebGPU where the browser has it, else WebGL2 with all physics on
+the CPU. It takes the same options in its address, as in `?scene=3&renderer=webgl2`.
+`web/build-box3d.sh` builds the page with Box3D, for which it needs Emscripten.
+
+`tests/toys.rs` compares every toy with the C++ app through the same script of
+nudges, drops and grabs, in Box3D as well. `tests/scenes.rs` plays, grabs and
+draws every scene on both processors, and `node tests/browser.cjs` does it in a
+headless Chromium with Playwright.
 
 ## CPU solvers
 

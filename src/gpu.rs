@@ -77,9 +77,18 @@ pub struct GpuContext {
     surface: Arc<OnceLock<SurfacePipelines>>,
     coupled: Arc<OnceLock<CoupledPipelines>>,
     spin_readback: bool,
+    pub(crate) direct_dispatches: bool,
 }
 
 impl GpuContext {
+    /// Let new coupled and large-graph worlds dispatch their lists at full
+    /// capacity instead of at a size that the GPU writes. Both give the same
+    /// results. Browsers check each indirect dispatch at a high cost, so this is
+    /// the default there. Call it before making a [`RobotGpuContext`](crate::RobotGpuContext).
+    pub fn set_direct_dispatches(&mut self, direct: bool) {
+        self.direct_dispatches = direct;
+    }
+
     pub(crate) fn coupled(&self) -> &CoupledPipelines {
         self.coupled.get_or_init(|| CoupledPipelines::new(&self.device))
     }
@@ -106,7 +115,8 @@ impl GpuContext {
 
     /// Select a headless compute adapter and return its identity with the context.
     ///
-    /// Set `FIDGETS_SPIN_READBACK=1` to poll briefly before blocking on readback.
+    /// Set `FIDGETS_SPIN_READBACK=1` to poll briefly before blocking on readback,
+    /// `FIDGETS_DIRECT_DISPATCHES=1` for [`set_direct_dispatches`](Self::set_direct_dispatches).
     pub async fn request() -> Result<(Self, wgpu::AdapterInfo), Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         // The worlds bound their own dispatch sizes, and checking each of them
@@ -127,8 +137,9 @@ impl GpuContext {
             .request_device(&wgpu::DeviceDescriptor::default())
             .await?;
         let mut context = Self::from_device(&device, &queue).await?;
-        context.spin_readback =
-            std::env::var_os("FIDGETS_SPIN_READBACK").as_deref() == Some("1".as_ref());
+        let is_on = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
+        context.spin_readback = is_on("FIDGETS_SPIN_READBACK");
+        context.direct_dispatches |= is_on("FIDGETS_DIRECT_DISPATCHES");
         Ok((context, info))
     }
 
@@ -209,6 +220,7 @@ impl GpuContext {
             surface: Default::default(),
             coupled: Default::default(),
             spin_readback: false,
+            direct_dispatches: cfg!(target_arch = "wasm32"),
         })
     }
 }

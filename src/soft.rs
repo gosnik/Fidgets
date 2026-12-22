@@ -677,6 +677,10 @@ impl SoftWorld {
         &self.accepted
     }
 
+    pub(crate) fn gpu(&self) -> &GpuContext {
+        &self.context
+    }
+
     pub fn snapshot(&mut self) -> Result<SoftSnapshot, Error> {
         let device = &self.context.device;
         let slots: Vec<_> =
@@ -703,18 +707,7 @@ impl SoftWorld {
                 slots.chunks_exact(16).map(bytemuck::pod_read_unaligned).collect();
             let (targets, surfaces) = lanes.split_at(self.target_constraints.len());
             SoftSnapshot {
-                nodes: state
-                    .chunks_exact(32)
-                    .map(|bytes| {
-                        let [position, velocity] =
-                            bytemuck::pod_read_unaligned::<[[f32; 4]; 2]>(bytes);
-                        SoftNodeState {
-                            position: xyz(position),
-                            inverse_mass: position[3],
-                            velocity: xyz(velocity),
-                        }
-                    })
-                    .collect(),
+                nodes: unpack_nodes(state),
                 target_forces: targets.iter().map(|&row| xyz(row).map(|x| x * scale)).collect(),
                 surface_forces: surfaces
                     .iter()
@@ -728,4 +721,18 @@ impl SoftWorld {
             }
         })
     }
+}
+
+pub(crate) fn unpack_nodes(bytes: &[u8]) -> Vec<SoftNodeState> {
+    bytes
+        .chunks_exact(32)
+        .map(|bytes| {
+            let [position, velocity] = bytemuck::pod_read_unaligned::<[[f32; 4]; 2]>(bytes);
+            SoftNodeState {
+                position: xyz(position),
+                inverse_mass: position[3],
+                velocity: xyz(velocity),
+            }
+        })
+        .collect()
 }

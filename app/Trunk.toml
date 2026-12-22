@@ -1,0 +1,4 @@
+[build]
+release = true
+# The page also works from a folder of a site.
+public_url = "./"
