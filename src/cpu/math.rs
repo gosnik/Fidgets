@@ -1,5 +1,5 @@
-//! Scalar math in the order of operations of the archived solver. SIMD
-//! quaternions and fused operations would round differently.
+//! Math in the order of operations of the archived solver. The quaternions of
+//! glam and fused operations would round differently.
 //!
 //! Adapted from `archive/third_party/avbd/maths.h`:
 //!
@@ -14,7 +14,8 @@
 
 use std::ops::{Add, AddAssign, Index, IndexMut, Mul, Neg, Sub};
 
-pub(crate) use glam::Vec3A;
+pub(crate) use glam::{BVec3A, Vec3A};
+use glam::{Mat3A, Vec4, Vec4Swizzles};
 pub use glam::{Quat, Vec3};
 
 pub(crate) fn finite(v: Vec3) -> bool {
@@ -156,12 +157,13 @@ impl Mul for Mat3 {
 }
 
 fn quat_mul(a: Quat, b: Quat) -> Quat {
-    Quat::from_xyzw(
-        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-    )
+    // Sums the products in the order of the parts of `a`, beginning with w.
+    let (a, b) = (Vec4::from(a), Vec4::from(b));
+    let sum = a.wwww() * b
+        + a.xxxx() * (b.wzyx() * Vec4::new(1.0, -1.0, 1.0, -1.0))
+        + a.yyyy() * (b.zwxy() * Vec4::new(1.0, 1.0, -1.0, -1.0))
+        + a.zzzz() * (b.yxwz() * Vec4::new(-1.0, 1.0, 1.0, -1.0));
+    Quat::from_vec4(sum)
 }
 
 fn quat_length_squared(q: Quat) -> f32 {
@@ -174,13 +176,13 @@ pub(crate) fn conjugate(q: Quat) -> Quat {
 
 pub(crate) fn normalize(q: Quat) -> Quat {
     let length = quat_length_squared(q).sqrt();
-    Quat::from_xyzw(q.x / length, q.y / length, q.z / length, q.w / length)
+    Quat::from_vec4(Vec4::from(q) / length)
 }
 
 /// Rotation vector from `b` to `a`, to first order.
 pub(crate) fn rotation_between(a: Quat, b: Quat) -> Vec3 {
     let norm = quat_length_squared(b);
-    let inverse = Quat::from_xyzw(-b.x / norm, -b.y / norm, -b.z / norm, b.w / norm);
+    let inverse = Quat::from_vec4(Vec4::from(conjugate(b)) / norm);
     let delta = quat_mul(a, inverse);
     Vec3::new(delta.x, delta.y, delta.z) * 2.0
 }
@@ -188,13 +190,13 @@ pub(crate) fn rotation_between(a: Quat, b: Quat) -> Vec3 {
 /// Turn by a small rotation vector.
 pub(crate) fn turned(q: Quat, v: Vec3) -> Quat {
     let d = quat_mul(Quat::from_xyzw(v.x, v.y, v.z, 0.0), q);
-    normalize(Quat::from_xyzw(q.x + d.x * 0.5, q.y + d.y * 0.5, q.z + d.z * 0.5, q.w + d.w * 0.5))
+    normalize(Quat::from_vec4(Vec4::from(q) + Vec4::from(d) * 0.5))
 }
 
 pub(crate) fn rotate(q: Quat, v: Vec3) -> Vec3 {
-    let u = Vec3::new(q.x, q.y, q.z);
+    let (u, v) = (Vec3A::from_vec4(q.into()), Vec3A::from(v));
     let t = u.cross(v) * 2.0;
-    v + t * q.w + u.cross(t)
+    (v + t * q.w + u.cross(t)).into()
 }
 
 pub(crate) fn transform(position: Vec3, rotation: Quat, v: Vec3) -> Vec3 {
@@ -228,8 +230,17 @@ impl Columns {
 
     #[inline(always)]
     pub fn rows(&self) -> [Vec3A; 3] {
-        let [x, y, z] = &self.0;
-        [Vec3A::new(x.x, y.x, z.x), Vec3A::new(x.y, y.y, z.y), Vec3A::new(x.z, y.z, z.z)]
+        let [x, y, z] = self.0;
+        let rows = Mat3A::from_cols(x, y, z).transpose();
+        [rows.x_axis, rows.y_axis, rows.z_axis]
+    }
+
+    #[inline(always)]
+    pub fn add_diagonal(&mut self, values: Vec3) {
+        // Negative zeros change nothing.
+        self.0[0] += Vec3A::new(values.x, -0.0, -0.0);
+        self.0[1] += Vec3A::new(-0.0, values.y, -0.0);
+        self.0[2] += Vec3A::new(-0.0, -0.0, values.z);
     }
 
     /// Add the transpose of `left` times `right`, both given by their rows.
@@ -292,39 +303,54 @@ pub(crate) fn solve6(
     cross: &Columns,
     b: [Vec3A; 2],
 ) -> [Vec3; 2] {
-    let b = b.map(Vec3::from);
     if cross.0 == [Vec3A::ZERO; 3] {
-        return [solve3(linear, b[0]), solve3(angular, b[1])];
+        return [solve3(linear, b[0].into()), solve3(angular, b[1].into())];
     }
-    // Columns of L, with whole SIMD lanes. What is above the diagonal is not used.
-    let mut l = [[0.0f32; 8]; 6];
+    // Columns of L in two halves. What is above the diagonal is not used.
+    let mut l = [[Vec3A::ZERO; 2]; 6];
     let mut d = [0.0f32; 6];
-    for column in 0..6 {
-        let mut rest = [0.0f32; 8];
-        if column < 3 {
-            rest[..3].copy_from_slice(&linear.0[column].to_array());
-            rest[3..6].copy_from_slice(&cross.0[column].to_array());
-        } else {
-            rest[3..6].copy_from_slice(&angular.0[column - 3].to_array());
-        }
-        let used = (0..column).fold(0.0, |sum, k| sum + l[k][column] * l[k][column] * d[k]);
-        d[column] = rest[column] - used;
+    let part = |halves: &[Vec3A; 2], row: usize| halves[row / 3][row % 3];
+    for column in 0..3 {
+        let mut rest = [linear.0[column], cross.0[column]];
+        let mut used = 0.0;
         for k in 0..column {
-            let scale = l[k][column];
-            for row in 0..8 {
-                rest[row] -= scale * l[k][row] * d[k];
-            }
+            let scale = l[k][0][column];
+            used += scale * scale * d[k];
+            rest[0] -= l[k][0] * scale * d[k];
+            rest[1] -= l[k][1] * scale * d[k];
         }
-        for row in 0..8 {
-            l[column][row] = rest[row] / d[column];
+        d[column] = linear.0[column][column] - used;
+        l[column] = [rest[0] / d[column], rest[1] / d[column]];
+    }
+    for column in 0..3 {
+        let mut rest = angular.0[column];
+        let mut used = 0.0;
+        for k in 0..3 + column {
+            let scale = l[k][1][column];
+            used += scale * scale * d[k];
+            rest -= l[k][1] * scale * d[k];
         }
+        d[3 + column] = angular.0[column][column] - used;
+        l[3 + column][1] = rest / d[3 + column];
     }
-    let mut x = [b[0].x, b[0].y, b[0].z, b[1].x, b[1].y, b[1].z];
-    for row in 0..6 {
-        x[row] = (0..row).fold(x[row], |rest, k| rest - l[k][row] * x[k]);
+    let [mut upper, mut lower] = b;
+    let mut y = [0.0f32; 6];
+    for k in 0..3 {
+        y[k] = upper[k];
+        upper -= l[k][0] * y[k];
+        lower -= l[k][1] * y[k];
     }
+    for k in 0..3 {
+        y[3 + k] = lower[k];
+        lower -= l[3 + k][1] * y[3 + k];
+    }
+    let mut x = [0.0f32; 6];
     for row in (0..6).rev() {
-        x[row] = (row + 1..6).fold(x[row] / d[row], |rest, k| rest - l[row][k] * x[k]);
+        let mut rest = y[row] / d[row];
+        for k in row + 1..6 {
+            rest -= part(&l[row], k) * x[k];
+        }
+        x[row] = rest;
     }
     [Vec3::new(x[0], x[1], x[2]), Vec3::new(x[3], x[4], x[5])]
 }

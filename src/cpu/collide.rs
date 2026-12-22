@@ -36,18 +36,22 @@ pub(crate) struct Touch {
     pub witnesses: Vec<Witness>,
 }
 
-struct Obb {
+pub(crate) struct Obb {
     center: Vec3,
     half: Vec3,
     axes: [Vec3; 3],
 }
 
 impl Obb {
-    fn new(body: &Rigid) -> Self {
+    pub fn new(body: &Rigid) -> Self {
         Self {
             center: body.position,
             half: body.size * 0.5,
-            axes: [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| rotate(body.rotation, axis)),
+            axes: [
+                rotate(body.rotation, Vec3::X),
+                rotate(body.rotation, Vec3::Y),
+                rotate(body.rotation, Vec3::Z),
+            ],
         }
     }
 
@@ -101,6 +105,26 @@ struct Separation {
     distance: f32,
     /// Points from A to B.
     normal: Vec3,
+}
+
+/// The axis that keeps two boxes apart, if [`collide`] would find one. Tries the
+/// last one first, which mostly still does.
+pub(crate) fn separating_axis(pair: [&Obb; 2], last: u8) -> Option<u8> {
+    let [a, b] = pair;
+    let delta = b.center - a.center;
+    let separates = |index: u8| {
+        let (i, j) = (usize::from(index) / 3, usize::from(index) % 3);
+        let (direction, axis) = match i {
+            0 => (a.axes[j], Axis::FaceA(j)),
+            1 => (b.axes[j], Axis::FaceB(j)),
+            _ => (a.axes[i - 2].cross(b.axes[j]), Axis::Edge(i - 2, j)),
+        };
+        !test_axis(pair, delta, direction, axis, &mut None)
+    };
+    if separates(last) {
+        return Some(last);
+    }
+    (0..15).find(|index| separates(*index))
 }
 
 /// Returns false when the axis separates the boxes.

@@ -14,7 +14,7 @@ use super::{
     collide::collide,
     math::{
         combine, friction_disk, lanes, rotate, rotation_between, skew, solve6, tangent, transform,
-        turned, Columns, Mat3, Quat, Vec3, Vec3A,
+        turned, BVec3A, Columns, Mat3, Quat, Vec3, Vec3A,
     },
     rotation::{
         inertia_multiply, inverse_inertia_multiply, predict_rotation, rotation_error, world_inertia,
@@ -234,6 +234,22 @@ impl System {
         self.torque += combine(angular, force);
     }
 
+    /// Add a force at the end of an arm, with a diagonal stiffness. The signs are
+    /// those of the arm's velocity in the error.
+    #[inline(always)]
+    fn add_point(&mut self, side: f32, arm: Vec3, stiffness: Vec3, force: Vec3) {
+        let k = stiffness.to_array();
+        let angular = lanes(&skew(-arm));
+        let angular_k = [angular[0] * k[0], angular[1] * k[1], angular[2] * k[2]];
+        self.linear.add_diagonal(stiffness);
+        for axis in 0..3 {
+            self.cross.0[axis] += angular_k[axis] * side;
+        }
+        self.angular.add_product(&angular_k, &angular);
+        self.force += Vec3A::from(force) * side;
+        self.torque += combine(&angular, force);
+    }
+
     /// Add a scalar force along one direction.
     fn add_scalar(&mut self, linear: Vec3, angular: Vec3, stiffness: f32, force: f32) {
         let (l, a) = (Vec3A::from(linear), Vec3A::from(angular));
@@ -244,6 +260,21 @@ impl System {
             self.angular.0[axis] += a * angular[axis] * stiffness;
             self.cross.0[axis] += a * linear[axis] * stiffness;
         }
+    }
+}
+
+/// One end of a spring or a joint in the world. An end in the world has no arm.
+#[derive(Clone, Copy, Debug, Default)]
+struct End {
+    point: Vec3,
+    /// From the center of the body.
+    arm: Vec3,
+}
+
+impl End {
+    fn new(body: &Rigid, anchor: Vec3) -> Self {
+        let arm = rotate(body.rotation, anchor);
+        Self { point: arm + body.position, arm }
     }
 }
 
@@ -295,17 +326,22 @@ impl Joint {
         self.angular_penalty = self.angular_penalty.min(Vec3::splat(self.angular_stiffness));
     }
 
-    /// Stabilized position and orientation errors.
-    fn errors(&self, tuning: &Tuning, a: Option<&Rigid>, b: &Rigid) -> [Vec3; 2] {
-        let mut linear = self.separation(a, b);
+    /// Stabilized distance of the anchors.
+    fn linear_error(&self, tuning: &Tuning, ends: &[End; 2]) -> Vec3 {
+        let mut error = ends[0].point - ends[1].point;
         if self.linear_stiffness.is_infinite() {
-            linear -= self.start_linear * tuning.alpha;
+            error -= self.start_linear * tuning.alpha;
         }
-        let mut angular = Self::misalignment(a, b) * self.torque_arm;
+        error
+    }
+
+    /// Stabilized difference of the orientations.
+    fn angular_error(&self, tuning: &Tuning, a: Option<&Rigid>, b: &Rigid) -> Vec3 {
+        let mut error = Self::misalignment(a, b) * self.torque_arm;
         if self.angular_stiffness.is_infinite() {
-            angular -= self.start_angular * tuning.alpha;
+            error -= self.start_angular * tuning.alpha;
         }
-        [linear, angular]
+        error
     }
 
     fn primal(
@@ -313,38 +349,29 @@ impl Joint {
         tuning: &Tuning,
         a: Option<&Rigid>,
         b: &Rigid,
+        ends: &[End; 2],
         on_a: bool,
         system: &mut System,
     ) {
-        let [linear, angular] = self.errors(tuning, a, b);
         let side = if on_a { 1.0 } else { -1.0 };
         if self.linear_penalty.length_squared() > 0.0 {
-            let force = self.linear_penalty * linear + self.linear_lambda;
-            let arm = match (on_a, a) {
-                (true, Some(a)) => rotate(a.rotation, self.anchors[0]),
-                _ => -rotate(b.rotation, self.anchors[1]),
-            };
-            let linear = lanes(&Mat3::diagonal(side));
-            let angular = lanes(&skew(-arm));
-            system.add_rows(&linear, &angular, self.linear_penalty, force);
-            let bound = geometric_stiffness(arm, force);
-            for axis in 0..3 {
-                system.angular.0[axis][axis] += bound[axis];
-            }
+            let force = self.linear_penalty * self.linear_error(tuning, ends) + self.linear_lambda;
+            let arm = if on_a { ends[0].arm } else { -ends[1].arm };
+            system.add_point(side, arm, self.linear_penalty, force);
+            system.angular.add_diagonal(geometric_stiffness(arm, force));
         }
         if self.angular_penalty.length_squared() > 0.0 {
+            let angular = self.angular_error(tuning, a, b);
             let force = self.angular_penalty * angular + self.angular_lambda;
             let lever = side * self.torque_arm;
-            for axis in 0..3 {
-                system.angular.0[axis][axis] += lever * self.angular_penalty[axis] * lever;
-            }
+            system.angular.add_diagonal(self.angular_penalty * lever * lever);
             system.torque += Vec3A::from(force * lever);
         }
     }
 
-    fn dual(&mut self, tuning: &Tuning, a: Option<&Rigid>, b: &Rigid) {
-        let [linear, angular] = self.errors(tuning, a, b);
+    fn dual(&mut self, tuning: &Tuning, a: Option<&Rigid>, b: &Rigid, ends: &[End; 2]) {
         if self.linear_penalty.length_squared() > 0.0 {
+            let linear = self.linear_error(tuning, ends);
             if self.linear_stiffness.is_infinite() {
                 self.linear_lambda = self.linear_penalty * linear + self.linear_lambda;
             }
@@ -352,6 +379,7 @@ impl Joint {
                 .min(Vec3::splat(self.linear_stiffness.min(PENALTY_MAX)));
         }
         if self.angular_penalty.length_squared() > 0.0 {
+            let angular = self.angular_error(tuning, a, b);
             if self.angular_stiffness.is_infinite() {
                 self.angular_lambda = self.angular_penalty * angular + self.angular_lambda;
             }
@@ -361,21 +389,19 @@ impl Joint {
     }
 }
 
-/// Diagonal bound of a ball joint's second-order terms.
-fn geometric_stiffness(arm: Vec3, force: Vec3) -> [f32; 3] {
-    let arms = Vec3A::from(arm);
-    let mut sum = [Vec3A::ZERO; 3];
-    for axis in 0..3 {
-        for (column, sum) in sum.iter_mut().enumerate() {
-            let mut part = Vec3A::ZERO;
-            part[column] = -arm[axis];
-            if column == axis {
-                part += arms;
-            }
-            *sum += part * force[axis];
-        }
-    }
-    sum.map(|column| column.length())
+/// Diagonal bound of a ball joint's second-order terms: the lengths of the
+/// columns of the arm's change under the force.
+fn geometric_stiffness(arm: Vec3, force: Vec3) -> Vec3 {
+    let along = arm * force;
+    let square = |x: f32| x * x;
+    let column = |c: usize| {
+        let [a, b] = [[1, 2], [0, 2], [0, 1]][c];
+        let part = |axis: usize| {
+            square(if axis == c { along[a] + along[b] } else { arm[axis] * force[c] })
+        };
+        (part(0) + part(1) + part(2)).sqrt()
+    };
+    Vec3::new(column(0), column(1), column(2))
 }
 
 /// A spring along the line between two anchors.
@@ -387,18 +413,19 @@ pub(crate) struct Spring {
 }
 
 impl Spring {
-    fn primal(&self, a: Option<&Rigid>, b: &Rigid, on_a: bool, system: &mut System) {
-        let start = a.map_or(self.anchors[0], |a| a.to_world(self.anchors[0]));
-        let delta = start - b.to_world(self.anchors[1]);
+    #[inline(always)]
+    fn primal(&self, ends: &[End; 2], on_a: bool, system: &mut System) {
+        let delta = ends[0].point - ends[1].point;
         let length = delta.length();
         if length <= 1.0e-6 {
             return;
         }
         let normal = delta / length;
         let force = self.stiffness * (length - self.rest);
-        let (linear, angular) = match (on_a, a) {
-            (true, Some(a)) => (normal, rotate(a.rotation, self.anchors[0]).cross(normal)),
-            _ => (-normal, -rotate(b.rotation, self.anchors[1]).cross(normal)),
+        let (linear, angular) = if on_a {
+            (normal, ends[0].arm.cross(normal))
+        } else {
+            (-normal, -ends[1].arm.cross(normal))
         };
         system.add_scalar(linear, angular, self.stiffness, force);
     }
@@ -425,18 +452,16 @@ impl Mount {
         Self { offset, shear, damping }
     }
 
-    fn primal(&self, dt: f32, anchors: [Vec3; 2], base: &Rigid, body: &Rigid, system: &mut System) {
-        let anchor = base.to_world(anchors[0]);
-        let arm = rotate(body.rotation, anchors[1]);
-        let point = body.position + arm;
-        let initial = transform(body.initial.0, body.initial.1, anchors[1]);
+    fn primal(&self, dt: f32, anchor: Vec3, ends: &[End; 2], body: &Rigid, system: &mut System) {
+        let End { point, arm } = ends[1];
+        let base = ends[0].point;
+        let initial = transform(body.initial.0, body.initial.1, anchor);
         let shear =
-            Vec3::new(point.x - anchor.x - self.offset.x, point.y - anchor.y - self.offset.y, 0.0);
+            Vec3::new(point.x - base.x - self.offset.x, point.y - base.y - self.offset.y, 0.0);
         let damping = self.damping / dt;
         let force = shear * self.shear + (point - initial) * damping;
         let side = self.shear + damping;
-        let (linear, angular) = (lanes(&Mat3::IDENTITY), lanes(&skew(-arm)));
-        system.add_rows(&linear, &angular, Vec3::new(side, side, damping), force);
+        system.add_point(1.0, arm, Vec3::new(side, side, damping), force);
     }
 }
 
@@ -540,34 +565,6 @@ impl Manifold {
         }
         !self.contacts.is_empty()
     }
-
-    fn primal(&self, touch: &Touch, spots: &[Spot], side: usize, system: &mut System) {
-        let linear = touch.linear[side].rows();
-        for (contact, spot) in self.contacts.iter().zip(spots) {
-            let row = touch.evaluate(contact, spot);
-            let angular = spot.angular[side].rows();
-            system.add_rows(&linear, &angular, contact.penalty, row.force);
-        }
-    }
-
-    fn dual(&mut self, tuning: &Tuning, touch: &Touch, spots: &[Spot]) {
-        for (contact, spot) in self.contacts.iter_mut().zip(spots) {
-            let Row { error, force, sliding } = touch.evaluate(contact, spot);
-            contact.lambda = force;
-            let ramp = |axis: usize, penalty: &mut Vec3| {
-                penalty[axis] =
-                    (penalty[axis] + tuning.beta_linear * error[axis].abs()).min(PENALTY_MAX);
-            };
-            if force.x < 0.0 {
-                ramp(0, &mut contact.penalty);
-            }
-            if !sliding {
-                ramp(1, &mut contact.penalty);
-                ramp(2, &mut contact.penalty);
-                contact.stick = (error.y * error.y + error.z * error.z).sqrt() < STICK_THRESHOLD;
-            }
-        }
-    }
 }
 
 /// What the contacts of a manifold share during a step.
@@ -582,9 +579,31 @@ struct Touch {
     spots: [u32; 2],
 }
 
-/// The parts of a contact that change only when one of its bodies moves.
+/// Where a body went since the start of the step.
+struct Moved {
+    shift: Vec3A,
+    turn: Vec3A,
+    rotation: Quat,
+}
+
+impl Moved {
+    fn new(body: &Rigid) -> Self {
+        Self {
+            shift: (body.position - body.initial.0).into(),
+            turn: rotation_between(body.rotation, body.initial.1).into(),
+            rotation: body.rotation,
+        }
+    }
+}
+
+/// A contact during a step.
 #[derive(Clone, Debug)]
 struct Spot {
+    anchors: [Vec3; 2],
+    penalty: Vec3A,
+    lambda: Vec3A,
+    stick: bool,
+    // The rest changes only when one of the bodies moves.
     /// What is left to correct of the first error.
     start: Vec3A,
     /// Jacobians for turning the bodies.
@@ -600,6 +619,10 @@ impl Touch {
         let [x, y, z] = basis.0;
         let first = spots.len() as u32;
         spots.extend(manifold.contacts.iter().map(|contact| Spot {
+            anchors: contact.anchors,
+            penalty: contact.penalty.into(),
+            lambda: contact.lambda.into(),
+            stick: contact.stick,
             start: Vec3A::from(contact.start) * (1.0 - tuning.alpha),
             angular: Default::default(),
             turns: Default::default(),
@@ -612,33 +635,35 @@ impl Touch {
         }
     }
 
+    fn is_used(&self) -> bool {
+        self.spots[0] < self.spots[1]
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         self.spots[0] as usize..self.spots[1] as usize
     }
 
     /// Update one side after its body moved.
     #[inline(always)]
-    fn follow(&mut self, side: usize, body: &Rigid, contacts: &[Contact], spots: &mut [Spot]) {
+    fn follow(&mut self, side: usize, moved: &Moved, spots: &mut [Spot]) {
         let linear = &self.linear[side];
-        self.shifts[side] = *linear * Vec3A::from(body.position - body.initial.0);
-        let turn = Vec3A::from(rotation_between(body.rotation, body.initial.1));
+        self.shifts[side] = *linear * moved.shift;
         let [x, y, z] = linear.0;
-        for (contact, spot) in contacts.iter().zip(spots) {
-            let arm = rotate(body.rotation, contact.anchors[side]);
+        for spot in spots {
+            let arm = rotate(moved.rotation, spot.anchors[side]);
             // Crosses the arm with every row.
             let angular =
                 Columns([z * arm.y - y * arm.z, x * arm.z - z * arm.x, y * arm.x - x * arm.y]);
             spot.angular[side] = angular;
-            spot.turns[side] = angular * turn;
+            spot.turns[side] = angular * moved.turn;
         }
     }
 
     /// Error, force and unclamped slip data of a contact.
     #[inline(always)]
-    fn evaluate(&self, contact: &Contact, spot: &Spot) -> Row {
+    fn evaluate(&self, spot: &Spot) -> Row {
         let error = spot.start + self.shifts[0] + self.shifts[1] + spot.turns[0] + spot.turns[1];
-        let force = Vec3A::from(contact.penalty) * error + Vec3A::from(contact.lambda);
-        let (error, mut force) = (Vec3::from(error), Vec3::from(force));
+        let mut force = Vec3::from(spot.penalty * error + spot.lambda);
         force.x = force.x.min(0.0);
         let bound = force.x.abs() * self.friction;
         let slip = (force.y * force.y + force.z * force.z).sqrt();
@@ -649,10 +674,36 @@ impl Touch {
         }
         Row { error, force, sliding }
     }
+
+    #[inline(always)]
+    fn primal(&self, spots: &[Spot], side: usize, system: &mut System) {
+        let linear = self.linear[side].rows();
+        for spot in spots {
+            let row = self.evaluate(spot);
+            let angular = spot.angular[side].rows();
+            system.add_rows(&linear, &angular, spot.penalty.into(), row.force);
+        }
+    }
+
+    #[inline(always)]
+    fn dual(&self, tuning: &Tuning, spots: &mut [Spot]) {
+        for spot in spots {
+            let Row { error, force, sliding } = self.evaluate(spot);
+            spot.lambda = force.into();
+            let ramped = spot.penalty + error.abs() * tuning.beta_linear;
+            let ramps = BVec3A::new(force.x < 0.0, !sliding, !sliding);
+            spot.penalty =
+                Vec3A::select(ramps, ramped.min(Vec3A::splat(PENALTY_MAX)), spot.penalty);
+            if !sliding {
+                let slip = (error.y * error.y + error.z * error.z).sqrt();
+                spot.stick = slip < STICK_THRESHOLD;
+            }
+        }
+    }
 }
 
 struct Row {
-    error: Vec3,
+    error: Vec3A,
     force: Vec3,
     sliding: bool,
 }
@@ -795,32 +846,63 @@ impl Force {
         true
     }
 
-    fn primal(&self, tuning: &Tuning, dt: f32, bodies: &Bodies, body: u32, system: &mut System) {
-        let (a, b) = (self.a.map(|a| bodies.get(a)), bodies.get(self.b));
-        let on_a = self.a == Some(body);
-        match (&self.kind, a) {
-            (ForceKind::Joint(joint) | ForceKind::Attachment(joint), a) => {
-                joint.primal(tuning, a, b, on_a, system);
+    /// Every kind but manifolds.
+    #[inline(always)]
+    fn primal(
+        &self,
+        tuning: &Tuning,
+        dt: f32,
+        ends: &[End; 2],
+        bodies: &Bodies,
+        on_a: bool,
+        system: &mut System,
+    ) {
+        let bodies = || (self.a.map(|a| bodies.get(a)), bodies.get(self.b));
+        match &self.kind {
+            ForceKind::Joint(joint) | ForceKind::Attachment(joint) => {
+                let (a, b) = bodies();
+                joint.primal(tuning, a, b, ends, on_a, system);
             }
-            (ForceKind::Spring(spring), a) => spring.primal(a, b, on_a, system),
-            (ForceKind::MountedSpring(spring, mount), a) => {
-                spring.primal(a, b, on_a, system);
-                if let (false, Some(base)) = (on_a, a) {
-                    mount.primal(dt, spring.anchors, base, b, system);
+            ForceKind::Spring(spring) => spring.primal(ends, on_a, system),
+            ForceKind::MountedSpring(spring, mount) => {
+                spring.primal(ends, on_a, system);
+                if let (false, (Some(_), b)) = (on_a, bodies()) {
+                    mount.primal(dt, spring.anchors[1], ends, b, system);
                 }
             }
-            (ForceKind::Gear(gear), Some(a)) => gear.primal(tuning, a, b, on_a, system),
-            (ForceKind::Surface(surface), _) => surface.primal(b, system),
+            ForceKind::Gear(gear) => {
+                if let (Some(a), b) = bodies() {
+                    gear.primal(tuning, a, b, on_a, system);
+                }
+            }
+            ForceKind::Surface(surface) => surface.primal(bodies().1, system),
+            ForceKind::Manifold(_) => {}
+        }
+    }
+
+    fn dual(&mut self, tuning: &Tuning, ends: &[End; 2], bodies: &Bodies) {
+        let (a, b) = (self.a.map(|a| bodies.get(a)), bodies.get(self.b));
+        match (&mut self.kind, a) {
+            (ForceKind::Joint(joint), a) => joint.dual(tuning, a, b, ends),
+            (ForceKind::Gear(gear), Some(a)) => gear.dual(tuning, a, b),
             _ => {}
         }
     }
 
-    fn dual(&mut self, tuning: &Tuning, bodies: &Bodies) {
-        let (a, b) = (self.a.map(|a| bodies.get(a)), bodies.get(self.b));
-        match (&mut self.kind, a) {
-            (ForceKind::Joint(joint), a) => joint.dual(tuning, a, b),
-            (ForceKind::Gear(gear), Some(a)) => gear.dual(tuning, a, b),
-            _ => {}
+    /// Whether iterations change the force itself.
+    fn has_dual(&self) -> bool {
+        matches!(self.kind, ForceKind::Joint(_) | ForceKind::Gear(_) | ForceKind::Manifold(_))
+    }
+
+    /// Local anchors of the kinds whose ends are followed.
+    #[inline(always)]
+    fn anchors(&self) -> Option<&[Vec3; 2]> {
+        match &self.kind {
+            ForceKind::Joint(joint) | ForceKind::Attachment(joint) => Some(&joint.anchors),
+            ForceKind::Spring(spring) | ForceKind::MountedSpring(spring, _) => {
+                Some(&spring.anchors)
+            }
+            _ => None,
         }
     }
 
@@ -912,6 +994,10 @@ pub(crate) struct RigidStep<'a> {
     links: Vec<(u32, u32)>,
     /// Whether each force takes part.
     active: Vec<bool>,
+    /// The active forces that iterations change.
+    duals: Vec<u32>,
+    /// For every force that is not a manifold.
+    ends: Vec<[End; 2]>,
     /// For every force. Those of other kinds than manifolds are empty.
     touches: Vec<Touch>,
     spots: Vec<Spot>,
@@ -948,6 +1034,8 @@ impl<'a> RigidStep<'a> {
             incidence: Vec::new(),
             links: Vec::new(),
             active: Vec::new(),
+            duals: Vec::new(),
+            ends: Vec::new(),
             touches: Vec::new(),
             spots: Vec::new(),
             correction: [0.0; 2],
@@ -993,6 +1081,18 @@ impl<'a> RigidStep<'a> {
                 (slot, Inertia::new(body, self.dt), links)
             })
             .collect();
+        let duals = active().filter(|((_, force), _)| force.has_dual());
+        self.duals = duals.map(|((index, _), _)| index).collect();
+        self.ends.clear();
+        self.ends.extend(self.forces.iter().map(|force| {
+            let Some(anchors) = force.anchors() else { return Default::default() };
+            let end = |slot: Option<u32>, anchor| {
+                slot.map_or(End { point: anchor, arm: Vec3::ZERO }, |slot| {
+                    End::new(self.bodies.get(slot), anchor)
+                })
+            };
+            [end(force.a, anchors[0]), end(Some(force.b), anchors[1])]
+        }));
         self.spots.clear();
         self.touches.clear();
         for (force, active) in self.forces.iter().zip(&self.active) {
@@ -1001,7 +1101,8 @@ impl<'a> RigidStep<'a> {
                     let mut touch = Touch::new(manifold, &self.tuning, &mut self.spots);
                     let spots = &mut self.spots[touch.range()];
                     for (side, slot) in [a, force.b].into_iter().enumerate() {
-                        touch.follow(side, self.bodies.get(slot), &manifold.contacts, spots);
+                        let moved = Moved::new(self.bodies.get(slot));
+                        touch.follow(side, &moved, spots);
                     }
                     touch
                 }
@@ -1011,19 +1112,25 @@ impl<'a> RigidStep<'a> {
         }
     }
 
+    /// The forces may change between iterations, but only surfaces and the first
+    /// anchors of attachments.
     pub fn iterate(&mut self) {
         self.correction = [0.0; 2];
         for (slot, inertia, links) in &self.incidence {
             let links = &self.links[links[0] as usize..links[1] as usize];
-            let body = self.bodies.get(*slot);
-            let mut system = System::new(body, inertia);
+            let mut system = System::new(self.bodies.get(*slot), inertia);
             for &(index, side) in links {
-                let force = &self.forces[index as usize];
-                if let ForceKind::Manifold(manifold) = &force.kind {
-                    let touch = &self.touches[index as usize];
-                    manifold.primal(touch, &self.spots[touch.range()], side as usize, &mut system);
+                let (index, side) = (index as usize, side as usize);
+                let touch = &self.touches[index];
+                if touch.is_used() {
+                    touch.primal(&self.spots[touch.range()], side, &mut system);
                 } else {
-                    force.primal(&self.tuning, self.dt, self.bodies, *slot, &mut system);
+                    let force = &self.forces[index];
+                    let ends = &mut self.ends[index];
+                    if let ForceKind::Attachment(joint) = &force.kind {
+                        ends[0].point = joint.anchors[0];
+                    }
+                    force.primal(&self.tuning, self.dt, ends, self.bodies, side == 0, &mut system);
                 }
             }
             let System { linear, angular, cross, force, torque } = system;
@@ -1033,23 +1140,27 @@ impl<'a> RigidStep<'a> {
             if turn.length_squared() > 0.0 {
                 body.rotation = turned(body.rotation, turn);
             }
+            let moved = Moved::new(body);
             for &(index, side) in links {
-                if let ForceKind::Manifold(manifold) = &self.forces[index as usize].kind {
-                    let touch = &mut self.touches[index as usize];
-                    let spots = &mut self.spots[touch.range()];
-                    touch.follow(side as usize, body, &manifold.contacts, spots);
+                let (index, side) = (index as usize, side as usize);
+                let touch = &mut self.touches[index];
+                if touch.is_used() {
+                    touch.follow(side, &moved, &mut self.spots[touch.range()]);
+                } else if let Some(anchors) = self.forces[index].anchors() {
+                    self.ends[index][side] = End::new(body, anchors[side]);
                 }
             }
             let [linear, angular] = &mut self.correction;
             *linear = linear.max(shift.length());
             *angular = angular.max(turn.length());
         }
-        let forces = self.forces.iter_mut().zip(&self.active).zip(&self.touches);
-        for ((force, _), touch) in forces.filter(|((_, active), _)| **active) {
-            if let ForceKind::Manifold(manifold) = &mut force.kind {
-                manifold.dual(&self.tuning, touch, &self.spots[touch.range()]);
+        for &index in &self.duals {
+            let index = index as usize;
+            let touch = &self.touches[index];
+            if touch.is_used() {
+                touch.dual(&self.tuning, &mut self.spots[touch.range()]);
             } else {
-                force.dual(&self.tuning, self.bodies);
+                self.forces[index].dual(&self.tuning, &self.ends[index], self.bodies);
             }
         }
     }
@@ -1065,6 +1176,16 @@ impl<'a> RigidStep<'a> {
     }
 
     pub fn finish(self) {
+        for (force, touch) in self.forces.iter_mut().zip(&self.touches) {
+            if let ForceKind::Manifold(manifold) = &mut force.kind {
+                for (contact, spot) in manifold.contacts.iter_mut().zip(&self.spots[touch.range()])
+                {
+                    contact.penalty = spot.penalty.into();
+                    contact.lambda = spot.lambda.into();
+                    contact.stick = spot.stick;
+                }
+            }
+        }
         for (slot, ..) in &self.incidence {
             self.bodies.get_mut(*slot).finish(&self.tuning, self.dt);
         }

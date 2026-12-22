@@ -1023,7 +1023,7 @@ impl Toy {
             self.world.step()?;
             self.pending = (self.pending - PLAYGROUND_STEP).max(0.0);
             steps += 1;
-            if start.elapsed().as_secs_f64() >= 0.012 {
+            if start.elapsed().as_secs_f64() >= 0.013 {
                 break;
             }
         }

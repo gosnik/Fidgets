@@ -19,8 +19,8 @@ use super::{
         find_force, Bodies, Force, ForceKind, Gear, Joint, Manifold, Mount, Rigid, RigidStep,
         Spring, Tuning, COLLISION_MARGIN,
     },
-    bvh::{Bounds, BoundsTree},
-    collide::collide,
+    bvh::{Bounds, BoundsTree, Neighbors, Sphere},
+    collide::{collide, separating_axis, Obb},
     domains::{Attachment, SurfaceContact},
     grains::{Grain, Grains, Partner, Surroundings},
     math::{finite, normalize, rotate, turned, Quat, Vec3},
@@ -495,7 +495,7 @@ pub struct PhysicsWorld {
     pub(super) coupling_iterations: u32,
     pub(super) coupling_tolerance: f32,
     pub(super) surface_warm_starting: bool,
-    rigid_tree: BoundsTree,
+    neighbors: Neighbors,
     pub(super) surface_trees: Vec<BoundsTree>,
     impulse_log: Vec<ImpulseCommand>,
     pending: f64,
@@ -528,7 +528,7 @@ impl PhysicsWorld {
             coupling_iterations: 32,
             coupling_tolerance: 1.0e-6,
             surface_warm_starting: true,
-            rigid_tree: BoundsTree::default(),
+            neighbors: Neighbors::default(),
             surface_trees: Vec::new(),
             impulse_log: Vec::new(),
             pending: 0.0,
@@ -1466,50 +1466,71 @@ impl PhysicsWorld {
     pub(super) fn find_rigid_contacts(&mut self) {
         let State { bodies, forces, activity, statistics, next_force, .. } = &mut self.state;
         let order: Vec<_> = bodies.iter().collect();
-        let bounds: Vec<_> = order
+        let spheres: Vec<_> = order
             .iter()
-            .map(|(_, body)| {
-                let radius = body.radius + COLLISION_MARGIN;
-                Bounds::moving_sphere(body.position, body.position, radius)
+            .map(|(_, body)| Sphere {
+                center: body.position,
+                radius: body.radius + COLLISION_MARGIN,
+                fixed: body.mass == 0.0,
             })
             .collect();
-        self.rigid_tree.update(&bounds);
+        self.neighbors.update(&spheres);
+        let bounds: Vec<_> =
+            spheres.iter().map(|s| Bounds::moving_sphere(s.center, s.center, s.radius)).collect();
+        let boxes: Vec<_> = order.iter().map(|(_, body)| Obb::new(body)).collect();
         statistics.bodies = order.len();
         statistics.candidates = 0;
-        let key = |a: u32, b: u32| (a.min(b), a.max(b));
-        let mut joined: Vec<_> =
-            forces.iter().filter_map(|force| Some(key(force.a?, force.b))).collect();
+        // Pairs that a force joins, in the order of the neighbors.
+        let mut places = vec![0u32; bodies.slots.len()];
+        for (place, (slot, _)) in (0..).zip(&order) {
+            places[*slot as usize] = place;
+        }
+        let mut joined: Vec<_> = forces
+            .iter()
+            .filter_map(|force| {
+                let [a, b] = [force.a?, force.b].map(|slot| places[slot as usize]);
+                Some([a.min(b), a.max(b)])
+            })
+            .collect();
         joined.sort_unstable();
-        let mut found = Vec::new();
-        for (index, &(slot_a, a)) in order.iter().enumerate() {
-            self.rigid_tree.query(&bounds[index], &mut found);
-            for &other in found.iter().filter(|other| **other as usize > index) {
-                let (slot_b, b) = order[other as usize];
-                if (a.mass == 0.0 && b.mass == 0.0) || !a.filter.allows(b.filter) {
-                    continue;
-                }
-                statistics.candidates += 1;
-                let awake = [slot_a, slot_b].map(|slot| activity.is_active(slot));
-                let reach = a.radius + b.radius;
-                if awake == [false; 2]
-                    || (a.position - b.position).length_squared() > reach * reach
-                    || joined.binary_search(&key(slot_a, slot_b)).is_ok()
-                    || collide(a, b).is_none()
-                {
-                    continue;
-                }
-                activity.link(slot_a, slot_b);
-                if awake[0] != awake[1] {
-                    let (slot, sleeper) = if awake[0] { (slot_b, b) } else { (slot_a, a) };
-                    // Waking an anchor would wake everything that rests on it.
-                    if sleeper.mass > 0.0 {
-                        activity.wake(slot, false);
-                    }
-                }
-                *next_force += 1;
-                let kind = ForceKind::Manifold(Manifold::default());
-                forces.push(Force { id: *next_force, a: Some(slot_a), b: slot_b, kind });
+        let mut joined = joined.into_iter().peekable();
+        for pair in &mut self.neighbors.pairs {
+            while joined.next_if(|joined| *joined < pair.items).is_some() {}
+            let [first, second] = pair.items.map(|item| item as usize);
+            let ((slot_a, a), (slot_b, b)) = (order[first], order[second]);
+            if !bounds[first].overlaps(&bounds[second]) || !a.filter.allows(b.filter) {
+                continue;
             }
+            statistics.candidates += 1;
+            let awake = [slot_a, slot_b].map(|slot| activity.is_active(slot));
+            let reach = a.radius + b.radius;
+            if awake == [false; 2]
+                || (a.position - b.position).length_squared() > reach * reach
+                || joined.peek() == Some(&pair.items)
+            {
+                continue;
+            }
+            if a.shape == Shape::Box && b.shape == Shape::Box {
+                let axis = separating_axis([&boxes[first], &boxes[second]], pair.axis);
+                if let Some(axis) = axis {
+                    pair.axis = axis;
+                    continue;
+                }
+            }
+            if collide(a, b).is_none() {
+                continue;
+            }
+            activity.link(slot_a, slot_b);
+            if awake[0] != awake[1] {
+                let (slot, sleeper) = if awake[0] { (slot_b, b) } else { (slot_a, a) };
+                // Waking an anchor would wake everything that rests on it.
+                if sleeper.mass > 0.0 {
+                    activity.wake(slot, false);
+                }
+            }
+            *next_force += 1;
+            let kind = ForceKind::Manifold(Manifold::default());
+            forces.push(Force { id: *next_force, a: Some(slot_a), b: slot_b, kind });
         }
     }
 

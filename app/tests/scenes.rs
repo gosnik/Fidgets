@@ -142,6 +142,36 @@ fn every_scene_plays_without_compute_shaders() {
     play_all(false);
 }
 
+#[test]
+fn the_fastest_processor_keeps_up_and_shows_the_same_scene() {
+    let mut desk = Desk::new();
+    for index in 17..=23 {
+        let name = catalogue::name(index);
+        let mut simulation = Simulation::fastest(desk.setup(index, true)).unwrap();
+        assert!(!simulation.is_gpu(), "{name}");
+        let Play::Device(device) = &simulation.play else { panic!("{name}") };
+        assert_eq!(device.has_gpu_material(), index >= 22, "{name}");
+        desk.play(&mut simulation, 30);
+        let time = simulation.time().unwrap();
+        assert!((time - 0.5).abs() < 0.01, "{name} at {time}");
+        let picture = desk.picture(&simulation);
+        keep(&format!("{index:02}-fastest"), &picture);
+        // The same scene on the GPU, with the skin from its own points.
+        let mut other = Simulation::new(desk.setup(index, true)).unwrap();
+        desk.play(&mut other, 32);
+        let other = desk.picture(&other);
+        let differing = picture
+            .chunks_exact(4)
+            .zip(other.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24));
+        let share = differing.count() as f64 / (picture.len() / 4) as f64;
+        assert!(share < 0.03, "{name} differs in {share}");
+        simulation.rebuild().unwrap();
+        let Play::Device(device) = &simulation.play else { panic!("{name}") };
+        assert_eq!(device.has_gpu_material(), index >= 22, "{name}");
+    }
+}
+
 /// Press on the first thing that the camera sees in a grid of points.
 fn press_something(simulation: &mut Simulation) -> Option<[f32; 2]> {
     let camera = catalogue::camera(simulation.setup.index);

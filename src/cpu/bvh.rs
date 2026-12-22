@@ -24,7 +24,7 @@ impl Bounds {
         Self { lower: self.lower.min(other.lower), upper: self.upper.max(other.upper) }
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    pub fn overlaps(&self, other: &Self) -> bool {
         self.lower.cmple(other.upper).all() && other.lower.cmple(self.upper).all()
     }
 }
@@ -111,5 +111,75 @@ impl BoundsTree {
             }
         }
         found.sort_unstable();
+    }
+}
+
+/// Pairs of spheres that are close, in ascending order. The list stays in use
+/// until something has moved by a part of its margin.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Neighbors {
+    tree: BoundsTree,
+    spheres: Vec<Sphere>,
+    pub pairs: Vec<Neighbor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sphere {
+    pub center: Vec3,
+    pub radius: f32,
+    /// Two fixed spheres are never a pair.
+    pub fixed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Neighbor {
+    pub items: [u32; 2],
+    /// For the narrow phase to remember what kept the pair apart.
+    pub axis: u8,
+}
+
+/// Margin around each sphere. Beyond the limit, rounding could use it up.
+const MARGIN: f32 = 0.02;
+const FARTHEST: f32 = 1024.0;
+
+impl Neighbors {
+    /// List at least all pairs whose [`Bounds::moving_sphere`] overlap.
+    pub fn update(&mut self, spheres: &[Sphere]) {
+        let within = |v: Vec3, limit: f32| v.abs().cmple(Vec3::splat(limit)).all();
+        let near = |old: &Sphere, new: &Sphere| {
+            (old.radius, old.fixed) == (new.radius, new.fixed)
+                && within(new.center - old.center, 0.9 * MARGIN)
+                && within(new.center, FARTHEST)
+        };
+        if self.spheres.len() == spheres.len()
+            && self.spheres.iter().zip(spheres).all(|(old, new)| near(old, new))
+        {
+            return;
+        }
+        self.spheres.clear();
+        self.spheres.extend_from_slice(spheres);
+        let bounds: Vec<_> = spheres
+            .iter()
+            .map(|s| Bounds::moving_sphere(s.center, s.center, s.radius + MARGIN))
+            .collect();
+        self.tree.update(&bounds);
+        self.pairs.clear();
+        let mut found = Vec::new();
+        for (index, sphere) in (0u32..).zip(spheres) {
+            if sphere.fixed {
+                continue;
+            }
+            self.tree.query(&bounds[index as usize], &mut found);
+            let others = found
+                .iter()
+                .filter(|&&other| other > index || other < index && spheres[other as usize].fixed);
+            self.pairs.extend(
+                others.map(|&other| Neighbor {
+                    items: [index.min(other), index.max(other)],
+                    axis: 0,
+                }),
+            );
+        }
+        self.pairs.sort_unstable_by_key(|pair| pair.items);
     }
 }
