@@ -16,7 +16,7 @@ A browser takes the same options in the address, as in ?scene=3.
   --physics avbd|box3d  solver of the rigid toys (box3d needs that feature)
   --compute on|off      off runs everything on the CPU
   --renderer webgl2     do not use WebGPU (browser only)
-  --audit-frames N      report timings of N frames, then quit (native only)
+  --audit-frames N      report timings of N frames, then quit
 
 Tuning of the GPU playground:
   --iterations 1..40  --retries 0..3  --budget 1..64  --timestep_us 125..16000

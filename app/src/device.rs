@@ -172,6 +172,7 @@ pub struct Device {
     engine: Engine,
     /// Time that is still to be simulated.
     pub pending: f64,
+    simulated: f64,
     first_step: bool,
     pub fault: Option<String>,
 }
@@ -257,6 +258,7 @@ impl Device {
             budget,
             engine,
             pending: 0.0,
+            simulated: 0.0,
             first_step: false,
             fault: None,
         })
@@ -272,6 +274,11 @@ impl Device {
             Engine::Gpu(gpu) => gpu.view.as_ref().is_none_or(|view| view.completed_steps == 0),
             Engine::Host(_) => false,
         }
+    }
+
+    /// Time that the solver was given to simulate.
+    pub fn time(&self) -> f64 {
+        self.simulated
     }
 
     pub fn timestep(&self) -> f64 {
@@ -300,6 +307,7 @@ impl Device {
             self.pending += elapsed;
             steps = ((self.pending / dt + 1e-10) as u32).min(self.budget);
             self.pending = (self.pending - f64::from(steps) * dt).max(0.0);
+            self.simulated += f64::from(steps) * dt;
         }
         match &mut self.engine {
             Engine::Gpu(gpu) => {

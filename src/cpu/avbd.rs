@@ -13,8 +13,8 @@
 use super::{
     collide::collide,
     math::{
-        friction_disk, rotate, rotation_between, skew, solve6, tangent, transform, turned, Mat3,
-        Quat, Vec3,
+        combine, friction_disk, rotate, rotation_between, skew, solve6, tangent, transform, turned,
+        Columns, Mat3, Quat, Vec3, Vec3A,
     },
     rotation::{
         inertia_multiply, inverse_inertia_multiply, predict_rotation, rotation_error, world_inertia,
@@ -175,49 +175,75 @@ impl Rigid {
     }
 }
 
+/// Mass and inertia over the square of the step. They stay the same during a step.
+#[derive(Clone, Copy, Debug)]
+struct Inertia {
+    linear: Columns,
+    angular: Columns,
+}
+
+impl Inertia {
+    fn new(body: &Rigid, dt: f32) -> Self {
+        let square = dt * dt;
+        let angular = Mat3(world_inertia(body.moment, body.inertial.1).0.map(|row| row / square));
+        Self {
+            linear: Columns::new(&Mat3::diagonal(body.mass / square)),
+            angular: Columns::new(&angular),
+        }
+    }
+}
+
 /// The 6x6 system of one body. Translation comes first.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct System {
-    linear: Mat3,
-    angular: Mat3,
-    cross: Mat3,
-    force: Vec3,
-    torque: Vec3,
+    linear: Columns,
+    angular: Columns,
+    cross: Columns,
+    force: Vec3A,
+    torque: Vec3A,
 }
 
 impl System {
-    fn new(body: &Rigid, dt: f32) -> Self {
-        let square = dt * dt;
-        let linear = Mat3::diagonal(body.mass / square);
-        let angular = Mat3(world_inertia(body.moment, body.inertial.1).0.map(|row| row / square));
+    fn new(body: &Rigid, inertia: &Inertia) -> Self {
+        let Inertia { linear, angular } = *inertia;
         Self {
             linear,
             angular,
-            cross: Mat3::default(),
-            force: linear * (body.position - body.inertial.0),
-            torque: angular * rotation_error(body.rotation, body.inertial.1),
+            cross: Columns::default(),
+            force: linear * (body.position - body.inertial.0).into(),
+            torque: angular * rotation_error(body.rotation, body.inertial.1).into(),
         }
     }
 
     /// Add a force through `jacobian` rows with a diagonal stiffness.
-    fn add_rows(&mut self, linear: Mat3, angular: Mat3, stiffness: Vec3, force: Vec3) {
-        let [linear_t, angular_t] = [linear.transpose(), angular.transpose()];
-        let scaled = |m: Mat3| Mat3(m.0.map(|row| row * stiffness));
-        let angular_k = scaled(angular_t);
-        self.linear += scaled(linear_t) * linear;
-        self.angular += angular_k * angular;
-        self.cross += angular_k * linear;
-        self.force += linear_t * force;
-        self.torque += angular_t * force;
+    #[inline(always)]
+    fn add_rows(
+        &mut self,
+        linear: &[Vec3A; 3],
+        angular: &[Vec3A; 3],
+        stiffness: Vec3,
+        force: Vec3,
+    ) {
+        let k = stiffness.to_array();
+        let scaled = |m: &[Vec3A; 3]| [m[0] * k[0], m[1] * k[1], m[2] * k[2]];
+        let (linear_k, angular_k) = (scaled(linear), scaled(angular));
+        self.linear.add_product(&linear_k, linear);
+        self.angular.add_product(&angular_k, angular);
+        self.cross.add_product(&angular_k, linear);
+        self.force += combine(linear, force);
+        self.torque += combine(angular, force);
     }
 
     /// Add a scalar force along one direction.
     fn add_scalar(&mut self, linear: Vec3, angular: Vec3, stiffness: f32, force: f32) {
-        self.force += linear * force;
-        self.torque += angular * force;
-        self.linear += Mat3::outer(linear, linear) * stiffness;
-        self.angular += Mat3::outer(angular, angular) * stiffness;
-        self.cross += Mat3::outer(angular, linear) * stiffness;
+        let [l, a] = [linear, angular].map(Vec3A::from);
+        self.force += l * force;
+        self.torque += a * force;
+        for axis in 0..3 {
+            self.linear.0[axis] += l * linear[axis] * stiffness;
+            self.angular.0[axis] += a * angular[axis] * stiffness;
+            self.cross.0[axis] += a * linear[axis] * stiffness;
+        }
     }
 }
 
@@ -298,17 +324,20 @@ impl Joint {
                 (true, Some(a)) => rotate(a.rotation, self.anchors[0]),
                 _ => -rotate(b.rotation, self.anchors[1]),
             };
-            let jacobian = skew(-arm);
-            system.add_rows(Mat3::diagonal(side), jacobian, self.linear_penalty, force);
-            system.angular += geometric_stiffness(arm, force);
+            let [linear, angular] = [Mat3::diagonal(side), skew(-arm)].map(|m| m.0.map(Vec3A::from));
+            system.add_rows(&linear, &angular, self.linear_penalty, force);
+            let bound = geometric_stiffness(arm, force);
+            for axis in 0..3 {
+                system.angular.0[axis][axis] += bound[axis];
+            }
         }
         if self.angular_penalty.length_squared() > 0.0 {
             let force = self.angular_penalty * angular + self.angular_lambda;
             let lever = side * self.torque_arm;
             for axis in 0..3 {
-                system.angular[axis][axis] += lever * self.angular_penalty[axis] * lever;
+                system.angular.0[axis][axis] += lever * self.angular_penalty[axis] * lever;
             }
-            system.torque += force * lever;
+            system.torque += Vec3A::from(force * lever);
         }
     }
 
@@ -332,20 +361,20 @@ impl Joint {
 }
 
 /// Diagonal bound of a ball joint's second-order terms.
-fn geometric_stiffness(arm: Vec3, force: Vec3) -> Mat3 {
-    let mut sum = Mat3::default();
+fn geometric_stiffness(arm: Vec3, force: Vec3) -> [f32; 3] {
+    let arms = Vec3A::from(arm);
+    let mut sum = [Vec3A::ZERO; 3];
     for axis in 0..3 {
-        let mut part = Mat3::diagonal(-arm[axis]);
-        for row in 0..3 {
-            part[row][axis] += arm[row];
+        for (column, sum) in sum.iter_mut().enumerate() {
+            let mut part = Vec3A::ZERO;
+            part[column] = -arm[axis];
+            if column == axis {
+                part += arms;
+            }
+            *sum += part * force[axis];
         }
-        sum += part * force[axis];
     }
-    let mut bound = Mat3::default();
-    for axis in 0..3 {
-        bound[axis][axis] = sum.column(axis).length();
-    }
-    bound
+    sum.map(|column| column.length())
 }
 
 /// A spring along the line between two anchors.
@@ -405,8 +434,8 @@ impl Mount {
         let damping = self.damping / dt;
         let force = shear * self.shear + (point - initial) * damping;
         let side = self.shear + damping;
-        let jacobian = skew(-arm);
-        system.add_rows(Mat3::IDENTITY, jacobian, Vec3::new(side, side, damping), force);
+        let [linear, angular] = [Mat3::IDENTITY, skew(-arm)].map(|m| m.0.map(Vec3A::from));
+        system.add_rows(&linear, &angular, Vec3::new(side, side, damping), force);
     }
 }
 
@@ -456,7 +485,7 @@ impl Gear {
 
     fn primal(&self, tuning: &Tuning, a: &Rigid, b: &Rigid, on_a: bool, system: &mut System) {
         let lever = if on_a { 1.0 } else { self.ratio };
-        system.angular[2][2] += self.penalty * lever * lever;
+        system.angular.0[2][2] += self.penalty * lever * lever;
         system.torque.z +=
             lever * (self.penalty * (self.error(a, b) - tuning.alpha * self.initial) + self.lambda);
     }
@@ -511,47 +540,21 @@ impl Manifold {
         !self.contacts.is_empty()
     }
 
-    /// Jacobians, force and unclamped slip data of each contact.
-    fn evaluate(&self, tuning: &Tuning, a: &Rigid, b: &Rigid) -> impl Iterator<Item = Row> + '_ {
-        let moved = |body: &Rigid| {
-            (body.position - body.initial.0, rotation_between(body.rotation, body.initial.1))
-        };
-        let ((move_a, turn_a), (move_b, turn_b)) = (moved(a), moved(b));
-        let rotations = [a.rotation, b.rotation];
-        let alpha = tuning.alpha;
-        self.contacts.iter().map(move |contact| {
-            let arms: [Vec3; 2] =
-                std::array::from_fn(|side| rotate(rotations[side], contact.anchors[side]));
-            let linear = [self.basis, -self.basis];
-            let angular = [0, 1].map(|side| Mat3(linear[side].0.map(|row| arms[side].cross(row))));
-            let error = contact.start * (1.0 - alpha)
-                + linear[0] * move_a
-                + linear[1] * move_b
-                + angular[0] * turn_a
-                + angular[1] * turn_b;
-            let mut force = contact.penalty * error + contact.lambda;
-            force.x = force.x.min(0.0);
-            let bound = force.x.abs() * self.friction;
-            let slip = (force.y * force.y + force.z * force.z).sqrt();
-            let sliding = slip > bound;
-            if sliding && slip > 0.0 {
-                force.y *= bound / slip;
-                force.z *= bound / slip;
-            }
-            Row { linear, angular, error, force, sliding }
-        })
-    }
-
     fn primal(&self, tuning: &Tuning, a: &Rigid, b: &Rigid, on_a: bool, system: &mut System) {
         let side = usize::from(!on_a);
-        for (row, contact) in self.evaluate(tuning, a, b).zip(&self.contacts) {
-            system.add_rows(row.linear[side], row.angular[side], contact.penalty, row.force);
+        let touch = Touch::new(self, tuning, a, b);
+        let linear = touch.linear[side].rows();
+        for contact in &self.contacts {
+            let row = touch.evaluate(contact);
+            let angular = row.angular[side].rows();
+            system.add_rows(&linear, &angular, contact.penalty, row.force);
         }
     }
 
     fn dual(&mut self, tuning: &Tuning, a: &Rigid, b: &Rigid) {
-        let rows: Vec<_> = self.evaluate(tuning, a, b).collect();
-        for (contact, Row { error, force, sliding, .. }) in self.contacts.iter_mut().zip(rows) {
+        let touch = Touch::new(self, tuning, a, b);
+        for contact in &mut self.contacts {
+            let Row { error, force, sliding, .. } = touch.evaluate(contact);
             contact.lambda = force;
             let ramp = |axis: usize, penalty: &mut Vec3| {
                 penalty[axis] =
@@ -569,9 +572,67 @@ impl Manifold {
     }
 }
 
+/// What the contacts of a manifold share.
+struct Touch {
+    /// Of both bodies. Rows are the directions of the basis.
+    linear: [Columns; 2],
+    /// What the moves of the bodies add to the error.
+    shifts: [Vec3A; 2],
+    turns: [Vec3; 2],
+    rotations: [Quat; 2],
+    /// Share of the first error that is left to correct.
+    keep: f32,
+    friction: f32,
+}
+
+impl Touch {
+    #[inline(always)]
+    fn new(manifold: &Manifold, tuning: &Tuning, a: &Rigid, b: &Rigid) -> Self {
+        let basis = Columns::new(&manifold.basis);
+        let linear = [basis, Columns(basis.0.map(|column| -column))];
+        let bodies = [a, b];
+        Self {
+            linear,
+            shifts: [0, 1].map(|side| {
+                linear[side] * (bodies[side].position - bodies[side].initial.0).into()
+            }),
+            turns: bodies.map(|body| rotation_between(body.rotation, body.initial.1)),
+            rotations: bodies.map(|body| body.rotation),
+            keep: 1.0 - tuning.alpha,
+            friction: manifold.friction,
+        }
+    }
+
+    /// Jacobians, force and unclamped slip data of a contact.
+    #[inline(always)]
+    fn evaluate(&self, contact: &Contact) -> Row {
+        let angular = [0, 1].map(|side| {
+            let arm = rotate(self.rotations[side], contact.anchors[side]);
+            let [x, y, z] = self.linear[side].0;
+            // Crosses the arm with every row.
+            Columns([z * arm.y - y * arm.z, x * arm.z - z * arm.x, y * arm.x - x * arm.y])
+        });
+        let error = Vec3A::from(contact.start) * self.keep
+            + self.shifts[0]
+            + self.shifts[1]
+            + angular[0] * self.turns[0].into()
+            + angular[1] * self.turns[1].into();
+        let force = Vec3A::from(contact.penalty) * error + Vec3A::from(contact.lambda);
+        let (error, mut force) = (Vec3::from(error), Vec3::from(force));
+        force.x = force.x.min(0.0);
+        let bound = force.x.abs() * self.friction;
+        let slip = (force.y * force.y + force.z * force.z).sqrt();
+        let sliding = slip > bound;
+        if sliding && slip > 0.0 {
+            force.y *= bound / slip;
+            force.z *= bound / slip;
+        }
+        Row { angular, error, force, sliding }
+    }
+}
+
 struct Row {
-    linear: [Mat3; 2],
-    angular: [Mat3; 2],
+    angular: [Columns; 2],
     error: Vec3,
     force: Vec3,
     sliding: bool,
@@ -647,11 +708,11 @@ impl SurfacePenalty {
             // Also bounds the sliding branch, which is softer.
             let stiffness = (Mat3::IDENTITY - Mat3::outer(self.normal, self.normal)) * self.penalty;
             let transposed = jacobian.transpose() * stiffness;
-            system.linear += stiffness;
-            system.angular += transposed * jacobian;
-            system.cross += transposed;
-            system.force += force;
-            system.torque += arm.cross(force);
+            system.linear += Columns::new(&stiffness);
+            system.angular += Columns::new(&(transposed * jacobian));
+            system.cross += Columns::new(&transposed);
+            system.force += Vec3A::from(force);
+            system.torque += Vec3A::from(arm.cross(force));
         }
     }
 
@@ -829,7 +890,7 @@ pub(crate) struct RigidStep<'a> {
     pub bodies: &'a mut Bodies,
     pub forces: &'a mut Vec<Force>,
     /// Active dynamic bodies in solver order, with their forces.
-    incidence: Vec<(u32, Vec<u32>)>,
+    incidence: Vec<(u32, Inertia, Vec<u32>)>,
     /// Whether each force takes part.
     active: Vec<bool>,
     correction: [f32; 2],
@@ -885,21 +946,23 @@ impl<'a> RigidStep<'a> {
             .bodies
             .iter()
             .filter(|(slot, body)| body.mass > 0.0 && awake(*slot))
-            .map(|(slot, _)| (slot, std::mem::take(&mut lists[slot as usize])))
+            .map(|(slot, body)| {
+                (slot, Inertia::new(body, self.dt), std::mem::take(&mut lists[slot as usize]))
+            })
             .collect();
     }
 
     pub fn iterate(&mut self) {
         self.correction = [0.0; 2];
-        for (slot, forces) in &self.incidence {
+        for (slot, inertia, forces) in &self.incidence {
             let body = self.bodies.get(*slot);
-            let mut system = System::new(body, self.dt);
+            let mut system = System::new(body, inertia);
             for &force in forces {
                 let force = &self.forces[force as usize];
                 force.primal(&self.tuning, self.dt, self.bodies, *slot, &mut system);
             }
             let System { linear, angular, cross, force, torque } = system;
-            let [shift, turn] = solve6(linear, angular, cross, [-force, -torque]);
+            let [shift, turn] = solve6(&linear, &angular, &cross, [-force, -torque]);
             let body = self.bodies.get_mut(*slot);
             body.position += shift;
             if turn.length_squared() > 0.0 {
@@ -925,7 +988,7 @@ impl<'a> RigidStep<'a> {
     }
 
     pub fn finish(self) {
-        for (slot, _) in &self.incidence {
+        for (slot, ..) in &self.incidence {
             self.bodies.get_mut(*slot).finish(&self.tuning, self.dt);
         }
     }

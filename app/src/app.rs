@@ -38,6 +38,8 @@ enum Compute {
 struct Audit {
     frames: u32,
     times: Vec<f64>,
+    /// Simulated time after the warmup.
+    begin: Option<f64>,
 }
 
 pub struct FidgetsApp {
@@ -138,7 +140,11 @@ impl FidgetsApp {
             Compute::Missing("switched off".into())
         };
         let scene = options.first_scene();
-        let audit = options.audit_frames.map(|frames| Audit { frames, times: Vec::new() });
+        let audit = options.audit_frames.map(|frames| Audit {
+            frames,
+            times: Vec::new(),
+            begin: None,
+        });
         Ok(Self {
             renderer: Renderer::new(&state.device, &state.queue),
             state,
@@ -562,11 +568,18 @@ impl FidgetsApp {
     fn audit(&mut self, elapsed: f64, context: &egui::Context) {
         let Some(audit) = &mut self.audit else { return };
         audit.times.push(elapsed * 1000.0);
-        let warmup = 10;
+        let warmup = 60;
+        let time = self.simulation.as_ref().ok().and_then(Simulation::time);
+        if audit.times.len() == warmup {
+            audit.begin = time;
+        }
         if audit.times.len() < audit.frames as usize + warmup {
             return;
         }
         let mut times = audit.times.split_off(warmup);
+        let wall = times.iter().sum::<f64>() / 1000.0;
+        let pace = audit.begin.zip(time).map(|(begin, end)| (end - begin) / wall);
+        let pace = pace.map_or(String::new(), |pace| format!(", {pace:.2} of real time"));
         times.sort_by(f64::total_cmp);
         let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
         let mean = times.iter().sum::<f64>() / times.len() as f64;
@@ -574,9 +587,9 @@ impl FidgetsApp {
             Ok(simulation) => simulation.fault().unwrap_or("none"),
             Err(error) => error,
         };
-        println!(
+        let report = format!(
             "{}: {} frames, mean {mean:.2} ms, median {:.2} ms, 95% {:.2} ms, worst {:.2} ms, \
-             {}, fault: {fault}",
+             {}{pace}, fault: {fault}",
             catalogue::name(self.scene),
             times.len(),
             at(0.5),
@@ -584,6 +597,10 @@ impl FidgetsApp {
             at(1.0),
             if self.simulation.as_ref().is_ok_and(Simulation::is_gpu) { "GPU" } else { "CPU" },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        println!("{report}");
+        #[cfg(target_arch = "wasm32")]
+        log::info!("{report}");
         self.audit = None;
         context.send_viewport_cmd(egui::ViewportCommand::Close);
     }

@@ -1037,6 +1037,11 @@ impl Toy {
         self.rate
     }
 
+    /// Simulated time.
+    pub fn time(&self) -> f64 {
+        self.world.step_count() as f64 * self.world.config().timestep
+    }
+
     pub fn body_count(&self) -> usize {
         self.bodies.len()
     }

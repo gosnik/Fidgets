@@ -742,7 +742,7 @@ impl CoupledWorld {
             {
                 let mut pass = commands.begin_compute_pass(&Default::default());
                 for _ in 0..part {
-                    self.encode_step(&mut pass);
+                    self.encode_step(&mut pass, &|_, _| ());
                 }
             }
             base.queue.submit([commands.finish()]);
@@ -849,7 +849,12 @@ impl CoupledWorld {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
     }
 
-    fn encode_step(&self, pass: &mut wgpu::ComputePass<'_>) {
+    /// `mark` runs after each named part of the step.
+    fn encode_step(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        mark: &dyn Fn(&mut wgpu::ComputePass<'_>, &'static str),
+    ) {
         let base = &self.context.base;
         let pipelines = base.coupled();
         let bind = |pass: &mut wgpu::ComputePass<'_>, stage: Stage| {
@@ -890,8 +895,10 @@ impl CoupledWorld {
             grains.kick(pass);
             run(pass, Stage::KickBodies, bodies);
         }
+        mark(pass, "grain contacts");
         if let Some(material) = &self.material {
             material.to_grid(pass);
+            mark(pass, "material grid");
             run(pass, Stage::MaterialClear, 8 * grid_nodes + 16 * (bodies + grain_count));
             run(pass, Stage::FindSolids, grid_nodes);
             if self.grains.is_some() {
@@ -906,6 +913,7 @@ impl CoupledWorld {
                     run(pass, Stage::ApplyGrains, grain_count);
                 }
             }
+            mark(pass, "material exchange");
         }
 
         pass.set_pipeline(&base.step);
@@ -913,6 +921,7 @@ impl CoupledWorld {
         pass.dispatch_workgroups(bodies.max(1).div_ceil(64), 1, 1);
         let (large, groups) = self.rigid.coupled_parts();
         large.begin(pass, groups, &[]);
+        mark(pass, "body contacts");
         let mut turns = 1;
         if let Some(soft) = &self.soft {
             soft.predict(pass);
@@ -934,6 +943,7 @@ impl CoupledWorld {
             if (triangles > 0 && solids > 0) || attachments > 0 {
                 turns = self.coupling_iterations;
             }
+            mark(pass, "surface contacts");
         }
         for _ in 0..turns {
             if triangles > 0 {
@@ -945,6 +955,7 @@ impl CoupledWorld {
             if bodies > 0 {
                 large.iterate(pass, groups, |pass| run(pass, Stage::Bodies, bodies));
             }
+            mark(pass, "body iterations");
             let Some(soft) = &self.soft else { continue };
             if triangles > 0 {
                 run_listed(pass, Stage::Aim, 1);
@@ -965,6 +976,7 @@ impl CoupledWorld {
             if attachments > 0 {
                 run(pass, Stage::AttachmentMeasure, attachments);
             }
+            mark(pass, "soft iterations");
         }
         large.finish(pass, groups);
         if let Some(soft) = &self.soft {
@@ -972,6 +984,7 @@ impl CoupledWorld {
         }
         if let Some(material) = &self.material {
             material.to_points(pass);
+            mark(pass, "material points");
         }
         if let Some(grains) = &self.grains {
             run(pass, Stage::MovedSolids, solids);
@@ -979,6 +992,7 @@ impl CoupledWorld {
                 run(pass, Stage::MovedTriangles, triangles);
             }
             grains.drift(pass);
+            mark(pass, "grain motion");
         }
 
         run(pass, Stage::Gate, 1);
@@ -996,6 +1010,62 @@ impl CoupledWorld {
         if let Some(material) = &self.material {
             material.commit(pass);
         }
+        mark(pass, "commit");
+    }
+
+    /// Take a step and return how long the GPU spent on its parts, in s. Needs a
+    /// device with timestamps inside passes.
+    pub fn profile_step(&mut self) -> Result<Vec<(&'static str, f64)>, Error> {
+        const MARKS: u32 = 1024;
+        let base = &self.context.base;
+        let needed =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        if !base.device.features().contains(needed) {
+            return Err(Error::InvalidInput("the device has no timestamps inside passes"));
+        }
+        if self.params.gravity_dt[3] > self.timestep_limit() {
+            return Err(Error::InvalidInput("timestep exceeds the material's stability bound"));
+        }
+        self.rest = None;
+        self.write_params();
+        self.rigid.count_steps(1)?;
+        let base = &self.context.base;
+        let queries = base.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("Fidgets step times"),
+            ty: wgpu::QueryType::Timestamp,
+            count: MARKS,
+        });
+        let usage = Usage::QUERY_RESOLVE | Usage::COPY_SRC;
+        let times = allocate(&base.device, "Fidgets step times", 8 * u64::from(MARKS), usage);
+        let names = std::cell::RefCell::new(Vec::new());
+        let mut commands = base.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = commands.begin_compute_pass(&Default::default());
+            pass.write_timestamp(&queries, 0);
+            self.encode_step(&mut pass, &|pass, name| {
+                let mut names = names.borrow_mut();
+                if (names.len() as u32) < MARKS - 1 {
+                    names.push(name);
+                    pass.write_timestamp(&queries, names.len() as u32);
+                }
+            });
+        }
+        let names = names.into_inner();
+        let count = names.len() as u32 + 1;
+        commands.resolve_query_set(&queries, 0..count, &times, 0);
+        base.queue.submit([commands.finish()]);
+        let times: Vec<u64> =
+            read_ranges(base, &[(&times, 0, 8 * u64::from(count))], |parts| unpack_records(parts[0]))?;
+        let unit = f64::from(base.queue.get_timestamp_period()) * 1.0e-9;
+        let mut costs: Vec<(&'static str, f64)> = Vec::new();
+        for (name, times) in names.into_iter().zip(times.windows(2)) {
+            let cost = times[1].wrapping_sub(times[0]) as f64 * unit;
+            match costs.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, sum)) => *sum += cost,
+                None => costs.push((name, cost)),
+            }
+        }
+        Ok(costs)
     }
 
     pub fn snapshot(&mut self) -> Result<CoupledSnapshot, Error> {

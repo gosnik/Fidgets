@@ -243,6 +243,15 @@ impl Simulation {
         Ok(())
     }
 
+    /// Simulated time, where the scene keeps it.
+    pub fn time(&self) -> Option<f64> {
+        match &self.play {
+            Play::Rigid(toy) => Some(toy.time()),
+            Play::Device(device) => Some(device.time()),
+            _ => None,
+        }
+    }
+
     pub fn fault(&self) -> Option<&str> {
         match &self.play {
             Play::Rigid(toy) => toy.fault.as_deref(),

@@ -14,6 +14,7 @@
 
 use std::ops::{Add, AddAssign, Index, IndexMut, Mul, Neg, Sub};
 
+pub(crate) use glam::Vec3A;
 pub use glam::{Quat, Vec3};
 
 pub(crate) fn finite(v: Vec3) -> bool {
@@ -215,12 +216,62 @@ pub(crate) fn orthonormal(normal: Vec3) -> Mat3 {
     Mat3([normal, first, normal.cross(first)])
 }
 
-fn solve3(a: Mat3, b: Vec3) -> Vec3 {
-    let d1 = a[0][0];
-    let [l21, l31] = [a[1][0] / d1, a[2][0] / d1];
-    let d2 = a[1][1] - l21 * l21 * d1;
-    let l32 = (a[2][1] - l21 * l31 * d1) / d2;
-    let d3 = a[2][2] - (l31 * l31 * d1 + l32 * l32 * d2);
+/// Three columns in SIMD lanes. Sums and products round like those of [`Mat3`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Columns(pub [Vec3A; 3]);
+
+impl Columns {
+    pub fn new(m: &Mat3) -> Self {
+        Self([0, 1, 2].map(|column| m.column(column).into()))
+    }
+
+    #[inline(always)]
+    pub fn rows(&self) -> [Vec3A; 3] {
+        let [x, y, z] = self.0.map(|column| column.to_array());
+        [0, 1, 2].map(|row| Vec3A::new(x[row], y[row], z[row]))
+    }
+
+    /// Add the transpose of `left` times `right`, both given by their rows.
+    #[inline(always)]
+    pub fn add_product(&mut self, left: &[Vec3A; 3], right: &[Vec3A; 3]) {
+        let right = right.map(|row| row.to_array());
+        for (column, sum) in self.0.iter_mut().enumerate() {
+            *sum += left[0] * right[0][column]
+                + left[1] * right[1][column]
+                + left[2] * right[2][column];
+        }
+    }
+}
+
+impl AddAssign for Columns {
+    fn add_assign(&mut self, other: Self) {
+        for (column, other) in self.0.iter_mut().zip(other.0) {
+            *column += other;
+        }
+    }
+}
+
+impl Mul<Vec3A> for Columns {
+    type Output = Vec3A;
+    #[inline(always)]
+    fn mul(self, v: Vec3A) -> Vec3A {
+        combine(&self.0, v.into())
+    }
+}
+
+/// Sum of three vectors with a weight each.
+#[inline(always)]
+pub(crate) fn combine(vectors: &[Vec3A; 3], weights: Vec3) -> Vec3A {
+    vectors[0] * weights.x + vectors[1] * weights.y + vectors[2] * weights.z
+}
+
+fn solve3(a: &Columns, b: Vec3) -> Vec3 {
+    let a = |row: usize, column: usize| a.0[column][row];
+    let d1 = a(0, 0);
+    let [l21, l31] = [a(1, 0) / d1, a(2, 0) / d1];
+    let d2 = a(1, 1) - l21 * l21 * d1;
+    let l32 = (a(2, 1) - l21 * l31 * d1) / d2;
+    let d3 = a(2, 2) - (l31 * l31 * d1 + l32 * l32 * d2);
     let y2 = b.y - l21 * b.x;
     let y3 = b.z - l31 * b.x - l32 * y2;
     let z3 = y3 / d3;
@@ -229,35 +280,45 @@ fn solve3(a: Mat3, b: Vec3) -> Vec3 {
 }
 
 /// Solve a symmetric 6x6 system by LDL, using the lower triangle.
-pub(crate) fn solve6(linear: Mat3, angular: Mat3, cross: Mat3, b: [Vec3; 2]) -> [Vec3; 2] {
-    if cross.0 == [Vec3::ZERO; 3] {
+pub(crate) fn solve6(
+    linear: &Columns,
+    angular: &Columns,
+    cross: &Columns,
+    b: [Vec3A; 2],
+) -> [Vec3; 2] {
+    let b = b.map(Vec3::from);
+    if cross.0 == [Vec3A::ZERO; 3] {
         return [solve3(linear, b[0]), solve3(angular, b[1])];
     }
-    let mut a = [[0.0f32; 6]; 6];
-    for row in 0..3 {
-        for column in 0..3 {
-            a[row][column] = linear[row][column];
-            a[row + 3][column] = cross[row][column];
-            a[row + 3][column + 3] = angular[row][column];
-        }
-    }
-    let mut l = [[0.0f32; 6]; 6];
+    // Columns of L, with whole SIMD lanes. What is above the diagonal is not used.
+    let mut l = [[0.0f32; 8]; 6];
     let mut d = [0.0f32; 6];
     for column in 0..6 {
-        let used = (0..column).fold(0.0, |sum, k| sum + l[column][k] * l[column][k] * d[k]);
-        d[column] = a[column][column] - used;
-        for row in column + 1..6 {
-            let rest =
-                (0..column).fold(a[row][column], |rest, k| rest - l[column][k] * l[row][k] * d[k]);
-            l[row][column] = rest / d[column];
+        let mut rest = [0.0f32; 8];
+        if column < 3 {
+            rest[..3].copy_from_slice(&linear.0[column].to_array());
+            rest[3..6].copy_from_slice(&cross.0[column].to_array());
+        } else {
+            rest[3..6].copy_from_slice(&angular.0[column - 3].to_array());
+        }
+        let used = (0..column).fold(0.0, |sum, k| sum + l[k][column] * l[k][column] * d[k]);
+        d[column] = rest[column] - used;
+        for k in 0..column {
+            let scale = l[k][column];
+            for row in 0..8 {
+                rest[row] -= scale * l[k][row] * d[k];
+            }
+        }
+        for row in 0..8 {
+            l[column][row] = rest[row] / d[column];
         }
     }
     let mut x = [b[0].x, b[0].y, b[0].z, b[1].x, b[1].y, b[1].z];
     for row in 0..6 {
-        x[row] = (0..row).fold(x[row], |rest, k| rest - l[row][k] * x[k]);
+        x[row] = (0..row).fold(x[row], |rest, k| rest - l[k][row] * x[k]);
     }
     for row in (0..6).rev() {
-        x[row] = (row + 1..6).fold(x[row] / d[row], |rest, k| rest - l[k][row] * x[k]);
+        x[row] = (row + 1..6).fold(x[row] / d[row], |rest, k| rest - l[row][k] * x[k]);
     }
     [Vec3::new(x[0], x[1], x[2]), Vec3::new(x[3], x[4], x[5])]
 }
