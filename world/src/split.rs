@@ -445,7 +445,8 @@ impl Split {
             self.follow(world);
             self.take_echoes(world);
         }
-        if self.news.step > 0 {
+        // Also while the first ones are on their way.
+        if self.news.step > 0 || self.info.bodies > 0 {
             self.info.delay = last + u64::from(!now) - self.news.step;
             self.info.longest_delay = self.info.longest_delay.max(self.info.delay);
         }
@@ -890,7 +891,11 @@ impl Split {
         let role =
             if kind == BodyKind::Dynamic && away == Away::No { Role::Ghost } else { Role::Own };
         let rough = kind != BodyKind::Dynamic || role == Role::Ghost;
-        let new = gpu.enter(body.desc.clone(), &shapes, role, rough)?;
+        let mut desc = body.desc.clone();
+        // New bodies tell how fast their origin moves, and gain the rest when
+        // their colliders come. This one has them.
+        desc.velocity -= desc.spin.cross(body.center() - desc.pose.translation);
+        let new = gpu.enter(desc, &shapes, role, rough)?;
         let center = body.local_center;
         let part = match kind {
             BodyKind::Fixed => Part::Fixed,

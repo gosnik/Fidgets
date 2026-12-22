@@ -392,6 +392,40 @@ fn what_the_gpu_cant_do_stays_on_the_cpu_and_says_why() {
 }
 
 #[test]
+fn bodies_with_their_mass_aside_keep_their_course() {
+    for delay in DELAYS {
+        let mut world = split(still(false), delay);
+        let start = at(0.0, 0.0, 0.0).velocity(Vec3::X).spin(Vec3::new(0.0, 3.0, 0.0));
+        let body = add(&mut world, start, cuboid(0.2, 0.2, 0.2));
+        let aside = cuboid(0.2, 0.2, 0.2).pose(Pose::translation(1.0, 0.0, 0.0));
+        world.add_collider(body, aside).unwrap();
+        // The origin moves along X, so the center half a meter away also turns.
+        let speed = Vec3::new(1.0, 0.0, -1.5);
+        assert!(velocity(&world, body).distance(speed) < 1.0e-5);
+        let mut place = Vec3::new(0.5, 0.0, 0.0);
+        for home in [Home::Gpu, Home::Cpu, Home::Effect, Home::Cpu] {
+            world.set_home(body, home).unwrap();
+            play(&mut world, 0.25);
+            place += 0.25 * speed;
+            if home == Home::Effect {
+                continue;
+            }
+            let info = world.gpu_info().unwrap();
+            let late = if home == Home::Cpu { 0.0 } else { info.delay as f32 * STEP };
+            let state = world.body(body).unwrap();
+            assert!(state.velocity().distance(speed) < 1.0e-3, "{home:?} {}", state.velocity());
+            let off = state.center_of_mass().distance(place - late * speed);
+            assert!(
+                off < 2.0e-3,
+                "{home:?}: off by {off} m, {} {} {place} {late}",
+                state.center_of_mass(),
+                state.pose().translation
+            );
+        }
+    }
+}
+
+#[test]
 fn bodies_move_house_in_flight() {
     // Nothing jumps, and no speed is lost, each way and with a joint.
     for delay in DELAYS {
