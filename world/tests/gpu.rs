@@ -3,7 +3,7 @@
 
 mod common;
 use common::*;
-use fidgets::gpu::{Capacity, GpuBody, GpuWorld, Pipelines, State, request_device};
+use fidgets::gpu::{Capacity, GpuBody, GpuEvent, GpuWorld, Pipelines, State, request_device};
 use std::sync::{Arc, LazyLock};
 
 static GPU: LazyLock<(wgpu::Device, wgpu::Queue, Arc<Pipelines>)> = LazyLock::new(|| {
@@ -382,4 +382,138 @@ fn a_hit_goes_through_a_row_of_sleeping_boxes() {
     let total: f32 = row.iter().map(|&at| speed(&states[at]).x).sum::<f32>()
         + 5.0 * speed(states.last().unwrap()).x;
     close(total, 25.0, 0.05);
+}
+
+/// Step and wait for the reports, so that each step has its own.
+fn watch(world: &mut GpuWorld, steps: u32, mut see: impl FnMut(u64, GpuEvent)) {
+    for _ in 0..steps {
+        world.step(STEP).unwrap();
+        check(world);
+        for &(step, event) in world.events() {
+            see(step, event);
+        }
+    }
+}
+
+#[test]
+fn contacts_report_like_in_the_cpu_world() {
+    let mut world = with(Settings { sleep: None, ..Settings::default() }, 8);
+    let ground = floor(&mut world);
+    let body = at(0.0, 0.7, 0.0).mass(3.0);
+    let body = world.add(body, cuboid(0.2, 0.2, 0.2).events(true)).unwrap();
+    // This one has nothing to tell.
+    world.add(at(3.0, 0.2, 0.0), cuboid(0.2, 0.2, 0.2)).unwrap();
+    let mut log = Vec::new();
+    watch(&mut world, 90, |step, event| log.push((step, event)));
+    world.set_velocity(body, Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO).unwrap();
+    watch(&mut world, 20, |step, event| log.push((step, event)));
+    let mut began = 0;
+    let mut stayed = 0;
+    let mut impulses = 0.0;
+    for (at, (step, event)) in log.iter().enumerate() {
+        match event {
+            GpuEvent::ContactBegan(contact) => {
+                began += 1;
+                assert_eq!((at, contact.bodies), (0, [body, ground]));
+                // It falls 0.5 m.
+                close(*step as f32 * STEP, (2.0f32 * 0.5 / 9.81).sqrt(), 2.0 * STEP);
+                assert!(contact.normal.distance(-Vec3::Y) < 1.0e-3, "{contact:?}");
+                // Halfway in the gap that it closes within the step.
+                assert!((0.0..0.03).contains(&contact.point.y), "{contact:?}");
+                impulses += contact.impulse;
+            }
+            GpuEvent::ContactStayed(contact) => {
+                stayed += 1;
+                impulses += if *step <= 90 { contact.impulse } else { 0.0 };
+                if (60..90).contains(step) {
+                    let weight = 3.0 * 9.81 * STEP;
+                    close(contact.impulse, weight, 0.02 * weight);
+                }
+            }
+            GpuEvent::ContactEnded { bodies } => {
+                assert_eq!((at, *bodies), (log.len() - 1, [body, ground]));
+                assert!((91..=93).contains(step), "it left in step {step}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(began == 1 && stayed > 50, "{log:?}");
+    // The ground took all that gravity gave.
+    let given = 3.0 * 9.81 * 1.5;
+    close(impulses, given, 0.01 * given);
+}
+
+#[test]
+fn sensors_notice_balls_and_kinematic_bodies() {
+    let mut world = gpu(8);
+    let zone = Body::fixed().position(Vec3::new(0.0, 5.0, 0.0));
+    let zone = world.add(zone, cuboid(1.0, 0.5, 1.0).sensor(true)).unwrap();
+    let falling = world.add(at(0.0, 8.0, 0.0), common::ball(0.1)).unwrap();
+    let lift =
+        Body::kinematic().position(Vec3::new(0.8, 3.0, 0.0)).velocity(Vec3::new(0.0, 1.0, 0.0));
+    let lift = world.add(lift, cuboid(0.1, 0.1, 0.1)).unwrap();
+    // Within its box, though not in it.
+    let beside = at(1.08, 5.58, 1.08).gravity_scale(0.0);
+    world.add(beside, common::ball(0.1)).unwrap();
+    let mut log = Vec::new();
+    watch(&mut world, 240, |step, event| log.push((step as f32 * STEP, event)));
+    let when = |fall: f32| (2.0 * fall / 9.81).sqrt();
+    let wanted = [
+        (when(2.4), GpuEvent::SensorEntered { sensor: zone, other: falling }),
+        (when(3.6), GpuEvent::SensorLeft { sensor: zone, other: falling }),
+        (1.4, GpuEvent::SensorEntered { sensor: zone, other: lift }),
+        (2.6, GpuEvent::SensorLeft { sensor: zone, other: lift }),
+    ];
+    assert_eq!(log.len(), 4, "{log:?}");
+    for ((time, event), (right, expected)) in log.into_iter().zip(wanted) {
+        assert_eq!(event, expected);
+        close(time, right, 2.0 * STEP);
+    }
+    // It didn't slow down.
+    let states = world.read_states();
+    close(speed(&states[falling.index as usize]).y, -9.81 * 4.0, 0.05);
+}
+
+#[test]
+fn events_name_the_right_bodies_when_places_are_used_again() {
+    let mut world = weightless(4);
+    let zone = Body::fixed();
+    world.add(zone, cuboid(1.0, 1.0, 1.0).sensor(true)).unwrap();
+    let first = world.add(at(0.0, 0.0, 0.0), common::ball(0.1)).unwrap();
+    let mut log = Vec::new();
+    // Without waiting, so that reports about the old body come later.
+    for _ in 0..10 {
+        world.step(STEP).unwrap();
+        log.extend_from_slice(world.events());
+    }
+    world.remove(first).unwrap();
+    world.step(STEP).unwrap();
+    log.extend_from_slice(world.events());
+    let second = world.add(at(0.5, 0.0, 0.0), common::ball(0.1)).unwrap();
+    assert_eq!(first.index, second.index);
+    watch(&mut world, 10, |step, event| log.push((step, event)));
+    let about = |body: GpuBody| {
+        log.iter()
+            .filter_map(|(_, event)| match event {
+                GpuEvent::SensorEntered { other, .. } if *other == body => Some('e'),
+                GpuEvent::SensorLeft { other, .. } if *other == body => Some('l'),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    assert_eq!(about(second), "e", "{log:?}");
+    assert!(["", "el"].contains(&about(first).as_str()), "{log:?}");
+}
+
+#[test]
+fn sensors_dont_slow_what_is_fast() {
+    let mut world = weightless(4);
+    for x in [2.0, 3.0] {
+        let zone = Body::fixed().position(Vec3::new(x, 0.0, 0.0));
+        world.add(zone, cuboid(0.2, 1.0, 1.0).sensor(true)).unwrap();
+    }
+    let shot = Body::dynamic().velocity(Vec3::new(120.0, 0.0, 0.0));
+    let shot = world.add(shot, common::ball(0.1)).unwrap();
+    let states = go(&mut world, 0.1);
+    close(place(&states[shot.index as usize]).x, 12.0, 0.01);
 }

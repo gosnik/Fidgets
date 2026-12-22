@@ -21,7 +21,7 @@ struct World {
     step: u32,
     // Seconds until a slow body sleeps.
     sleep_delay: f32,
-    padding: u32,
+    touch_capacity: u32,
 }
 
 const DYNAMIC: u32 = 1u;
@@ -33,6 +33,11 @@ const ROUND: u32 = 16u;
 // Its shape is in the center of its mass.
 const CENTERED: u32 = 32u;
 const CAN_SLEEP: u32 = 64u;
+// Notices bodies, and doesn't stop them.
+const SENSOR: u32 = 128u;
+// Tells about its contacts.
+const EVENTS: u32 = 256u;
+const KINEMATIC: u32 = 512u;
 
 struct Shape {
     size: vec3<f32>,
@@ -76,6 +81,18 @@ struct State {
 // `row` is NONE for bodies that are near each other without a contact.
 struct Pair { a: u32, b: u32, color: u32, row: u32, }
 struct Color { first: u32, count: u32, }
+
+// Two bodies that touched, for the CPU.
+struct Touch {
+    a: u32,
+    b: u32,
+    impulse: f32,
+    sensed: u32,
+    point: vec3<f32>,
+    // From the first to the second.
+    normal: vec3<f32>,
+}
+struct Touches { count: atomic<u32>, list: array<Touch>, }
 
 struct Status {
     pairs: atomic<u32>,
@@ -130,10 +147,13 @@ struct Status {
 @group(0) @binding(21) var<storage, read_write> shares: array<f32>;
 // How many contacts each body has, and then how near it is to one that moves.
 @group(0) @binding(22) var<storage, read_write> company: array<atomic<u32>>;
+@group(0) @binding(23) var<storage, read_write> touches: Touches;
 @group(1) @binding(0) var<uniform> pass_number: vec4<u32>;
 
 const NEIGHBORS: u32 = 48u;
 const NO_COLOR: u32 = 255u;
+// The color of a body in a sensor. Such a pair has no row.
+const SENSED: u32 = 254u;
 const NONE: u32 = 0xffffffffu;
 const REACH: f32 = 0.02;
 const SLOP: f32 = 0.005;
@@ -227,6 +247,8 @@ fn cell_start(bucket: u32) -> u32 {
 fn may_touch(i: u32, j: u32) -> bool {
     let a = shapes[i];
     let b = shapes[j];
+    // Of the bodies that no force moves, only sensors take notice.
+    if ((a.flags & DYNAMIC) == 0u && (b.flags & SENSOR) == 0u) { return false; }
     return (b.flags & PRESENT) != 0u && (a.groups & b.mask) != 0u && (b.groups & a.mask) != 0u;
 }
 
@@ -282,7 +304,7 @@ fn find_neighbors(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var count = 0u;
-    if ((shapes[i].flags & (PRESENT | DYNAMIC)) == (PRESENT | DYNAMIC)) {
+    if (has(i, PRESENT) && has(i, DYNAMIC | KINEMATIC) && !has(i, SENSOR)) {
         let own = bounds(i);
         for (var at = 0u; at < world.large; at += 1u) {
             let j = large[at];
@@ -378,6 +400,10 @@ fn find_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let first = solid(pair.a);
     let second = solid(pair.b);
+    if (has(pair.b, SENSOR)) {
+        if (apart(first, second).gap <= 0.0) { pairs[p].color = SENSED; }
+        return;
+    }
     let size = min(size_if_dynamic(pair.a), size_if_dynamic(pair.b));
     let reach = reach_of(pair.a, pair.b);
     var m = touch(first, second, reach.y, reach.x);
@@ -715,7 +741,7 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
     var share = 1.0;
     for (var at = 0u; at < world.large; at += 1u) {
         let j = large[at];
-        if (j != i && may_touch(i, j)) { share = min(share, first_hit(i, path, j, share)); }
+        if (j != i && !has(j, SENSOR) && may_touch(i, j)) { share = min(share, first_hit(i, path, j, share)); }
     }
     let inner = shapes[i].inner;
     let far = length(path.shift);
@@ -735,7 +761,7 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
                 let bin = bucket(cell);
                 for (var k = cell_start(bin); k < atomicLoad(&cells[bin]); k += 1u) {
                     let j = bitcast<u32>(members[k].w);
-                    if (j == i || any(cell_of(members[k].xyz) != cell) || !may_touch(i, j)) { continue; }
+                    if (j == i || any(cell_of(members[k].xyz) != cell) || has(j, SENSOR) || !may_touch(i, j)) { continue; }
                     share = min(share, first_hit(i, path, j, share));
                 }
             }
@@ -774,4 +800,35 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if (has(i, DYNAMIC) && state.idle < world.sleep_delay) { atomicAdd(&status.restless, 1u); }
     states[i] = state;
+}
+
+// Tell the CPU what touches. It finds out what changed.
+@compute @workgroup_size(64)
+fn list_touches(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    var touching = Touch(pair.a, pair.b, 0.0, 1u, vec3<f32>(0.0), vec3<f32>(0.0));
+    if (pair.row == NONE) {
+        if (pair.color != SENSED) { return; }
+    } else {
+        if (!has(pair.a, EVENTS) && !has(pair.b, EVENTS)) { return; }
+        let row = rows[pair.row];
+        var least = 1.0e30;
+        var middle = vec3<f32>(0.0);
+        var pushed = vec3<f32>(0.0);
+        for (var at = 0u; at < row.count; at += 1u) {
+            let point = row.points[at];
+            least = min(least, point.gap);
+            touching.impulse += point.total;
+            pushed += point.total * point.arm_a;
+            middle += point.arm_a / f32(row.count);
+        }
+        if (least > SLOP && touching.impulse <= 0.0) { return; }
+        if (touching.impulse > 0.0) { middle = pushed / touching.impulse; }
+        touching.point = states[pair.a].center + middle;
+        touching.normal = row.normal;
+        touching.sensed = 0u;
+    }
+    let at = atomicAdd(&touches.count, 1u);
+    if (at < world.touch_capacity) { touches.list[at] = touching; }
 }

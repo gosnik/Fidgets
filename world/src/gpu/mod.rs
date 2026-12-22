@@ -6,7 +6,7 @@ mod world;
 
 #[cfg(test)]
 pub(crate) use solve::{Point, Row};
-pub use world::{Capacity, GpuBody, GpuStatus, GpuWorld, Pipelines, State};
+pub use world::{Capacity, GpuBody, GpuContact, GpuEvent, GpuStatus, GpuWorld, Pipelines, State};
 
 use crate::Error;
 

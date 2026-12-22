@@ -14,7 +14,7 @@ use crate::{
 };
 use bytemuck::{Pod, Zeroable};
 use parry3d::{bounding_volume::Aabb, mass_properties::MassProperties};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use wgpu::BufferUsages as Usage;
 
 const DYNAMIC: u32 = 1;
@@ -24,6 +24,9 @@ const PRESENT: u32 = 8;
 const ROUND: u32 = 16;
 const CENTERED: u32 = 32;
 const CAN_SLEEP: u32 = 64;
+const SENSOR: u32 = 128;
+const EVENTS: u32 = 256;
+const KINEMATIC: u32 = 512;
 
 const NEIGHBORS: u64 = 48;
 /// Rounds in which all contacts look for a color, before the few that found
@@ -51,7 +54,7 @@ struct Params {
     sleep_spin: f32,
     step: u32,
     sleep_delay: f32,
-    padding: u32,
+    touch_capacity: u32,
 }
 
 /// `Shape` in world.wgsl.
@@ -136,23 +139,79 @@ pub struct Capacity {
     pub pairs: u32,
     /// Pairs that touch, or are about to, 512 bytes each.
     pub contacts: u32,
+    /// Touching pairs that a step can report, 48 bytes each: contacts of
+    /// colliders with [`Collider::events`], and bodies in sensors.
+    pub touches: u32,
 }
 
 impl Capacity {
     /// Enough for this many bodies in a heap.
     pub fn bodies(bodies: u32) -> Self {
         let times = |each: u32| bodies.saturating_mul(each).saturating_add(1024);
-        Self { bodies, pairs: times(20), contacts: times(7) }
+        Self { bodies, pairs: times(20), contacts: times(7), touches: times(1) }
     }
 }
 
 /// Names a body of a [`GpuWorld`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GpuBody {
     /// Where the body is in the buffer of states.
     pub index: u32,
     generation: u32,
 }
+
+/// Two bodies that press against each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuContact {
+    pub bodies: [GpuBody; 2],
+    /// Where they touch, weighted by the push.
+    pub point: Vec3,
+    /// From the first body to the second.
+    pub normal: Vec3,
+    /// The push over the whole step, in N·s. Zero while both sleep.
+    pub impulse: f32,
+}
+
+/// Something that happened in a [`GpuWorld`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum GpuEvent {
+    /// Only for colliders with [`Collider::events`], like the next two.
+    ContactBegan(GpuContact),
+    ContactStayed(GpuContact),
+    ContactEnded {
+        bodies: [GpuBody; 2],
+    },
+    /// A body entered a sensor.
+    SensorEntered {
+        sensor: GpuBody,
+        other: GpuBody,
+    },
+    SensorLeft {
+        sensor: GpuBody,
+        other: GpuBody,
+    },
+}
+
+/// `Touch` in world.wgsl.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+struct Touch {
+    a: u32,
+    b: u32,
+    impulse: f32,
+    sensed: u32,
+    point: [f32; 3],
+    padding: u32,
+    normal: [f32; 3],
+    more_padding: u32,
+}
+
+/// The size of what comes before the list in `Touches`.
+const TOUCHES_START: u64 = 16;
+
+/// What touched in the last step that arrived.
+type Touching = BTreeMap<[GpuBody; 2], bool>;
 
 /// A stage and the bindings that it uses.
 struct Stage {
@@ -183,6 +242,7 @@ pub struct Pipelines {
     sort_colors: Stage,
     sweep: Stage,
     finish: Stage,
+    list_touches: Stage,
     scan: [wgpu::ComputePipeline; 3],
     scan_layout: wgpu::BindGroupLayout,
 }
@@ -211,6 +271,7 @@ const STATUS: u32 = 19;
 const LARGE_LIST: u32 = 20;
 const SHARES: u32 = 21;
 const COMPANY: u32 = 22;
+const TOUCHES: u32 = 23;
 
 fn binding(number: u32) -> (u32, wgpu::BindingType) {
     let kind = match number {
@@ -303,6 +364,10 @@ impl Pipelines {
                 "sweep",
                 &[PARAMS, SHAPES, STATES, CELLS, MEMBERS, MOTIONS, LARGE_LIST, SHARES],
             ),
+            list_touches: stage(
+                "list_touches",
+                &[PARAMS, SHAPES, STATES, PAIRS, ROWS, STATUS, TOUCHES],
+            ),
             finish: stage("finish", &[PARAMS, SHAPES, STATES, MOTIONS, STATUS, SHARES, COMPANY]),
             scan: ["sum_blocks", "sum_sums", "spread_sums"]
                 .map(|entry| pipeline(&scan_module, entry, &[Some(&scan_layout)])),
@@ -335,12 +400,15 @@ struct Groups {
     solve: wgpu::BindGroup,
     sweep: wgpu::BindGroup,
     finish: wgpu::BindGroup,
+    list_touches: wgpu::BindGroup,
     scan_starts: wgpu::BindGroup,
 }
 
 /// What a body is made of, on the CPU.
 struct Entry {
     generation: u32,
+    /// The last step without the body.
+    since: u64,
     /// Where the center of mass is on the body.
     local_center: Vec3,
     present: bool,
@@ -385,6 +453,12 @@ pub struct GpuWorld {
     tally_buffer: wgpu::Buffer,
     size_buffer: wgpu::Buffer,
     status_buffer: wgpu::Buffer,
+    touch_buffer: wgpu::Buffer,
+    touch_readback: Readback,
+    /// Whether any collider has something to report.
+    reports: bool,
+    touching: Touching,
+    events: Vec<(u64, GpuEvent)>,
     groups: [Groups; 2],
     scan_cells: wgpu::BindGroup,
 }
@@ -451,6 +525,8 @@ impl GpuWorld {
         let large_buffer = on_gpu(bodies * 4);
         let shares = on_gpu(bodies * 4);
         let company = on_gpu(bodies * 8);
+        let touch = size_of::<Touch>() as u64;
+        let touches = on_gpu(TOUCHES_START + u64::from(capacity.touches.max(1)) * touch);
         let sums = on_gpu(256 * 4);
         let p = &**pipelines;
         let groups = [0, 1].map(|now| {
@@ -478,7 +554,8 @@ impl GpuWorld {
                 STATUS => &status_buffer,
                 LARGE_LIST => &large_buffer,
                 SHARES => &shares,
-                _ => &company,
+                COMPANY => &company,
+                _ => &touches,
             };
             let bind = |stage: &Stage| {
                 let buffers: Vec<_> =
@@ -515,6 +592,7 @@ impl GpuWorld {
                 ),
                 sweep: bind(&p.sweep),
                 finish: bind(&p.finish),
+                list_touches: bind(&p.list_touches),
                 scan_starts: group(device, &p.scan_layout, &[(0, &start_buffers[now]), (1, &sums)]),
             }
         });
@@ -551,6 +629,11 @@ impl GpuWorld {
             tally_buffer: tally,
             size_buffer: sizes,
             status_buffer,
+            touch_buffer: touches,
+            touch_readback: Readback::default(),
+            reports: false,
+            touching: Touching::new(),
+            events: Vec::new(),
             groups,
         })
     }
@@ -561,8 +644,11 @@ impl GpuWorld {
         body.validate()?;
         collider.validate()?;
         let unsupported = |what| Err(Error::InvalidInput(what));
-        if collider.sensor || body.lock_movement != [false; 3] || body.lock_turning != [false; 3] {
-            return unsupported("a GPU world has no sensors and no locked axes");
+        if body.lock_movement != [false; 3] || body.lock_turning != [false; 3] {
+            return unsupported("a GPU world has no locked axes");
+        }
+        if collider.sensor && body.kind == BodyKind::Dynamic {
+            return unsupported("a sensor alone has no mass for forces to move");
         }
         let shape = &collider.shape.0;
         let mut own = GpuShape::default();
@@ -585,6 +671,9 @@ impl GpuWorld {
             return unsupported("a GPU world takes balls, capsules, cuboids and half-spaces");
         }
         let mut state = RigidBody::new(body);
+        let sensor = collider.sensor;
+        // The size of a sensor counts here as well.
+        let collider = Collider { sensor: false, ..collider };
         let attached = ColliderState {
             pose: state.desc.pose * collider.pose,
             bounds: Aabb::new_invalid(),
@@ -607,6 +696,9 @@ impl GpuWorld {
             (CONTINUOUS, desc.continuous),
             (ROUND, round),
             (CAN_SLEEP, desc.can_sleep),
+            (SENSOR, sensor),
+            (EVENTS, collider.events),
+            (KINEMATIC, desc.kind == BodyKind::Kinematic),
             (CENTERED, offset.length() <= 1.0e-4 * state.inner_radius),
         ] {
             flags |= if set { flag } else { 0 };
@@ -638,7 +730,12 @@ impl GpuWorld {
             velocity: if fixed { [0.0; 4] } else { desc.velocity.extend(0.0).to_array() },
             spin: if fixed { [0.0; 4] } else { desc.spin.extend(0.0).to_array() },
         };
-        let entry = Entry { generation: 0, local_center: state.local_center, present: true };
+        let entry = Entry {
+            generation: 0,
+            since: self.steps,
+            local_center: state.local_center,
+            present: true,
+        };
         let index = if let Some(index) = self.free.pop() {
             let old = &mut self.entries[index as usize];
             *old = Entry { generation: old.generation + 1, ..entry };
@@ -651,6 +748,7 @@ impl GpuWorld {
         } else {
             return unsupported("the GPU world is full");
         };
+        self.reports |= own.flags & (SENSOR | EVENTS) != 0;
         self.unsent.push(index);
         self.changed = true;
         self.write_state(index, 0, bytemuck::bytes_of(&start));
@@ -771,6 +869,7 @@ impl GpuWorld {
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(Error::InvalidInput("a step takes up to a second"));
         }
+        self.events.clear();
         self.receive();
         self.send();
         let bodies = self.shapes.len() as u32;
@@ -802,7 +901,7 @@ impl GpuWorld {
             sleep_spin: sleep.spin,
             step: self.steps as u32,
             sleep_delay: self.settings.sleep.map_or(1.0e30, |sleep| sleep.delay),
-            padding: 0,
+            touch_capacity: self.capacity.touches,
         };
         self.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let solver = GpuSettings::new(&settings, bodies as usize);
@@ -820,6 +919,7 @@ impl GpuWorld {
         // Bodies that were added since have no pairs in the last step.
         let known = 4 * u64::from(bodies + 1);
         encoder.clear_buffer(&self.start_buffers[now], known, None);
+        encoder.clear_buffer(&self.touch_buffer, 0, Some(TOUCHES_START));
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Fidgets step"),
@@ -830,6 +930,10 @@ impl GpuWorld {
         let size = size_of::<GpuStatus>() as u64;
         self.steps += 1;
         self.status_readback.copy(&self.device, encoder, &self.status_buffer, size, self.steps);
+        if self.reports {
+            let size = self.touch_buffer.size();
+            self.touch_readback.copy(&self.device, encoder, &self.touch_buffer, size, self.steps);
+        }
         self.last_substep = substep;
         self.free.append(&mut self.removed);
         Ok(())
@@ -890,12 +994,16 @@ impl GpuWorld {
         let counts = [bodies, self.settings.substeps, wide];
         p.solve.run(pass, &p.numbers, &groups.solve, counts, (&self.size_buffer, 12));
         each(pass, &p.sweep, &groups.sweep, bodies);
+        if self.reports {
+            each_pair(pass, &p.list_touches, &groups.list_touches);
+        }
         each(pass, &p.finish, &groups.finish, bodies);
     }
 
     /// Tell that the commands of the last step were submitted.
     pub fn submitted(&mut self) {
         self.status_readback.request();
+        self.touch_readback.request();
     }
 
     fn receive(&mut self) {
@@ -906,6 +1014,26 @@ impl GpuWorld {
             *status = bytemuck::pod_read_unaligned(&bytes[..size_of::<GpuStatus>()]);
             *step = from;
         });
+        let (entries, touching, events) = (&self.entries, &mut self.touching, &mut self.events);
+        self.touch_readback.receive(|step, bytes| {
+            let (count, list) = bytes.split_at(TOUCHES_START as usize);
+            let count = bytemuck::pod_read_unaligned::<u32>(&count[..4]) as usize;
+            let list: &[Touch] = bytemuck::cast_slice(list);
+            // What had no room is not over.
+            let complete = count <= list.len();
+            compare(entries, touching, events, (step, complete), &list[..count.min(list.len())]);
+        });
+    }
+
+    /// What the reports told that arrived in the last step, each with the step
+    /// that it is about, counted from 1. Reports arrive in order, some steps
+    /// late. If the GPU is far behind, some steps have no report, and the next
+    /// one tells what began and ended since.
+    ///
+    /// Sensors see what is in them at the start of a step, but not what
+    /// crosses them within one.
+    pub fn events(&self) -> &[(u64, GpuEvent)] {
+        &self.events
     }
 
     /// The newest status that arrived, and the step that it is about. It is
@@ -961,5 +1089,57 @@ impl GpuWorld {
         }
         self.receive();
         states
+    }
+}
+
+/// Find out what began and ended since the last report.
+fn compare(
+    entries: &[Entry],
+    touching: &mut Touching,
+    events: &mut Vec<(u64, GpuEvent)>,
+    (step, complete): (u64, bool),
+    list: &[Touch],
+) {
+    let mut now = Touching::new();
+    let mut list: Vec<&Touch> = list.iter().collect();
+    list.sort_unstable_by_key(|touch| (touch.a, touch.b));
+    for touch in list {
+        let name = |index: u32| {
+            // The place may belong to a newer body by now.
+            let entry = entries.get(index as usize).filter(|entry| entry.present);
+            entry
+                .filter(|entry| entry.since < step)
+                .map(|entry| GpuBody { index, generation: entry.generation })
+        };
+        let (Some(a), Some(b)) = (name(touch.a), name(touch.b)) else { continue };
+        let bodies = [a, b];
+        let sensed = touch.sensed != 0;
+        now.insert(bodies, sensed);
+        let known = touching.remove(&bodies).is_some();
+        let contact = GpuContact {
+            bodies,
+            point: touch.point.into(),
+            normal: touch.normal.into(),
+            impulse: touch.impulse,
+        };
+        let event = match (sensed, known) {
+            (true, true) => continue,
+            (true, false) => GpuEvent::SensorEntered { sensor: b, other: a },
+            (false, false) => GpuEvent::ContactBegan(contact),
+            (false, true) => GpuEvent::ContactStayed(contact),
+        };
+        events.push((step, event));
+    }
+    if !complete {
+        touching.append(&mut now);
+        return;
+    }
+    for (bodies, sensed) in std::mem::replace(touching, now) {
+        let event = if sensed {
+            GpuEvent::SensorLeft { sensor: bodies[1], other: bodies[0] }
+        } else {
+            GpuEvent::ContactEnded { bodies }
+        };
+        events.push((step, event));
     }
 }
