@@ -2,6 +2,8 @@
 
 @group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
 @group(0) @binding(1) var<storage, read_write> sums: array<u32>;
+// Zero if there is nothing to do.
+@group(1) @binding(0) var<uniform> wanted: vec4<u32>;
 
 const LANES: u32 = 256u;
 var<workgroup> shared_numbers: array<u32, LANES>;
@@ -23,6 +25,7 @@ fn add_up(lane: u32) {
 
 @compute @workgroup_size(LANES)
 fn sum_blocks(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>) {
+    if (wanted.x == 0u) { return; }
     shared_numbers[lane] = number_at(group.x * LANES + lane);
     add_up(lane);
     if (lane == LANES - 1u) { sums[group.x] = shared_numbers[lane]; }
@@ -30,6 +33,7 @@ fn sum_blocks(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id)
 
 @compute @workgroup_size(LANES)
 fn sum_sums(@builtin(local_invocation_index) lane: u32) {
+    if (wanted.x == 0u) { return; }
     let own = sums[lane];
     shared_numbers[lane] = own;
     add_up(lane);
@@ -38,6 +42,7 @@ fn sum_sums(@builtin(local_invocation_index) lane: u32) {
 
 @compute @workgroup_size(LANES)
 fn spread_sums(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>) {
+    if (wanted.x == 0u) { return; }
     let at = group.x * LANES + lane;
     let own = number_at(at);
     shared_numbers[lane] = own;

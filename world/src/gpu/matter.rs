@@ -345,6 +345,8 @@ pub(crate) struct GpuMatter {
     /// The bind groups for both turns, unless they have to be made again.
     groups: Option<[Vec<wgpu::BindGroup>; 2]>,
     sums: [wgpu::BindGroup; 2],
+    /// Tells the stages of a search whether there is one.
+    search_number: wgpu::BindGroup,
     no_hulls: wgpu::Texture,
     entries: Vec<Entry>,
     points: Room,
@@ -414,7 +416,7 @@ impl GpuMatter {
             (NEARBY, plain(NEARBY_START + points * NEAR_SHAPES * 4)),
             (FELTS, plain(bodies * FELT)),
             (PACE, plain(16)),
-            (SEARCH_SIZES, buffer(64, Usage::INDIRECT)),
+            (SEARCH_SIZES, buffer(64, Usage::INDIRECT | Usage::UNIFORM)),
             (PINS, plain(u64::from(capacity.pins.max(1)) * size_of::<GpuPin>() as u64)),
             (PULLS, plain(points * 16)),
             (SOUGHT, plain(points * 16)),
@@ -430,6 +432,7 @@ impl GpuMatter {
         let top = plain(256 * 4);
         let layout = &world.pipelines().scan_layout;
         let cell_buffer = &buffers[&POINT_CELLS];
+        let search_number = world.pipelines().numbers.like(device, &buffers[&SEARCH_SIZES]);
         let sums = [
             group(device, layout, &[(0, cell_buffer), (1, &middle)]),
             group(device, layout, &[(0, &middle), (1, &top)]),
@@ -449,6 +452,7 @@ impl GpuMatter {
             buffers,
             groups: None,
             sums,
+            search_number,
             no_hulls,
             entries: Vec::new(),
             points: Room::default(),
@@ -1024,13 +1028,34 @@ impl Work<'_> {
 
     fn search(&self, pass: &mut Pass<'_>, substep: u32) {
         let p = self.pipelines;
-        let sizes = &self.matter.buffers[&SEARCH_SIZES];
-        let some = |pass: &mut Pass<'_>, name: Name, size: u64| {
-            self.set(pass, name, 0);
-            pass.dispatch_workgroups_indirect(sizes, 12 * size);
-        };
         self.set(pass, Name::decide_search, substep);
         pass.dispatch_workgroups(1, 1, 1);
+        let params = &self.matter.params;
+        let cells = params.cell_mask + 1;
+        let most = [
+            params.points.div_ceil(64),
+            cells.div_ceil(64),
+            cells.div_ceil(256),
+            cells.div_ceil(65_536),
+            1,
+        ];
+        // Either the GPU starts no workgroups where there is nothing to seek,
+        // or the first of its sizes tells them so.
+        let direct = p.is_direct();
+        let sizes = &self.matter.buffers[&SEARCH_SIZES];
+        let dispatch = |pass: &mut Pass<'_>, size: usize| {
+            if direct {
+                pass.set_bind_group(1, &self.matter.search_number, &[0]);
+                pass.dispatch_workgroups(most[size], 1, 1);
+            } else {
+                p.numbers.set(pass, 1);
+                pass.dispatch_workgroups_indirect(sizes, 12 * size as u64);
+            }
+        };
+        let some = |pass: &mut Pass<'_>, name: Name, size: usize| {
+            self.set(pass, name, 1);
+            dispatch(pass, size);
+        };
         some(pass, Name::clear_cells, 1);
         some(pass, Name::count_points, 0);
         let [low, high] = &self.matter.sums;
@@ -1039,7 +1064,7 @@ impl Work<'_> {
         {
             pass.set_pipeline(&p.scan[stage]);
             pass.set_bind_group(0, sums, &[]);
-            pass.dispatch_workgroups_indirect(sizes, 12 * size);
+            dispatch(pass, size);
         }
         some(pass, Name::sort_points, 0);
         some(pass, Name::find_links, 0);

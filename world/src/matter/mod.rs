@@ -42,6 +42,17 @@ pub struct MatterHandle {
     pub(crate) generation: u32,
 }
 
+impl MatterHandle {
+    /// A number that can be stored elsewhere.
+    pub fn to_bits(self) -> u64 {
+        u64::from(self.generation) << 32 | u64::from(self.slot)
+    }
+
+    pub fn from_bits(bits: u64) -> Self {
+        Self { slot: bits as u32, generation: (bits >> 32) as u32 }
+    }
+}
+
 /// Sand, gravel or balls that don't roll: each grain is a ball that friction
 /// holds and that never turns.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,7 +269,7 @@ impl Matter {
         let (first, count) = (self.positions.len(), places.len());
         let gone = self.pieces.iter().position(|piece| piece.kind.is_none());
         let slot = gone.unwrap_or(self.pieces.len());
-        let generation = gone.map_or(0, |slot| self.pieces[slot].generation);
+        let generation = gone.map_or(1, |slot| self.pieces[slot].generation);
         let piece = Piece {
             generation,
             kind: Some(kind),
@@ -298,7 +309,7 @@ impl Matter {
         self.take_points(range);
         let piece = &mut self.pieces[slot];
         (piece.kind, piece.count) = (None, 0);
-        piece.generation = piece.generation.wrapping_add(1);
+        piece.generation = piece.generation.wrapping_add(1).max(1);
         self.pins.retain(|pin| pin.piece != handle.slot);
         Ok(())
     }

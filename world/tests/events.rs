@@ -44,6 +44,33 @@ fn contacts_begin_stay_and_end() {
     assert!(hit < 1.1 * mass * (2.0f32 * 9.81 * 0.5).sqrt());
 }
 
+/// Games play a sound that fits the blow, so it has to be told in full,
+/// whenever in a step it happens.
+#[test]
+fn the_first_report_of_a_hit_has_all_of_it() {
+    for restitution in [0.0, 0.5] {
+        for k in 0..20 {
+            let height = 1.0 + 0.137 * k as f32;
+            let mut world = world();
+            ground(&mut world);
+            let ball = Body::dynamic().position(Vec3::Y * (height + 0.2)).mass(2.0);
+            let ball =
+                add(&mut world, ball, common::ball(0.2).events(true).restitution(restitution));
+            let hit = (0..90).find_map(|_| {
+                world.step(STEP).unwrap();
+                world.events().iter().find_map(|event| match event {
+                    Event::ContactBegan(report) => Some(report.impulse),
+                    _ => None,
+                })
+            });
+            let expected = 2.0 * (1.0 + restitution) * (2.0f32 * 9.81 * height).sqrt();
+            // Gravity adds up to a step.
+            close(hit.unwrap(), expected, 0.06 * expected);
+            assert!(velocity(&world, ball).y > restitution - 0.1);
+        }
+    }
+}
+
 #[test]
 fn only_colliders_that_ask_report_contacts() {
     let mut world = world();

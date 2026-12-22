@@ -151,6 +151,25 @@ pub(crate) struct Solve {
     finish_joints: ByColor,
 }
 
+/// How many workgroups each color takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes<'a> {
+    pub buffer: &'a wgpu::Buffer,
+    /// Where they start in the buffer.
+    pub offset: u64,
+    /// At most so many. Then the buffer isn't used, and the shaders stop.
+    pub most: Option<u32>,
+}
+
+impl Sizes<'_> {
+    pub fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, at: u64) {
+        match self.most {
+            Some(most) => pass.dispatch_workgroups(most, 1, 1),
+            None => pass.dispatch_workgroups_indirect(self.buffer, self.offset + 12 * at),
+        }
+    }
+}
+
 /// A number for each dispatch of a pass, such as a color.
 pub(crate) struct Numbers {
     pub layout: wgpu::BindGroupLayout,
@@ -333,7 +352,7 @@ impl Solve {
         numbers: &Numbers,
         main: &wgpu::BindGroup,
         [bodies, substeps, wide]: [u32; 3],
-        (sizes, offset): (&wgpu::Buffer, u64),
+        sizes: Sizes<'_>,
         joint_colors: &[u32],
         matter: Option<&Work<'_>>,
     ) {
@@ -350,7 +369,7 @@ impl Solve {
             }
             for color in 0..wide {
                 numbers.set(pass, color as usize);
-                pass.dispatch_workgroups_indirect(sizes, offset + 12 * u64::from(color));
+                sizes.dispatch(pass, u64::from(color));
             }
             if wide < COLORS as u32 {
                 numbers.set(pass, wide as usize);
@@ -513,7 +532,8 @@ mod tests {
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 let counts = [bodies.len() as u32, settings.substeps, wide];
-                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0), &[], None);
+                let sizes = Sizes { buffer: &size_buffer, offset: 0, most: None };
+                solve.run(&mut pass, &numbers, &main, counts, sizes, &[], None);
             }
             queue.submit([encoder.finish()]);
             let found: Vec<GpuMotion> = read(&device, &queue, &motion_buffer);

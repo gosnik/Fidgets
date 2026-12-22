@@ -1977,3 +1977,76 @@ fn matter_works_in_a_gpu_world_of_its_own() {
         }
     }
 }
+
+/// Browsers start more workgroups than there is work for, since they take long
+/// to look up how many there are.
+#[test]
+fn counting_workgroups_on_the_cpu_changes_nothing() {
+    let (device, queue, _) = &*GPU;
+    let run = |direct: bool| {
+        let pipelines = Arc::new(Pipelines::new(device));
+        pipelines.set_direct(direct);
+        let capacity = Capacity::bodies(1024).with_points(8192);
+        let mut world =
+            GpuWorld::new(device, queue, &pipelines, Settings::default(), capacity).unwrap();
+        floor(&mut world);
+        // Enough for a wide color, and joints.
+        let bodies: Vec<_> = (0..700u32)
+            .map(|k| {
+                let place =
+                    Vec3::new((k % 10) as f32, 0.6 + (k / 100) as f32, (k / 10 % 10) as f32);
+                let spin = Vec3::new((k % 5) as f32, 0.0, (k % 3) as f32);
+                world
+                    .add(Body::dynamic().position(place).spin(spin), cuboid(0.4, 0.4, 0.4))
+                    .unwrap()
+            })
+            .collect();
+        for pair in bodies[..40].chunks_exact(2) {
+            let frames = [Vec3::X, -Vec3::X].map(|x| Pose::from_translation(0.5 * x));
+            world
+                .add_joint(Joint::new(
+                    JointKind::Ball { swing: None, twist: None, spring: None },
+                    [pair[0], pair[1]],
+                    frames,
+                ))
+                .unwrap();
+        }
+        let above = Vec3::new(20.0, 0.1, 4.0);
+        let sand = Grains { radius: 0.05, ..Grains::default() };
+        let matter = [
+            world.add_grains(sand, &fill_box(above, above + 1.4, 0.11)).unwrap(),
+            world
+                .add_slime(
+                    Slime { spacing: 0.1, ..Slime::default() },
+                    &fill_box(
+                        above - 2.0 * Vec3::X,
+                        above - Vec3::X + Vec3::new(0.0, 1.0, 1.0),
+                        0.1,
+                    ),
+                )
+                .unwrap(),
+            world
+                .add_soft(&Soft::block(above + 3.0 * Vec3::X, Vec3::ONE, [4; 3]).unwrap())
+                .unwrap(),
+        ];
+        let mut searches = 0;
+        for step in 0..240 {
+            world.step(STEP).unwrap();
+            if step % 8 == 7 {
+                world.read_states();
+                searches += world.status().0.searches;
+            }
+        }
+        let states = world.read_states();
+        let points = matter.map(|matter| world.read_points(matter).unwrap());
+        (states, points, *world.status().0, searches)
+    };
+    let (indirect, direct) = (run(false), run(true));
+    assert!(indirect.2.contacts > 700 && indirect.2.lost_contacts == 0, "{:?}", indirect.2);
+    // Of the 240 substeps that were looked at, some need a search.
+    assert!((10..200).contains(&indirect.3), "{} searches", indirect.3);
+    assert_eq!(indirect.3, direct.3);
+    assert_eq!(indirect.2, direct.2);
+    assert_eq!(indirect.0, direct.0);
+    assert!(indirect.1 == direct.1, "the matter differs");
+}

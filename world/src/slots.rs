@@ -19,8 +19,9 @@ impl<T> Slots<T> {
             entry.1 = Some(value);
             return (slot, entry.0);
         }
-        self.entries.push((0, Some(value)));
-        (self.entries.len() as u32 - 1, 0)
+        // Never zero, so that a handle of only zeros names nothing.
+        self.entries.push((1, Some(value)));
+        (self.entries.len() as u32 - 1, 1)
     }
 
     pub fn remove(&mut self, slot: u32, generation: u32) -> Option<T> {
@@ -29,7 +30,7 @@ impl<T> Slots<T> {
             return None;
         }
         let value = entry.1.take()?;
-        entry.0 = entry.0.wrapping_add(1);
+        entry.0 = entry.0.wrapping_add(1).max(1);
         self.free.push(slot);
         Some(value)
     }

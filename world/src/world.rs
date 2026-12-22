@@ -16,7 +16,11 @@ use parry3d::{
     bounding_volume::{Aabb, BoundingVolume},
     partitioning::{Bvh, BvhWorkspace},
 };
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 use std::{collections::HashMap, time::Duration};
+#[cfg(target_family = "wasm")]
+use web_time::Instant;
 
 /// When bodies may rest without being computed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -875,6 +879,7 @@ impl World {
     fn remove_contact(&mut self, at: u32) {
         let Some(mut contact) = self.contacts[at as usize].take() else { return };
         contact.touching = false;
+        contact.manifolds.clear();
         report(&mut contact, &self.colliders, &mut self.events);
         let [a, b] = contact.colliders;
         self.pairs.remove(&(a, b));
@@ -970,7 +975,7 @@ impl World {
     pub fn contacts(&self) -> impl Iterator<Item = ContactReport> {
         let own = self.contacts.iter().flatten();
         let own = own
-            .filter(|contact| contact.touching && !contact.sensor)
+            .filter(|contact| contact.touches() && !contact.sensor)
             .map(|contact| summary(contact, self.colliders.at(contact.colliders[0]).pose));
         #[cfg(feature = "gpu")]
         return own.chain(self.split.iter().flat_map(|split| split.touching()));
@@ -1177,7 +1182,7 @@ impl World {
     }
 
     fn step_with(&mut self, pool: &mut Pool, dt: f32) -> Result<(), Error> {
-        let clock = Clock::start();
+        let clock = Instant::now();
         self.find_pairs(pool);
         let pairs = clock.elapsed();
 
@@ -1924,9 +1929,10 @@ fn summary(contact: &Contact, pose: Pose) -> ContactReport {
 
 /// Tell what changed about a contact.
 fn report(contact: &mut Contact, colliders: &Slots<ColliderState>, events: &mut Vec<Event>) {
-    let was = std::mem::replace(&mut contact.reported, contact.touching);
+    let now = contact.touches();
+    let was = std::mem::replace(&mut contact.reported, now);
     if contact.sensor {
-        if was != contact.touching {
+        if was != now {
             let first = colliders.at(contact.colliders[0]).desc.sensor;
             let at = usize::from(!first);
             let (sensor, other, body) =
@@ -1942,29 +1948,10 @@ fn report(contact: &mut Contact, colliders: &Slots<ColliderState>, events: &mut 
     if !contact.events {
         return;
     }
-    if contact.touching {
+    if now {
         let about = summary(contact, colliders.at(contact.colliders[0]).pose);
         events.push(if was { Event::ContactStayed(about) } else { Event::ContactBegan(about) });
     } else if was {
         events.push(Event::ContactEnded { colliders: contact.names, bodies: contact.body_names });
-    }
-}
-
-/// Measures time where there is a clock.
-struct Clock(#[cfg(not(target_family = "wasm"))] std::time::Instant);
-
-impl Clock {
-    fn start() -> Self {
-        Self(
-            #[cfg(not(target_family = "wasm"))]
-            std::time::Instant::now(),
-        )
-    }
-
-    fn elapsed(&self) -> Duration {
-        #[cfg(not(target_family = "wasm"))]
-        return self.0.elapsed();
-        #[cfg(target_family = "wasm")]
-        Duration::ZERO
     }
 }

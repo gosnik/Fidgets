@@ -271,7 +271,7 @@ fn cell_of(place: vec3<f32>) -> vec3<i32> { return vec3<i32>(floor(place / world
 
 fn bucket(cell: vec3<i32>) -> u32 {
     let p = bitcast<vec3<u32>>(cell);
-    var h = p.x * 0x8da6b343u ^ p.y * 0xd8163841u ^ p.z * 0xcb1ab31fu;
+    var h = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu);
     h ^= h >> 15u;
     h *= 0x2c1b3c6du;
     h ^= h >> 13u;

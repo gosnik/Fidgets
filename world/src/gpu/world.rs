@@ -6,8 +6,8 @@ use super::{
     matter,
     readback::Readback,
     solve::{
-        COLORS, GpuMotion, GpuSettings, Numbers, Row, SimBody, Solve, group, layout, storage,
-        uniform,
+        COLORS, GpuMotion, GpuSettings, Numbers, Row, SimBody, Sizes, Solve, group, layout,
+        storage, uniform,
     },
 };
 use crate::{
@@ -23,7 +23,10 @@ use parry3d::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wgpu::BufferUsages as Usage;
 
@@ -361,6 +364,7 @@ pub struct Pipelines {
     with_hulls: OnceLock<[Stage; 2]>,
     with_matter: OnceLock<matter::Stages>,
     pub(super) numbers: Numbers,
+    direct: AtomicBool,
     solve: Solve,
     place: Stage,
     fill_cells: Stage,
@@ -511,6 +515,18 @@ impl Pipelines {
         self.with_matter();
     }
 
+    /// Whether to start as many workgroups as there may ever be, of which some
+    /// find nothing to do, or to let the GPU count them. Browsers check each
+    /// count before they use it, which takes longer than most of the work, so
+    /// that this is on there. The results are the same.
+    pub fn set_direct(&self, direct: bool) {
+        self.direct.store(direct, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_direct(&self) -> bool {
+        self.direct.load(Ordering::Relaxed)
+    }
+
     pub(super) fn with_matter(&self) -> &matter::Stages {
         self.with_matter.get_or_init(|| matter::Stages::new(&self.device, &self.numbers))
     }
@@ -599,10 +615,13 @@ impl Pipelines {
                     &[PARAMS, BODIES, MOTIONS, SHARES, JOINED, ORDERS, ECHOES, MET],
                 ),
             ],
-            scan: ["sum_blocks", "sum_sums", "spread_sums"]
-                .map(|entry| pipeline(device, &scan_module, entry, &[Some(&scan_layout)])),
+            scan: ["sum_blocks", "sum_sums", "spread_sums"].map(|entry| {
+                let layouts = [Some(&scan_layout), Some(&numbers.layout)];
+                pipeline(device, &scan_module, entry, &layouts)
+            }),
             scan_layout,
             solve: Solve::new(device, &numbers),
+            direct: AtomicBool::new(cfg!(target_family = "wasm")),
             numbers,
             device: device.clone(),
             with_hulls: OnceLock::new(),
@@ -1432,8 +1451,12 @@ impl GpuWorld {
     }
 
     /// Buffers that matter uses as well.
-    pub(super) fn sizes(&self) -> &wgpu::Buffer {
-        &self.size_buffer
+    /// The workgroups for all pairs.
+    pub(super) fn pair_sizes(&self) -> Sizes<'_> {
+        let most = self.capacity.pairs.div_ceil(64);
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        let most = (self.pipelines.is_direct() && most <= limit).then_some(most);
+        Sizes { buffer: &self.size_buffer, offset: 0, most }
     }
 
     pub(super) fn shared_buffers(&self, now: usize) -> &[(u32, wgpu::Buffer)] {
@@ -1920,9 +1943,10 @@ impl GpuWorld {
         };
         let each_pair = |pass: &mut wgpu::ComputePass<'_>, stage, group| {
             run(pass, stage, group);
-            pass.dispatch_workgroups_indirect(&self.size_buffer, 0);
+            self.pair_sizes().dispatch(pass, 0);
         };
         let scan = |pass: &mut wgpu::ComputePass<'_>, group: &wgpu::BindGroup, count: u32| {
+            p.numbers.set(pass, 1);
             for (at, pipeline) in p.scan.iter().enumerate() {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, group, &[]);
@@ -1989,7 +2013,9 @@ impl GpuWorld {
         // A guess until the first status arrives.
         let wide = if self.status_step == 0 { 8 } else { self.status.wide_colors };
         let counts = [bodies, self.settings.substeps, wide];
-        let sizes = (&self.size_buffer, 12);
+        // In a color no body comes twice, unless forces don't move it.
+        let most = p.is_direct().then(|| bodies.div_ceil(64));
+        let sizes = Sizes { buffer: &self.size_buffer, offset: 12, most };
         p.solve.run(pass, &p.numbers, &groups.solve, counts, sizes, &self.joint_colors, matter);
         if let Some(matter) = matter {
             matter.finish(pass);

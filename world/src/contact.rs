@@ -177,6 +177,15 @@ impl Contact {
         }
     }
 
+    /// Whether they touched in the last step, be it from its start or not.
+    pub fn touches(&self) -> bool {
+        let points = |manifold: &Manifold| {
+            let kept = &manifold.data.points[..manifold.data.count as usize];
+            kept.iter().any(|&at| manifold.points[at as usize].data.total > 0.0)
+        };
+        self.touching || !self.sensor && self.manifolds.iter().any(points)
+    }
+
     /// The push at every point that carries some, with its place in the world.
     pub fn loads(&self, pose: Pose) -> impl Iterator<Item = (Vec3, Vec3, f32)> + '_ {
         self.manifolds.iter().flat_map(move |manifold| {
@@ -260,7 +269,7 @@ impl Wide {
 
     fn load(lanes: [Vec3; LANES]) -> Self {
         let pick = |axis: usize| {
-            f32x4::new([lanes[0][axis], lanes[1][axis], lanes[2][axis], lanes[3][axis]])
+            f32x4::from([lanes[0][axis], lanes[1][axis], lanes[2][axis], lanes[3][axis]])
         };
         Self { x: pick(0), y: pick(1), z: pick(2) }
     }
@@ -532,7 +541,7 @@ impl Block {
         let vectors =
             |pick: &dyn Fn(&Lane) -> Vec3| Wide::load(std::array::from_fn(|at| pick(&lanes[at])));
         let numbers =
-            |pick: &dyn Fn(&Lane) -> f32| f32x4::new(std::array::from_fn(|at| pick(&lanes[at])));
+            |pick: &dyn Fn(&Lane) -> f32| f32x4::from(std::array::from_fn(|at| pick(&lanes[at])));
         for side in 0..2 {
             block.inverse_mass[side] = vectors(&|lane| lane.inverse_mass[side]);
             block.inverse_inertia[side].diagonal = vectors(&|lane| lane.diagonal[side]);
@@ -648,7 +657,7 @@ impl Block {
     unsafe fn gather(&self, motions: &Shared<Motion>, side: usize) -> Bodies {
         let bodies = self.bodies[side].map(|body| unsafe { *motions.at(body as usize) });
         let turn = |pick: fn(&Motion) -> [f32; 4]| {
-            f32x4::transpose(std::array::from_fn(|at| f32x4::new(pick(&bodies[at]))))
+            f32x4::transpose(std::array::from_fn(|at| f32x4::from(pick(&bodies[at]))))
         };
         let vector = |rows: [f32x4; 4]| Wide { x: rows[0], y: rows[1], z: rows[2] };
         Bodies {

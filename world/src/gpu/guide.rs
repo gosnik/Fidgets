@@ -262,7 +262,7 @@ impl Guide {
         pass.set_pipeline(&world.pipelines().guide[stage].pipeline);
         pass.set_bind_group(0, &groups[stage], &[]);
         if stage == MEET {
-            pass.dispatch_workgroups_indirect(world.sizes(), 0);
+            world.pair_sizes().dispatch(pass, 0);
         } else {
             let count = if stage == MEET_JOINED { world.joint_buffer().1 } else { self.count };
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);

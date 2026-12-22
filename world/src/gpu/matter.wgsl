@@ -490,6 +490,7 @@ fn decide_search(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn clear_cells(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (pass_number.x == 0u) { return; }
     if (id.x <= matter.cell_mask) { atomicStore(&point_cells[id.x], 0u); }
 }
 
@@ -497,13 +498,14 @@ fn point_cell(place: vec3<f32>) -> vec3<i32> { return vec3<i32>(floor(place / ma
 
 fn point_bucket(cell: vec3<i32>) -> u32 {
     let p = bitcast<vec3<u32>>(cell);
-    var h = p.x * 0x8da6b343u ^ p.y * 0xd8163841u ^ p.z * 0xcb1ab31fu;
+    var h = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu);
     h ^= h >> 15u;
     return h & matter.cell_mask;
 }
 
 @compute @workgroup_size(64)
 fn count_points(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (pass_number.x == 0u) { return; }
     let i = id.x;
     if (i >= matter.points || speeds[i].w < 0.0) { return; }
     sought[i] = spots[i];
@@ -518,6 +520,7 @@ fn note_points(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn sort_points(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (pass_number.x == 0u) { return; }
     let i = id.x;
     if (i >= matter.points || speeds[i].w < 0.0) { return; }
     let place = spots[i].xyz;
@@ -527,6 +530,7 @@ fn sort_points(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn find_links(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (pass_number.x == 0u) { return; }
     let i = id.x;
     if (i >= matter.points || kept[i].w <= 0.0) { return; }
     let first = i * LINKS;

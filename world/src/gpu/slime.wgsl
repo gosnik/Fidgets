@@ -58,7 +58,7 @@ fn mark_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
         if (any((bits == vec3<i32>(1)) & !beyond)) { continue; }
         let block = home + bits;
         let p = bitcast<vec3<u32>>(block);
-        var h = p.x * 0x8da6b343u ^ p.y * 0xd8163841u ^ p.z * 0xcb1ab31fu ^ piece * 0x9e3779b1u;
+        var h = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu) ^ (piece * 0x9e3779b1u);
         h ^= h >> 15u;
         h *= 0x2c1b3c6du;
         h ^= h >> 13u;
