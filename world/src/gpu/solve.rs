@@ -1,9 +1,9 @@
 //! The solver of `solver.rs` in a compute shader.
 
-use crate::solver::{Motion, SimBody, StepSettings};
+use crate::solver::{Motion, StepSettings};
 use bytemuck::{Pod, Zeroable};
+#[cfg(test)]
 use parry3d::mass_properties::MassProperties;
-use std::ops::Range;
 use wgpu::BufferUsages as Usage;
 
 /// Colors that get a dispatch. Contacts that find none wait for the next step.
@@ -40,7 +40,7 @@ pub(crate) struct Row {
 /// `SimBody` in solve.wgsl.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
-pub(crate) struct GpuBody {
+pub(crate) struct SimBody {
     axes: [f32; 4],
     inverse_mass: [f32; 3],
     dynamic: u32,
@@ -54,8 +54,9 @@ pub(crate) struct GpuBody {
     unused: u32,
 }
 
-impl GpuBody {
-    pub fn new(body: &SimBody) -> Self {
+impl SimBody {
+    #[cfg(test)]
+    pub fn new(body: &crate::solver::SimBody) -> Self {
         let (inertia, round) = match body.inertia {
             Some((inertia, _)) => (inertia, false),
             None if body.world_inverse_inertia.x_axis.x > 0.0 => {
@@ -124,24 +125,59 @@ impl GpuSettings {
     }
 }
 
-/// How many workgroups a stage takes.
-pub(crate) enum Size<'a> {
-    Rows(&'a [u32]),
-    /// Three counts for each color.
-    Indirect(&'a wgpu::Buffer),
+/// A stage that works on one color, and on all from a given one on.
+struct ByColor {
+    one: wgpu::ComputePipeline,
+    rest: wgpu::ComputePipeline,
 }
 
 pub(crate) struct Solve {
     pub layout: wgpu::BindGroupLayout,
     accelerate: wgpu::ComputePipeline,
-    warm_start: wgpu::ComputePipeline,
-    push_apart: wgpu::ComputePipeline,
     advance: wgpu::ComputePipeline,
-    relax: wgpu::ComputePipeline,
-    bounce: wgpu::ComputePipeline,
-    color_group: wgpu::BindGroup,
-    /// Bytes from one color's number to the next.
+    warm_start: ByColor,
+    push_apart: ByColor,
+    relax: ByColor,
+    bounce: ByColor,
+}
+
+/// A number for each dispatch of a pass, such as a color.
+pub(crate) struct Numbers {
+    pub layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    /// Bytes from one to the next.
     stride: u32,
+}
+
+impl Numbers {
+    pub const COUNT: usize = 64;
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let layout = layout(device, &[(0, uniform(true, 16))]);
+        let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let mut numbers = vec![0u32; Self::COUNT * stride as usize / 4];
+        for number in 0..Self::COUNT {
+            numbers[number * stride as usize / 4] = number as u32;
+        }
+        let numbers = upload(device, bytemuck::cast_slice(&numbers), Usage::UNIFORM);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Fidgets numbers"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &numbers,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(16),
+                }),
+            }],
+        });
+        Self { layout, group, stride }
+    }
+
+    pub fn set(&self, pass: &mut wgpu::ComputePass<'_>, number: usize) {
+        pass.set_bind_group(1, &self.group, &[number as u32 * self.stride]);
+    }
 }
 
 pub(crate) fn storage(read_only: bool) -> wgpu::BindingType {
@@ -160,12 +196,14 @@ pub(crate) fn uniform(has_dynamic_offset: bool, size: u64) -> wgpu::BindingType 
     }
 }
 
-pub(crate) fn layout(device: &wgpu::Device, kinds: &[wgpu::BindingType]) -> wgpu::BindGroupLayout {
+pub(crate) fn layout(
+    device: &wgpu::Device,
+    kinds: &[(u32, wgpu::BindingType)],
+) -> wgpu::BindGroupLayout {
     let entries: Vec<_> = kinds
         .iter()
-        .enumerate()
-        .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
-            binding: binding as u32,
+        .map(|&(binding, ty)| wgpu::BindGroupLayoutEntry {
+            binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty,
             count: None,
@@ -180,13 +218,12 @@ pub(crate) fn layout(device: &wgpu::Device, kinds: &[wgpu::BindingType]) -> wgpu
 pub(crate) fn group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffers: &[&wgpu::Buffer],
+    buffers: &[(u32, &wgpu::Buffer)],
 ) -> wgpu::BindGroup {
     let entries: Vec<_> = buffers
         .iter()
-        .enumerate()
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding: binding as u32,
+        .map(|&(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
             resource: buffer.as_entire_binding(),
         })
         .collect();
@@ -207,28 +244,29 @@ pub(crate) fn upload(device: &wgpu::Device, bytes: &[u8], usage: Usage) -> wgpu:
 }
 
 impl Solve {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, numbers: &Numbers) -> Self {
         let main = layout(
             device,
             &[
-                uniform(false, size_of::<GpuSettings>() as u64),
-                storage(true),
-                storage(false),
-                storage(false),
-                storage(true),
+                (0, uniform(false, size_of::<GpuSettings>() as u64)),
+                (1, storage(true)),
+                (2, storage(false)),
+                (3, storage(false)),
+                (4, storage(true)),
+                (5, storage(true)),
             ],
         );
-        let color_layout = layout(device, &[uniform(true, 16)]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Fidgets solver"),
-            bind_group_layouts: &[Some(&main), Some(&color_layout)],
+            bind_group_layouts: &[Some(&main), Some(&numbers.layout)],
             immediate_size: 0,
         });
+        let source = concat!(include_str!("types.wgsl"), include_str!("solve.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Fidgets solver"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("solve.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = |entry| {
+        let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
@@ -238,66 +276,50 @@ impl Solve {
                 cache: None,
             })
         };
-        let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
-        let mut numbers = vec![0u32; COLORS * stride as usize / 4];
-        for color in 0..COLORS {
-            numbers[color * stride as usize / 4] = color as u32;
-        }
-        let numbers = upload(device, bytemuck::cast_slice(&numbers), Usage::UNIFORM);
-        let color_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Fidgets colors"),
-            layout: &color_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &numbers,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(16),
-                }),
-            }],
-        });
+        let by_color = |entry: &str| ByColor {
+            one: pipeline(entry),
+            rest: pipeline(&format!("{entry}_rest")),
+        };
         Self {
             accelerate: pipeline("accelerate"),
-            warm_start: pipeline("warm_start"),
-            push_apart: pipeline("push_apart"),
             advance: pipeline("advance"),
-            relax: pipeline("relax"),
-            bounce: pipeline("bounce"),
+            warm_start: by_color("warm_start"),
+            push_apart: by_color("push_apart"),
+            relax: by_color("relax"),
+            bounce: by_color("bounce"),
             layout: main,
-            color_group,
-            stride,
         }
     }
 
-    /// Move the bodies through all substeps.
+    /// Move the bodies through all substeps. The first `wide` colors get a
+    /// dispatch each, whose workgroups are in `sizes`. The result doesn't
+    /// depend on how many they are.
     pub fn run(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        numbers: &Numbers,
         main: &wgpu::BindGroup,
-        bodies: usize,
-        substeps: u32,
-        colors: Range<usize>,
-        size: &Size<'_>,
+        [bodies, substeps, wide]: [u32; 3],
+        (sizes, offset): (&wgpu::Buffer, u64),
     ) {
-        let bodies = bodies.div_ceil(64) as u32;
         pass.set_bind_group(0, main, &[]);
-        pass.set_bind_group(1, &self.color_group, &[0]);
+        numbers.set(pass, 0);
         let each_body = |pass: &mut wgpu::ComputePass<'_>, pipeline| {
             pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(bodies, 1, 1);
+            pass.dispatch_workgroups(bodies.div_ceil(64), 1, 1);
         };
-        let each_color = |pass: &mut wgpu::ComputePass<'_>, pipeline| {
-            pass.set_pipeline(pipeline);
-            for color in colors.clone() {
-                pass.set_bind_group(1, &self.color_group, &[color as u32 * self.stride]);
-                match size {
-                    Size::Rows(counts) => {
-                        pass.dispatch_workgroups(counts[color].div_ceil(64), 1, 1);
-                    }
-                    Size::Indirect(buffer) => {
-                        pass.dispatch_workgroups_indirect(buffer, 12 * color as u64);
-                    }
-                }
+        let each_color = |pass: &mut wgpu::ComputePass<'_>, stage: &ByColor| {
+            if wide > 0 {
+                pass.set_pipeline(&stage.one);
+            }
+            for color in 0..wide {
+                numbers.set(pass, color as usize);
+                pass.dispatch_workgroups_indirect(sizes, offset + 12 * u64::from(color));
+            }
+            if wide < COLORS as u32 {
+                numbers.set(pass, wide as usize);
+                pass.set_pipeline(&stage.rest);
+                pass.dispatch_workgroups(1, 1, 1);
             }
         };
         for _ in 0..substeps {
@@ -315,19 +337,6 @@ impl Solve {
 mod tests {
     use super::*;
     use crate::{Body, Collider, Settings, Shape, Vec3, World};
-
-    fn device() -> (wgpu::Device, wgpu::Queue) {
-        pollster::block_on(async {
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let options = wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            };
-            let adapter = instance.request_adapter(&options).await.unwrap();
-            adapter.request_device(&Default::default()).await.unwrap()
-        })
-    }
 
     fn read<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer) -> Vec<T> {
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -374,8 +383,9 @@ mod tests {
 
     #[test]
     fn the_gpu_solves_a_step_like_the_cpu() {
-        let (device, queue) = device();
-        let solve = Solve::new(&device);
+        let (device, queue) = pollster::block_on(crate::gpu::request_device()).unwrap();
+        let numbers = Numbers::new(&device);
+        let solve = Solve::new(&device, &numbers);
         let mut world = heap();
         let dt = 1.0 / 60.0;
         for step in 0..120 {
@@ -384,9 +394,9 @@ mod tests {
                 continue;
             }
             let (settings, solver) = world.ready_solver(dt);
-            let bodies: Vec<_> = solver.bodies.iter().map(GpuBody::new).collect();
+            let bodies: Vec<_> = solver.bodies.iter().map(SimBody::new).collect();
             let motions: Vec<GpuMotion> = solver.motions.iter().map(GpuMotion::from).collect();
-            let (mut rows, mut starts, mut counts) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut rows, mut starts, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
             for batch in &solver.batches {
                 assert!(!batch.alone);
                 let first = rows.len();
@@ -394,10 +404,17 @@ mod tests {
                     let lanes = solver.members[at].len();
                     rows.extend((0..lanes).map(|lane| solver.blocks[at].row(lane)));
                 }
-                counts.push((rows.len() - first) as u32);
+                sizes.extend([(rows.len() - first).div_ceil(64) as u32, 1, 1]);
                 starts.push([first as u32, (rows.len() - first) as u32]);
             }
+            let order: Vec<u32> = (0..rows.len() as u32).collect();
+            starts.push([starts.len() as u32, 0]);
+            // Some colors get their own dispatch, or all, or none.
+            let colors = starts.len() as u32 - 1;
+            let wide = [0, colors / 2, colors][step / 10 % 3];
             let storage = Usage::STORAGE | Usage::COPY_SRC;
+            let size_buffer = upload(&device, bytemuck::cast_slice(&sizes), Usage::INDIRECT);
+            let order_buffer = upload(&device, bytemuck::cast_slice(&order), storage);
             let uniform = GpuSettings::new(&settings, bodies.len());
             let settings_buffer = upload(&device, bytemuck::bytes_of(&uniform), Usage::UNIFORM);
             let body_buffer = upload(&device, bytemuck::cast_slice(&bodies), storage);
@@ -407,20 +424,20 @@ mod tests {
             let main = group(
                 &device,
                 &solve.layout,
-                &[&settings_buffer, &body_buffer, &motion_buffer, &row_buffer, &color_buffer],
+                &[
+                    (0, &settings_buffer),
+                    (1, &body_buffer),
+                    (2, &motion_buffer),
+                    (3, &row_buffer),
+                    (4, &color_buffer),
+                    (5, &order_buffer),
+                ],
             );
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                let size = Size::Rows(&counts);
-                solve.run(
-                    &mut pass,
-                    &main,
-                    bodies.len(),
-                    settings.substeps,
-                    0..counts.len(),
-                    &size,
-                );
+                let counts = [bodies.len() as u32, settings.substeps, wide];
+                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0));
             }
             queue.submit([encoder.finish()]);
             let found: Vec<GpuMotion> = read(&device, &queue, &motion_buffer);

@@ -1,0 +1,965 @@
+//! A world that stays on the GPU, for many bodies of simple shapes.
+
+use super::{
+    readback::Readback,
+    solve::{
+        COLORS, GpuMotion, GpuSettings, Numbers, Row, SimBody, Solve, group, layout, storage,
+        uniform,
+    },
+};
+use crate::{
+    Body, BodyKind, Collider, Error, Pose, Quat, Settings, Vec3,
+    body::{ColliderState, RigidBody},
+    solver::{Softness, StepSettings},
+};
+use bytemuck::{Pod, Zeroable};
+use parry3d::{bounding_volume::Aabb, mass_properties::MassProperties};
+use std::sync::Arc;
+use wgpu::BufferUsages as Usage;
+
+const DYNAMIC: u32 = 1;
+const LARGE: u32 = 2;
+const CONTINUOUS: u32 = 4;
+const PRESENT: u32 = 8;
+const ROUND: u32 = 16;
+const CENTERED: u32 = 32;
+const CAN_SLEEP: u32 = 64;
+
+const NEIGHBORS: u64 = 48;
+/// Rounds in which all contacts look for a color, before the few that found
+/// none go on by themselves.
+const ROUNDS: usize = 4;
+/// `SPREAD` in world.wgsl.
+const SPREAD: usize = 16;
+/// Bodies this much larger than the middle one are tested against all.
+const MUCH_LARGER: f32 = 4.0;
+
+/// `World` in world.wgsl.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+struct Params {
+    gravity: [f32; 3],
+    dt: f32,
+    cell: f32,
+    cell_mask: u32,
+    bodies: u32,
+    large: u32,
+    pair_capacity: u32,
+    row_capacity: u32,
+    carry: f32,
+    sleep_speed: f32,
+    sleep_spin: f32,
+    step: u32,
+    sleep_delay: f32,
+    padding: u32,
+}
+
+/// `Shape` in world.wgsl.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+struct GpuShape {
+    size: [f32; 3],
+    radius: f32,
+    offset: [f32; 3],
+    kind: u32,
+    turn: [f32; 4],
+    own: [f32; 4],
+    inverse_mass: f32,
+    flags: u32,
+    friction: f32,
+    restitution: f32,
+    inverse_moments: [f32; 3],
+    damping: f32,
+    moments: [f32; 3],
+    spin_damping: f32,
+    gravity_scale: f32,
+    outer: f32,
+    inner: f32,
+    unused: u32,
+    groups: u32,
+    mask: u32,
+    padding: [u32; 2],
+}
+
+/// How a body moves, as it lies in the buffer on the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct State {
+    /// The center of mass.
+    pub center: [f32; 3],
+    /// Seconds since the body last moved faster than the limits for sleep.
+    pub idle: f32,
+    /// A quaternion, with its real part last.
+    pub rotation: [f32; 4],
+    /// The last part is 1 while the body sleeps, and otherwise 0.
+    pub velocity: [f32; 4],
+    /// The last part is for the world itself.
+    pub spin: [f32; 4],
+}
+
+impl State {
+    pub fn is_sleeping(&self) -> bool {
+        self.velocity[3] != 0.0
+    }
+}
+
+/// What the GPU tells about a step.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuStatus {
+    /// Bodies that are near each other.
+    pub pairs: u32,
+    /// Pairs that touch, or are about to.
+    pub contacts: u32,
+    /// Neighbors of a body, pairs and contacts that found no place in this
+    /// step. Bodies can sink into each other when these aren't zero.
+    pub lost_neighbors: u32,
+    pub lost_pairs: u32,
+    pub lost_contacts: u32,
+    pub colors: u32,
+    pub(crate) wide_colors: u32,
+    /// Bodies whose motion was no number any more, and which stayed in place.
+    pub broken: u32,
+    /// Bodies that aren't slow enough to rest.
+    pub moving: u32,
+    /// Fast bodies that were stopped where they hit something.
+    pub stopped: u32,
+    pub(crate) late: u32,
+    pub asleep: u32,
+}
+
+/// How much fits in a [`GpuWorld`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Capacity {
+    pub bodies: u32,
+    /// Pairs of bodies whose boxes overlap, 16 bytes each.
+    pub pairs: u32,
+    /// Pairs that touch, or are about to, 512 bytes each.
+    pub contacts: u32,
+}
+
+impl Capacity {
+    /// Enough for this many bodies in a heap.
+    pub fn bodies(bodies: u32) -> Self {
+        let times = |each: u32| bodies.saturating_mul(each).saturating_add(1024);
+        Self { bodies, pairs: times(20), contacts: times(7) }
+    }
+}
+
+/// Names a body of a [`GpuWorld`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GpuBody {
+    /// Where the body is in the buffer of states.
+    pub index: u32,
+    generation: u32,
+}
+
+/// A stage and the bindings that it uses.
+struct Stage {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    bindings: &'static [u32],
+}
+
+/// What all worlds on a device share.
+pub struct Pipelines {
+    numbers: Numbers,
+    solve: Solve,
+    place: Stage,
+    fill_cells: Stage,
+    find_neighbors: Stage,
+    list_pairs: Stage,
+    find_contacts: Stage,
+    keep_colors: Stage,
+    find_movers: Stage,
+    spread_wake: Stage,
+    put_to_sleep: Stage,
+    bid_for_color: Stage,
+    take_color: Stage,
+    list_late: Stage,
+    color_late: Stage,
+    count_colors: Stage,
+    place_colors: Stage,
+    sort_colors: Stage,
+    sweep: Stage,
+    finish: Stage,
+    scan: [wgpu::ComputePipeline; 3],
+    scan_layout: wgpu::BindGroupLayout,
+}
+
+// The bindings of world.wgsl.
+const PARAMS: u32 = 0;
+const SHAPES: u32 = 1;
+const STATES: u32 = 2;
+const CELLS: u32 = 3;
+const MEMBERS: u32 = 4;
+const NEIGHBOR_LISTS: u32 = 5;
+const STARTS: u32 = 6;
+const PAIRS: u32 = 7;
+const ROWS: u32 = 8;
+const OLD_STARTS: u32 = 9;
+const OLD_PAIRS: u32 = 10;
+const OLD_ROWS: u32 = 11;
+const MARKS: u32 = 12;
+const TALLY: u32 = 13;
+const ORDER: u32 = 14;
+const COLOR_RANGES: u32 = 15;
+const SIZES: u32 = 16;
+const BODIES: u32 = 17;
+const MOTIONS: u32 = 18;
+const STATUS: u32 = 19;
+const LARGE_LIST: u32 = 20;
+const SHARES: u32 = 21;
+const COMPANY: u32 = 22;
+
+fn binding(number: u32) -> (u32, wgpu::BindingType) {
+    let kind = match number {
+        PARAMS => uniform(false, size_of::<Params>() as u64),
+        SHAPES | OLD_STARTS | OLD_PAIRS | OLD_ROWS | LARGE_LIST => storage(true),
+        _ => storage(false),
+    };
+    (number, kind)
+}
+
+impl Pipelines {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let numbers = Numbers::new(device);
+        let source = format!(
+            "const COLORS: u32 = {COLORS}u;\n{}{}{}",
+            include_str!("types.wgsl"),
+            include_str!("shapes.wgsl"),
+            include_str!("world.wgsl")
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Fidgets world"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = |module, entry, layouts: &[Option<&wgpu::BindGroupLayout>]| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: layouts,
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let stage = |entry, bindings: &'static [u32]| {
+            let kinds: Vec<_> = bindings.iter().map(|&number| binding(number)).collect();
+            let layout = layout(device, &kinds);
+            let pipeline = pipeline(&module, entry, &[Some(&layout), Some(&numbers.layout)]);
+            Stage { pipeline, layout, bindings }
+        };
+        let scan_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Fidgets sums"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scan.wgsl").into()),
+        });
+        let scan_layout = layout(device, &[(0, storage(false)), (1, storage(false))]);
+        Self {
+            place: stage("place", &[PARAMS, SHAPES, STATES, CELLS, BODIES, MOTIONS]),
+            fill_cells: stage("fill_cells", &[PARAMS, SHAPES, STATES, CELLS, MEMBERS]),
+            find_neighbors: stage(
+                "find_neighbors",
+                &[
+                    PARAMS,
+                    SHAPES,
+                    STATES,
+                    CELLS,
+                    MEMBERS,
+                    NEIGHBOR_LISTS,
+                    STARTS,
+                    STATUS,
+                    LARGE_LIST,
+                ],
+            ),
+            list_pairs: stage(
+                "list_pairs",
+                &[PARAMS, NEIGHBOR_LISTS, STARTS, PAIRS, SIZES, STATUS],
+            ),
+            find_contacts: stage(
+                "find_contacts",
+                &[PARAMS, SHAPES, STATES, PAIRS, ROWS, OLD_STARTS, OLD_PAIRS, OLD_ROWS, STATUS],
+            ),
+            keep_colors: stage("keep_colors", &[SHAPES, PAIRS, MARKS, STATUS, COMPANY]),
+            find_movers: stage("find_movers", &[PARAMS, SHAPES, STATES, COMPANY]),
+            spread_wake: stage("spread_wake", &[SHAPES, PAIRS, STATUS, COMPANY]),
+            put_to_sleep: stage(
+                "put_to_sleep",
+                &[PARAMS, SHAPES, STATES, BODIES, MOTIONS, STATUS, COMPANY],
+            ),
+            bid_for_color: stage("bid_for_color", &[SHAPES, PAIRS, MARKS, STATUS]),
+            take_color: stage("take_color", &[SHAPES, PAIRS, MARKS, STATUS]),
+            list_late: stage("list_late", &[PAIRS, ORDER, STATUS]),
+            color_late: stage("color_late", &[SHAPES, PAIRS, MARKS, ORDER, STATUS]),
+            count_colors: stage("count_colors", &[PAIRS, TALLY, STATUS, BODIES]),
+            place_colors: stage("place_colors", &[TALLY, COLOR_RANGES, SIZES, STATUS]),
+            sort_colors: stage("sort_colors", &[PAIRS, TALLY, ORDER, STATUS, BODIES]),
+            sweep: stage(
+                "sweep",
+                &[PARAMS, SHAPES, STATES, CELLS, MEMBERS, MOTIONS, LARGE_LIST, SHARES],
+            ),
+            finish: stage("finish", &[PARAMS, SHAPES, STATES, MOTIONS, STATUS, SHARES, COMPANY]),
+            scan: ["sum_blocks", "sum_sums", "spread_sums"]
+                .map(|entry| pipeline(&scan_module, entry, &[Some(&scan_layout)])),
+            scan_layout,
+            solve: Solve::new(device, &numbers),
+            numbers,
+        }
+    }
+}
+
+/// The bind groups of a step. Two of them take turns, as the contacts of a
+/// step start from those of the last one.
+struct Groups {
+    place: wgpu::BindGroup,
+    fill_cells: wgpu::BindGroup,
+    find_neighbors: wgpu::BindGroup,
+    list_pairs: wgpu::BindGroup,
+    find_contacts: wgpu::BindGroup,
+    keep_colors: wgpu::BindGroup,
+    find_movers: wgpu::BindGroup,
+    spread_wake: wgpu::BindGroup,
+    put_to_sleep: wgpu::BindGroup,
+    /// For the bids and what they win.
+    colors: wgpu::BindGroup,
+    list_late: wgpu::BindGroup,
+    color_late: wgpu::BindGroup,
+    count_colors: wgpu::BindGroup,
+    place_colors: wgpu::BindGroup,
+    sort_colors: wgpu::BindGroup,
+    solve: wgpu::BindGroup,
+    sweep: wgpu::BindGroup,
+    finish: wgpu::BindGroup,
+    scan_starts: wgpu::BindGroup,
+}
+
+/// What a body is made of, on the CPU.
+struct Entry {
+    generation: u32,
+    /// Where the center of mass is on the body.
+    local_center: Vec3,
+    present: bool,
+}
+
+/// A world of many bodies that is computed on a GPU and stays there.
+///
+/// Every body has one ball, capsule or cuboid. Half-spaces can be scenery.
+/// Joints, meshes and other shapes are for a [`World`](crate::World).
+pub struct GpuWorld {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipelines: Arc<Pipelines>,
+    settings: Settings,
+    capacity: Capacity,
+    entries: Vec<Entry>,
+    shapes: Vec<GpuShape>,
+    free: Vec<u32>,
+    /// Slots that are free after the next step.
+    removed: Vec<u32>,
+    /// Whether the list of large bodies has to be made again.
+    changed: bool,
+    /// Bodies whose shape has to be sent.
+    unsent: Vec<u32>,
+    large: Vec<u32>,
+    cell: f32,
+    cells: u32,
+    last_substep: f32,
+    steps: u64,
+    status: GpuStatus,
+    status_step: u64,
+    status_readback: Readback,
+    params_buffer: wgpu::Buffer,
+    settings_buffer: wgpu::Buffer,
+    shape_buffer: wgpu::Buffer,
+    state_buffer: wgpu::Buffer,
+    large_buffer: wgpu::Buffer,
+    cell_buffer: wgpu::Buffer,
+    start_buffers: [wgpu::Buffer; 2],
+    mark_buffer: wgpu::Buffer,
+    company_buffer: wgpu::Buffer,
+    tally_buffer: wgpu::Buffer,
+    size_buffer: wgpu::Buffer,
+    status_buffer: wgpu::Buffer,
+    groups: [Groups; 2],
+    scan_cells: wgpu::BindGroup,
+}
+
+impl std::fmt::Debug for GpuWorld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuWorld")
+            .field("bodies", &self.entries.len())
+            .field("steps", &self.steps)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuWorld {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Arc<Pipelines>,
+        settings: Settings,
+        capacity: Capacity,
+    ) -> Result<Self, Error> {
+        settings.validate()?;
+        let limits = device.limits();
+        let largest = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let rows = u64::from(capacity.contacts) * size_of::<Row>() as u64;
+        if !(1..=65_535).contains(&capacity.bodies)
+            || capacity.pairs.min(capacity.contacts) == 0
+            || rows > largest
+        {
+            return Err(Error::InvalidInput("a GPU world of this size is not supported"));
+        }
+        let buffer = |size: u64, usage: Usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Fidgets world"),
+                size,
+                usage: usage | Usage::COPY_DST | Usage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let bodies = u64::from(capacity.bodies);
+        let pairs = u64::from(capacity.pairs);
+        let cells = capacity.bodies.next_power_of_two().max(256);
+        let on_gpu = |size: u64| buffer(size, Usage::STORAGE);
+        let params = buffer(size_of::<Params>() as u64, Usage::UNIFORM);
+        let settings_buffer = buffer(size_of::<GpuSettings>() as u64, Usage::UNIFORM);
+        let shape_buffer = on_gpu(bodies * size_of::<GpuShape>() as u64);
+        let state_buffer =
+            buffer(bodies * size_of::<State>() as u64, Usage::STORAGE | Usage::VERTEX);
+        let cell_buffer = on_gpu(u64::from(cells) * 4);
+        let members = on_gpu(bodies * 16);
+        let neighbors = on_gpu(bodies * 4 * NEIGHBORS);
+        let start_buffers = [(); 2].map(|()| on_gpu((bodies + 2) * 4));
+        let pair_buffers = [(); 2].map(|()| on_gpu(pairs * 16));
+        let row_buffers = [(); 2].map(|()| on_gpu(rows));
+        let marks = on_gpu(bodies * 8);
+        let tally = on_gpu(COLORS as u64 * 4);
+        let order = on_gpu(pairs * 4);
+        let colors = on_gpu((COLORS as u64 + 1) * 8);
+        let sizes = buffer((1 + COLORS as u64) * 12, Usage::STORAGE | Usage::INDIRECT);
+        let sims = on_gpu(bodies * size_of::<SimBody>() as u64);
+        let motions = on_gpu(bodies * size_of::<GpuMotion>() as u64);
+        let status_buffer = on_gpu(size_of::<GpuStatus>() as u64);
+        let large_buffer = on_gpu(bodies * 4);
+        let shares = on_gpu(bodies * 4);
+        let company = on_gpu(bodies * 8);
+        let sums = on_gpu(256 * 4);
+        let p = &**pipelines;
+        let groups = [0, 1].map(|now| {
+            let old = 1 - now;
+            let pick = |number: u32| match number {
+                PARAMS => &params,
+                SHAPES => &shape_buffer,
+                STATES => &state_buffer,
+                CELLS => &cell_buffer,
+                MEMBERS => &members,
+                NEIGHBOR_LISTS => &neighbors,
+                STARTS => &start_buffers[now],
+                PAIRS => &pair_buffers[now],
+                ROWS => &row_buffers[now],
+                OLD_STARTS => &start_buffers[old],
+                OLD_PAIRS => &pair_buffers[old],
+                OLD_ROWS => &row_buffers[old],
+                MARKS => &marks,
+                TALLY => &tally,
+                ORDER => &order,
+                COLOR_RANGES => &colors,
+                SIZES => &sizes,
+                BODIES => &sims,
+                MOTIONS => &motions,
+                STATUS => &status_buffer,
+                LARGE_LIST => &large_buffer,
+                SHARES => &shares,
+                _ => &company,
+            };
+            let bind = |stage: &Stage| {
+                let buffers: Vec<_> =
+                    stage.bindings.iter().map(|&number| (number, pick(number))).collect();
+                group(device, &stage.layout, &buffers)
+            };
+            Groups {
+                place: bind(&p.place),
+                fill_cells: bind(&p.fill_cells),
+                find_neighbors: bind(&p.find_neighbors),
+                list_pairs: bind(&p.list_pairs),
+                find_contacts: bind(&p.find_contacts),
+                keep_colors: bind(&p.keep_colors),
+                find_movers: bind(&p.find_movers),
+                spread_wake: bind(&p.spread_wake),
+                put_to_sleep: bind(&p.put_to_sleep),
+                colors: bind(&p.bid_for_color),
+                list_late: bind(&p.list_late),
+                color_late: bind(&p.color_late),
+                count_colors: bind(&p.count_colors),
+                place_colors: bind(&p.place_colors),
+                sort_colors: bind(&p.sort_colors),
+                solve: group(
+                    device,
+                    &p.solve.layout,
+                    &[
+                        (0, &settings_buffer),
+                        (1, &sims),
+                        (2, &motions),
+                        (3, &row_buffers[now]),
+                        (4, &colors),
+                        (5, &order),
+                    ],
+                ),
+                sweep: bind(&p.sweep),
+                finish: bind(&p.finish),
+                scan_starts: group(device, &p.scan_layout, &[(0, &start_buffers[now]), (1, &sums)]),
+            }
+        });
+        Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            pipelines: pipelines.clone(),
+            settings,
+            capacity,
+            entries: Vec::new(),
+            shapes: Vec::new(),
+            free: Vec::new(),
+            removed: Vec::new(),
+            changed: false,
+            unsent: Vec::new(),
+            large: Vec::new(),
+            cell: 1.0,
+            cells,
+            last_substep: 0.0,
+            steps: 0,
+            status: GpuStatus::default(),
+            status_step: 0,
+            status_readback: Readback::default(),
+            scan_cells: group(device, &p.scan_layout, &[(0, &cell_buffer), (1, &sums)]),
+            params_buffer: params,
+            settings_buffer,
+            shape_buffer,
+            state_buffer,
+            large_buffer,
+            cell_buffer,
+            start_buffers,
+            mark_buffer: marks,
+            company_buffer: company,
+            tally_buffer: tally,
+            size_buffer: sizes,
+            status_buffer,
+            groups,
+        })
+    }
+
+    /// Add a body with a shape. Balls, capsules, cuboids and, unless forces
+    /// move the body, half-spaces are supported.
+    pub fn add(&mut self, body: Body, collider: Collider) -> Result<GpuBody, Error> {
+        body.validate()?;
+        collider.validate()?;
+        let unsupported = |what| Err(Error::InvalidInput(what));
+        if collider.sensor || body.lock_movement != [false; 3] || body.lock_turning != [false; 3] {
+            return unsupported("a GPU world has no sensors and no locked axes");
+        }
+        let shape = &collider.shape.0;
+        let mut own = GpuShape::default();
+        // How far the shape is turned from one along Y.
+        let mut part = Pose::IDENTITY;
+        if let Some(ball) = shape.as_ball() {
+            own.radius = ball.radius;
+        } else if let Some(capsule) = shape.as_capsule() {
+            (own.kind, own.radius) = (1, capsule.radius);
+            own.size[1] = capsule.half_height();
+            part = capsule.canonical_transform();
+        } else if let Some(cuboid) = shape.as_cuboid() {
+            (own.kind, own.size) = (2, cuboid.half_extents.to_array());
+        } else if let Some(half_space) = shape.as_halfspace() {
+            if body.kind == BodyKind::Dynamic {
+                return unsupported("a half-space can't move by forces");
+            }
+            (own.kind, own.size) = (3, half_space.normal.to_array());
+        } else {
+            return unsupported("a GPU world takes balls, capsules, cuboids and half-spaces");
+        }
+        let mut state = RigidBody::new(body);
+        let attached = ColliderState {
+            pose: state.desc.pose * collider.pose,
+            bounds: Aabb::new_invalid(),
+            body: 0,
+            contacts: Vec::new(),
+            desc: collider,
+        };
+        state.weigh(std::iter::once(&attached));
+        let (desc, collider) = (&state.desc, &attached.desc);
+        let place = collider.pose * part;
+        let offset = place.translation - state.local_center;
+        let mass = MassProperties::with_inertia_matrix(Vec3::ZERO, 1.0, state.inertia);
+        let moments = mass.principal_inertia();
+        let mean = moments.element_sum() / 3.0;
+        let round = (moments - mean).abs().max_element() <= 1.0e-4 * mean;
+        let dynamic = state.is_dynamic();
+        let mut flags = PRESENT;
+        for (flag, set) in [
+            (DYNAMIC, dynamic),
+            (CONTINUOUS, desc.continuous),
+            (ROUND, round),
+            (CAN_SLEEP, desc.can_sleep),
+            (CENTERED, offset.length() <= 1.0e-4 * state.inner_radius),
+        ] {
+            flags |= if set { flag } else { 0 };
+        }
+        own = GpuShape {
+            offset: offset.to_array(),
+            turn: place.rotation.to_array(),
+            own: mass.principal_inertia_local_frame.to_array(),
+            inverse_mass: state.inverse_mass,
+            flags,
+            friction: collider.friction,
+            restitution: collider.restitution,
+            inverse_moments: moments.to_array().map(|m| if m > 0.0 { m.recip() } else { 0.0 }),
+            damping: desc.damping,
+            moments: moments.to_array(),
+            spin_damping: desc.spin_damping,
+            gravity_scale: desc.gravity_scale,
+            outer: if own.kind == 3 { 1.0e6 } else { state.outer_radius },
+            inner: state.inner_radius.min(1.0e6),
+            groups: collider.filter.groups,
+            mask: collider.filter.mask,
+            ..own
+        };
+        let fixed = desc.kind == BodyKind::Fixed;
+        let start = State {
+            center: state.center().to_array(),
+            idle: 0.0,
+            rotation: desc.pose.rotation.normalize().to_array(),
+            velocity: if fixed { [0.0; 4] } else { desc.velocity.extend(0.0).to_array() },
+            spin: if fixed { [0.0; 4] } else { desc.spin.extend(0.0).to_array() },
+        };
+        let entry = Entry { generation: 0, local_center: state.local_center, present: true };
+        let index = if let Some(index) = self.free.pop() {
+            let old = &mut self.entries[index as usize];
+            *old = Entry { generation: old.generation + 1, ..entry };
+            self.shapes[index as usize] = own;
+            index
+        } else if self.entries.len() < self.capacity.bodies as usize {
+            self.entries.push(entry);
+            self.shapes.push(own);
+            self.entries.len() as u32 - 1
+        } else {
+            return unsupported("the GPU world is full");
+        };
+        self.unsent.push(index);
+        self.changed = true;
+        self.write_state(index, 0, bytemuck::bytes_of(&start));
+        Ok(GpuBody { index, generation: self.entries[index as usize].generation })
+    }
+
+    pub fn remove(&mut self, body: GpuBody) -> Result<(), Error> {
+        let index = self.check(body)?;
+        self.entries[index as usize].present = false;
+        self.shapes[index as usize].flags = 0;
+        self.unsent.push(index);
+        self.removed.push(index);
+        self.changed = true;
+        Ok(())
+    }
+
+    fn check(&self, body: GpuBody) -> Result<u32, Error> {
+        self.entries
+            .get(body.index as usize)
+            .filter(|entry| entry.present && entry.generation == body.generation)
+            .map(|_| body.index)
+            .ok_or(Error::Stale)
+    }
+
+    fn write_state(&self, index: u32, offset: usize, bytes: &[u8]) {
+        let at = index as usize * size_of::<State>() + offset;
+        self.queue.write_buffer(&self.state_buffer, at as u64, bytes);
+    }
+
+    /// Set how fast a body moves and turns. Kinematic bodies keep to it.
+    pub fn set_velocity(&mut self, body: GpuBody, velocity: Vec3, spin: Vec3) -> Result<(), Error> {
+        let index = self.check(body)?;
+        if !velocity.is_finite() || !spin.is_finite() {
+            return Err(Error::InvalidInput("a velocity is not finite"));
+        }
+        let both = [velocity.extend(0.0).to_array(), spin.extend(0.0).to_array()];
+        self.write_state(index, std::mem::offset_of!(State, velocity), bytemuck::bytes_of(&both));
+        Ok(())
+    }
+
+    /// Put a body somewhere else, without touching what is in between.
+    pub fn set_pose(&mut self, body: GpuBody, pose: Pose) -> Result<(), Error> {
+        let index = self.check(body)?;
+        if !pose.is_finite() {
+            return Err(Error::InvalidInput("a pose is not finite"));
+        }
+        let center = pose * self.entries[index as usize].local_center;
+        let place = [center.extend(0.0).to_array(), pose.rotation.normalize().to_array()];
+        self.write_state(index, 0, bytemuck::bytes_of(&place));
+        Ok(())
+    }
+
+    /// Sort the bodies into small and large ones, and send what is new.
+    fn send(&mut self) {
+        if !self.changed {
+            return;
+        }
+        self.changed = false;
+        let small = |shape: &GpuShape| shape.flags & PRESENT != 0 && shape.kind != 3;
+        let mut sizes: Vec<f32> = self
+            .shapes
+            .iter()
+            .filter(|shape| small(shape) && shape.flags & DYNAMIC != 0)
+            .map(|shape| shape.outer)
+            .collect();
+        sizes.sort_by(f32::total_cmp);
+        let middle = sizes.get(sizes.len() / 2).copied().unwrap_or(0.5);
+        let limit = MUCH_LARGER * middle;
+        let largest = sizes.iter().copied().filter(|&size| size <= limit).fold(0.0, f32::max);
+        let thickest = self
+            .shapes
+            .iter()
+            .filter(|shape| small(shape) && shape.outer <= largest)
+            .map(|shape| shape.inner)
+            .fold(0.0, f32::max);
+        // Two bodies that may touch are in the same or in adjacent cells.
+        let reach = 0.02 + 0.25 * thickest;
+        self.cell = 2.0 * (largest.max(1.0e-3) + reach);
+        self.large.clear();
+        for (index, shape) in self.shapes.iter_mut().enumerate() {
+            let large = shape.flags & PRESENT != 0 && (shape.kind == 3 || shape.outer > largest);
+            if large {
+                self.large.push(index as u32);
+            }
+            let flags = if large { shape.flags | LARGE } else { shape.flags & !LARGE };
+            if flags != shape.flags {
+                shape.flags = flags;
+                self.unsent.push(index as u32);
+            }
+        }
+        self.queue.write_buffer(&self.large_buffer, 0, bytemuck::cast_slice(&self.large));
+        self.unsent.sort_unstable();
+        self.unsent.dedup();
+        // Runs of neighbors go at once.
+        for run in self.unsent.chunk_by(|a, b| b - a <= 8) {
+            let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+            let bytes = bytemuck::cast_slice(&self.shapes[first..=last]);
+            let at = (first * size_of::<GpuShape>()) as u64;
+            self.queue.write_buffer(&self.shape_buffer, at, bytes);
+        }
+        self.unsent.clear();
+    }
+
+    /// Move the world on by `dt` seconds. Returns once the work is submitted.
+    pub fn step(&mut self, dt: f32) -> Result<(), Error> {
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Fidgets step"),
+        });
+        self.encode(&mut encoder, dt)?;
+        self.queue.submit([encoder.finish()]);
+        self.submitted();
+        Ok(())
+    }
+
+    /// Write the commands of a step, for an encoder of yours. Submit them
+    /// before the next step, and then call [`submitted`](Self::submitted).
+    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, dt: f32) -> Result<(), Error> {
+        if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
+            return Err(Error::InvalidInput("a step takes up to a second"));
+        }
+        self.receive();
+        self.send();
+        let bodies = self.shapes.len() as u32;
+        let substeps = self.settings.substeps;
+        let substep = dt / substeps as f32;
+        let frequency = (0.125 / substep).min(60.0);
+        let settings = StepSettings {
+            substep,
+            substeps,
+            contact: Softness::new(frequency, 10.0, substep),
+            fixed_contact: Softness::new(2.0 * frequency, 10.0, substep),
+            joint: Softness::new(2.0 * frequency, 2.0, substep),
+            push_speed: self.settings.push_speed,
+            bounce_speed: self.settings.bounce_speed,
+            carry: if self.last_substep > 0.0 { substep / self.last_substep } else { 1.0 },
+        };
+        let sleep = self.settings.sleep.unwrap_or_default();
+        let params = Params {
+            gravity: self.settings.gravity.to_array(),
+            dt,
+            cell: self.cell,
+            cell_mask: self.cells - 1,
+            bodies,
+            large: self.large.len() as u32,
+            pair_capacity: self.capacity.pairs,
+            row_capacity: self.capacity.contacts,
+            carry: settings.carry,
+            sleep_speed: sleep.speed,
+            sleep_spin: sleep.spin,
+            step: self.steps as u32,
+            sleep_delay: self.settings.sleep.map_or(1.0e30, |sleep| sleep.delay),
+            padding: 0,
+        };
+        self.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+        let solver = GpuSettings::new(&settings, bodies as usize);
+        self.queue.write_buffer(&self.settings_buffer, 0, bytemuck::bytes_of(&solver));
+        let now = (self.steps % 2) as usize;
+        for buffer in [
+            &self.cell_buffer,
+            &self.mark_buffer,
+            &self.company_buffer,
+            &self.tally_buffer,
+            &self.status_buffer,
+        ] {
+            encoder.clear_buffer(buffer, 0, None);
+        }
+        // Bodies that were added since have no pairs in the last step.
+        let known = 4 * u64::from(bodies + 1);
+        encoder.clear_buffer(&self.start_buffers[now], known, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Fidgets step"),
+                timestamp_writes: None,
+            });
+            self.dispatch(&mut pass, &self.groups[now], bodies);
+        }
+        let size = size_of::<GpuStatus>() as u64;
+        self.steps += 1;
+        self.status_readback.copy(&self.device, encoder, &self.status_buffer, size, self.steps);
+        self.last_substep = substep;
+        self.free.append(&mut self.removed);
+        Ok(())
+    }
+
+    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, groups: &Groups, bodies: u32) {
+        let p = &*self.pipelines;
+        p.numbers.set(pass, 0);
+        let run = |pass: &mut wgpu::ComputePass<'_>, stage: &Stage, group: &wgpu::BindGroup| {
+            pass.set_pipeline(&stage.pipeline);
+            pass.set_bind_group(0, group, &[]);
+        };
+        let each = |pass: &mut wgpu::ComputePass<'_>, stage, group, count: u32| {
+            run(pass, stage, group);
+            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        };
+        let each_pair = |pass: &mut wgpu::ComputePass<'_>, stage, group| {
+            run(pass, stage, group);
+            pass.dispatch_workgroups_indirect(&self.size_buffer, 0);
+        };
+        let scan = |pass: &mut wgpu::ComputePass<'_>, group: &wgpu::BindGroup, count: u32| {
+            for (at, pipeline) in p.scan.iter().enumerate() {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(if at == 1 { 1 } else { count.div_ceil(256) }, 1, 1);
+            }
+            p.numbers.set(pass, 0);
+        };
+        each(pass, &p.place, &groups.place, bodies);
+        scan(pass, &self.scan_cells, self.cells);
+        each(pass, &p.fill_cells, &groups.fill_cells, bodies);
+        each(pass, &p.find_neighbors, &groups.find_neighbors, bodies + 1);
+        scan(pass, &groups.scan_starts, bodies + 1);
+        each(pass, &p.list_pairs, &groups.list_pairs, bodies + 1);
+        each_pair(pass, &p.find_contacts, &groups.find_contacts);
+        each_pair(pass, &p.keep_colors, &groups.keep_colors);
+        each(pass, &p.find_movers, &groups.find_movers, bodies);
+        for round in 0..SPREAD {
+            p.numbers.set(pass, round);
+            each_pair(pass, &p.spread_wake, &groups.spread_wake);
+        }
+        each(pass, &p.put_to_sleep, &groups.put_to_sleep, bodies);
+        for round in 0..ROUNDS {
+            p.numbers.set(pass, round);
+            each_pair(pass, &p.bid_for_color, &groups.colors);
+            each_pair(pass, &p.take_color, &groups.colors);
+        }
+        p.numbers.set(pass, ROUNDS);
+        each_pair(pass, &p.list_late, &groups.list_late);
+        run(pass, &p.color_late, &groups.color_late);
+        pass.dispatch_workgroups(1, 1, 1);
+        each_pair(pass, &p.count_colors, &groups.count_colors);
+        run(pass, &p.place_colors, &groups.place_colors);
+        pass.dispatch_workgroups(1, 1, 1);
+        each_pair(pass, &p.sort_colors, &groups.sort_colors);
+        // A guess until the first status arrives.
+        let wide = if self.status_step == 0 { 8 } else { self.status.wide_colors };
+        let counts = [bodies, self.settings.substeps, wide];
+        p.solve.run(pass, &p.numbers, &groups.solve, counts, (&self.size_buffer, 12));
+        each(pass, &p.sweep, &groups.sweep, bodies);
+        each(pass, &p.finish, &groups.finish, bodies);
+    }
+
+    /// Tell that the commands of the last step were submitted.
+    pub fn submitted(&mut self) {
+        self.status_readback.request();
+    }
+
+    fn receive(&mut self) {
+        // An error here shows up in the next use of the device as well.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let (status, step) = (&mut self.status, &mut self.status_step);
+        self.status_readback.receive(|from, bytes| {
+            *status = bytemuck::pod_read_unaligned(&bytes[..size_of::<GpuStatus>()]);
+            *step = from;
+        });
+    }
+
+    /// The newest status that arrived, and the step that it is about. It is
+    /// some steps old.
+    pub fn status(&self) -> (&GpuStatus, u64) {
+        (&self.status, self.status_step)
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The [`State`] of every body by its index, to draw them without going
+    /// through the CPU.
+    pub fn state_buffer(&self) -> &wgpu::Buffer {
+        &self.state_buffer
+    }
+
+    /// Where the center of mass is on a body.
+    pub fn local_center(&self, body: GpuBody) -> Result<Vec3, Error> {
+        Ok(self.entries[self.check(body)? as usize].local_center)
+    }
+
+    /// The pose of a body with this state.
+    pub fn pose(&self, body: GpuBody, state: &State) -> Result<Pose, Error> {
+        let rotation = Quat::from_array(state.rotation);
+        let center = Vec3::from_array(state.center);
+        Ok(Pose::from_parts(center - rotation * self.local_center(body)?, rotation))
+    }
+
+    /// Wait for the GPU and read all states. Stalls a game; meant for tests
+    /// and saving.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_states(&mut self) -> Vec<State> {
+        let size = (self.shapes.len() * size_of::<State>()) as u64;
+        if size == 0 {
+            return Vec::new();
+        }
+        let mut readback = Readback::default();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        readback.copy(&self.device, &mut encoder, &self.state_buffer, size, 0);
+        self.queue.submit([encoder.finish()]);
+        readback.request();
+        let mut states = Vec::new();
+        // The answer can also come through another thread that polls.
+        while states.is_empty() && self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok() {
+            readback.receive(|_, bytes| states = bytemuck::pod_collect_to_vec(bytes));
+            std::thread::yield_now();
+        }
+        self.receive();
+        states
+    }
+}

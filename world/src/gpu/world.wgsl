@@ -1,0 +1,777 @@
+// The stages of a step around the solver: which bodies are near each other,
+// where they touch, which contacts can be solved side by side, and how far
+// fast bodies get.
+
+struct World {
+    gravity: vec3<f32>,
+    dt: f32,
+    // Edge length of the cells that hold the small bodies.
+    cell: f32,
+    // The number of cells is a power of two. This is one less.
+    cell_mask: u32,
+    bodies: u32,
+    // How many bodies are tested against all others.
+    large: u32,
+    pair_capacity: u32,
+    row_capacity: u32,
+    // Share of the last step's impulses to start with.
+    carry: f32,
+    sleep_speed: f32,
+    sleep_spin: f32,
+    step: u32,
+    // Seconds until a slow body sleeps.
+    sleep_delay: f32,
+    padding: u32,
+}
+
+const DYNAMIC: u32 = 1u;
+const LARGE: u32 = 2u;
+const CONTINUOUS: u32 = 4u;
+const PRESENT: u32 = 8u;
+// Resists all turns the same.
+const ROUND: u32 = 16u;
+// Its shape is in the center of its mass.
+const CENTERED: u32 = 32u;
+const CAN_SLEEP: u32 = 64u;
+
+struct Shape {
+    size: vec3<f32>,
+    radius: f32,
+    // The shape, seen from the center of mass.
+    offset: vec3<f32>,
+    kind: u32,
+    turn: vec4<f32>,
+    // The axes of its inertia.
+    own: vec4<f32>,
+    inverse_mass: f32,
+    flags: u32,
+    friction: f32,
+    restitution: f32,
+    inverse_moments: vec3<f32>,
+    damping: f32,
+    moments: vec3<f32>,
+    spin_damping: f32,
+    gravity_scale: f32,
+    // Radius around the center of mass that holds the shape.
+    outer: f32,
+    // How thin it is.
+    inner: f32,
+    unused: u32,
+    groups: u32,
+    mask: u32,
+    padding: vec2<u32>,
+}
+
+struct State {
+    center: vec3<f32>,
+    // Seconds since it last moved.
+    idle: f32,
+    rotation: vec4<f32>,
+    // The last part is 1 while the body sleeps.
+    velocity: vec4<f32>,
+    // The last part is how many contacts it had in the last step.
+    spin: vec4<f32>,
+}
+
+// `row` is NONE for bodies that are near each other without a contact.
+struct Pair { a: u32, b: u32, color: u32, row: u32, }
+struct Color { first: u32, count: u32, }
+
+struct Status {
+    pairs: atomic<u32>,
+    // As many as were found, even if there is no room for some.
+    contacts: atomic<u32>,
+    // Neighbors, pairs and contacts that found no place.
+    lost_neighbors: atomic<u32>,
+    lost_pairs: atomic<u32>,
+    lost_contacts: atomic<u32>,
+    colors: atomic<u32>,
+    // Colors with more rows than a workgroup takes at once.
+    wide_colors: atomic<u32>,
+    broken: atomic<u32>,
+    // Bodies that moved lately.
+    restless: atomic<u32>,
+    stopped: atomic<u32>,
+    // Contacts that get their color late.
+    late: atomic<u32>,
+    asleep: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> world: World;
+@group(0) @binding(1) var<storage, read> shapes: array<Shape>;
+@group(0) @binding(2) var<storage, read_write> states: array<State>;
+// First how many bodies are in each cell, then where the cells end in
+// `members`.
+@group(0) @binding(3) var<storage, read_write> cells: array<atomic<u32>>;
+// The center of each small body, and its index.
+@group(0) @binding(4) var<storage, read_write> members: array<vec4<f32>>;
+// Neighbors of each body, at a fixed distance.
+@group(0) @binding(5) var<storage, read_write> neighbors: array<u32>;
+// First how many neighbors each body has, then where its pairs start.
+@group(0) @binding(6) var<storage, read_write> starts: array<u32>;
+@group(0) @binding(7) var<storage, read_write> pairs: array<Pair>;
+@group(0) @binding(8) var<storage, read_write> rows: array<Row>;
+@group(0) @binding(9) var<storage, read> old_starts: array<u32>;
+@group(0) @binding(10) var<storage, read> old_pairs: array<Pair>;
+@group(0) @binding(11) var<storage, read> old_rows: array<Row>;
+// For each body the colors in use, then the best bid.
+@group(0) @binding(12) var<storage, read_write> marks: array<atomic<u32>>;
+// How many rows each color has, then where the next one goes.
+@group(0) @binding(13) var<storage, read_write> tally: array<atomic<u32>, COLORS>;
+@group(0) @binding(14) var<storage, read_write> order: array<u32>;
+@group(0) @binding(15) var<storage, read_write> colors: array<Color, COLORS + 1u>;
+// Workgroups for the pairs, for late rounds, and for each color.
+@group(0) @binding(16) var<storage, read_write> sizes: array<array<u32, 3>>;
+@group(0) @binding(17) var<storage, read_write> bodies: array<SimBody>;
+@group(0) @binding(18) var<storage, read_write> motions: array<Motion>;
+@group(0) @binding(19) var<storage, read_write> status: Status;
+@group(0) @binding(20) var<storage, read> large: array<u32>;
+// The share of the step that each body makes.
+@group(0) @binding(21) var<storage, read_write> shares: array<f32>;
+// How many contacts each body has, and then how near it is to one that moves.
+@group(0) @binding(22) var<storage, read_write> company: array<atomic<u32>>;
+@group(1) @binding(0) var<uniform> pass_number: vec4<u32>;
+
+const NEIGHBORS: u32 = 48u;
+const NO_COLOR: u32 = 255u;
+const NONE: u32 = 0xffffffffu;
+const REACH: f32 = 0.02;
+const SLOP: f32 = 0.005;
+
+fn has(id: u32, flag: u32) -> bool { return (shapes[id].flags & flag) != 0u; }
+fn sleeps(state: State) -> bool { return state.velocity.w != 0.0 && state.idle >= world.sleep_delay; }
+
+// Whether a body is where it was in the last step.
+fn rests(id: u32, state: State) -> bool {
+    if (has(id, DYNAMIC)) { return sleeps(state); }
+    return state.idle >= world.sleep_delay && !moves(state);
+}
+
+fn moves(state: State) -> bool {
+    return length(state.velocity.xyz) > world.sleep_speed || length(state.spin.xyz) > world.sleep_spin;
+}
+
+fn solid_at(id: u32, center: vec3<f32>, rotation: vec4<f32>) -> Solid {
+    let shape = shapes[id];
+    return Solid(shape.kind, center + rotate(rotation, shape.offset),
+        matrix(times(rotation, shape.turn)), shape.size, shape.radius);
+}
+
+fn solid(id: u32) -> Solid { return solid_at(id, states[id].center, states[id].rotation); }
+
+struct Bounds { center: vec3<f32>, half: vec3<f32>, }
+
+fn bounds(id: u32) -> Bounds {
+    let s = solid(id);
+    if (s.kind == HALF_SPACE) { return Bounds(s.center, vec3<f32>(1.0e30)); }
+    let m = s.axes;
+    var half = vec3<f32>(s.radius);
+    if (s.kind == CUBOID) {
+        half += abs(m[0]) * s.size.x + abs(m[1]) * s.size.y + abs(m[2]) * s.size.z;
+    } else if (s.kind == CAPSULE) {
+        half += abs(m[1]) * s.size.y;
+    }
+    return Bounds(s.center, half);
+}
+
+fn cell_of(place: vec3<f32>) -> vec3<i32> { return vec3<i32>(floor(place / world.cell)); }
+
+fn bucket(cell: vec3<i32>) -> u32 {
+    let p = bitcast<vec3<u32>>(cell);
+    var h = p.x * 0x8da6b343u ^ p.y * 0xd8163841u ^ p.z * 0xcb1ab31fu;
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 13u;
+    return h & world.cell_mask;
+}
+
+// Get the bodies ready and count them by cell.
+@compute @workgroup_size(64)
+fn place(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies) { return; }
+    let shape = shapes[i];
+    let state = states[i];
+    let dynamic = shape.flags & DYNAMIC;
+    var body: SimBody;
+    body.axes = times(state.rotation, shape.own);
+    body.inverse_mass = vec3<f32>(shape.inverse_mass);
+    body.dynamic = dynamic;
+    body.inverse_moments = shape.inverse_moments;
+    body.damping = shape.damping;
+    body.moments = shape.moments;
+    body.spin_damping = shape.spin_damping;
+    body.acceleration = shape.gravity_scale * world.gravity;
+    body.round = shape.flags & ROUND;
+    bodies[i] = body;
+    motions[i] = Motion(vec4<f32>(state.velocity.xyz, 0.0), vec4<f32>(state.spin.xyz, 0.0),
+        vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    if ((shape.flags & (PRESENT | LARGE)) == PRESENT) {
+        atomicAdd(&cells[bucket(cell_of(state.center))], 1u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn fill_cells(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || (shapes[i].flags & (PRESENT | LARGE)) != PRESENT) { return; }
+    let center = states[i].center;
+    members[atomicAdd(&cells[bucket(cell_of(center))], 1u)] = vec4<f32>(center, bitcast<f32>(i));
+}
+
+fn cell_start(bucket: u32) -> u32 {
+    if (bucket == 0u) { return 0u; }
+    return atomicLoad(&cells[bucket - 1u]);
+}
+
+fn may_touch(i: u32, j: u32) -> bool {
+    let a = shapes[i];
+    let b = shapes[j];
+    return (b.flags & PRESENT) != 0u && (a.groups & b.mask) != 0u && (b.groups & a.mask) != 0u;
+}
+
+// Whether this body, and not the other one, lists the pair.
+fn lists(i: u32, j: u32) -> bool {
+    if (!has(j, DYNAMIC)) { return true; }
+    if (has(i, LARGE) != has(j, LARGE)) { return has(j, LARGE); }
+    return i < j;
+}
+
+// In order, whatever order the cells have.
+fn insert(i: u32, count: ptr<function, u32>, j: u32) {
+    if (*count >= NEIGHBORS) {
+        atomicAdd(&status.lost_neighbors, 1u);
+        return;
+    }
+    let base = i * NEIGHBORS;
+    var at = *count;
+    while (at > 0u && neighbors[base + at - 1u] > j) {
+        neighbors[base + at] = neighbors[base + at - 1u];
+        at -= 1u;
+    }
+    neighbors[base + at] = j;
+    *count += 1u;
+}
+
+fn size_if_dynamic(id: u32) -> f32 {
+    let shape = shapes[id];
+    return select(1.0e3, shape.inner, (shape.flags & DYNAMIC) != 0u && shape.inner > 0.0);
+}
+
+// How much closer two bodies can come within the step, and how far apart
+// their contacts may start.
+fn reach_of(i: u32, j: u32) -> vec2<f32> {
+    let a = states[i];
+    let b = states[j];
+    let size = min(size_if_dynamic(i), size_if_dynamic(j));
+    let closing = world.dt * (distance(a.velocity.xyz, b.velocity.xyz) +
+        length(a.spin.xyz) * shapes[i].outer + length(b.spin.xyz) * shapes[j].outer);
+    return vec2<f32>(closing, min(REACH, 0.5 * size) + min(closing, 0.25 * size));
+}
+
+fn boxes_meet(a: Bounds, b: Bounds, reach: f32) -> bool {
+    return all(abs(b.center - a.center) <= a.half + b.half + reach);
+}
+
+@compute @workgroup_size(64)
+fn find_neighbors(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i > world.bodies) { return; }
+    if (i == world.bodies) {
+        starts[i] = 0u;
+        return;
+    }
+    var count = 0u;
+    if ((shapes[i].flags & (PRESENT | DYNAMIC)) == (PRESENT | DYNAMIC)) {
+        let own = bounds(i);
+        for (var at = 0u; at < world.large; at += 1u) {
+            let j = large[at];
+            if (j == i || !lists(i, j) || !may_touch(i, j)) { continue; }
+            if (shapes[j].kind == HALF_SPACE) {
+                let s = solid(j);
+                let up = s.axes * s.size;
+                if (dot(own.center - s.center, up) - dot(own.half, abs(up)) > reach_of(i, j).y) { continue; }
+            } else {
+                if (!boxes_meet(own, bounds(j), reach_of(i, j).y)) { continue; }
+            }
+            insert(i, &count, j);
+        }
+        if (!has(i, LARGE)) {
+            let center = states[i].center;
+            let home = cell_of(center);
+            // No other small body reaches farther than half a cell.
+            let near = shapes[i].outer + 0.5 * world.cell;
+            for (var at = 0; at < 27; at += 1) {
+                let cell = home + vec3<i32>(at % 3, at / 3 % 3, at / 9) - 1;
+                let bin = bucket(cell);
+                for (var k = cell_start(bin); k < atomicLoad(&cells[bin]); k += 1u) {
+                    let member = members[k];
+                    let off = member.xyz - center;
+                    if (dot(off, off) > near * near) { continue; }
+                    let j = bitcast<u32>(member.w);
+                    // Other cells can share the bucket.
+                    if (j == i || !lists(i, j) || any(cell_of(member.xyz) != cell)) { continue; }
+                    if (!may_touch(i, j) || !boxes_meet(own, bounds(j), reach_of(i, j).y)) { continue; }
+                    insert(i, &count, j);
+                }
+            }
+        }
+    }
+    starts[i] = count;
+}
+
+@compute @workgroup_size(64)
+fn list_pairs(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i > world.bodies) { return; }
+    let start = starts[i];
+    if (i == world.bodies) {
+        let count = min(start, world.pair_capacity);
+        atomicStore(&status.pairs, count);
+        atomicStore(&status.lost_pairs, start - count);
+        sizes[0] = array<u32, 3>((count + 63u) / 64u, 1u, 1u);
+        return;
+    }
+    let end = min(starts[i + 1u], world.pair_capacity);
+    for (var at = start; at < end; at += 1u) {
+        pairs[at] = Pair(i, neighbors[i * NEIGHBORS + at - start], NO_COLOR, NONE);
+    }
+}
+
+// The axis about which a body rolls without moving its contacts, and whether
+// they turn along with it at all.
+fn rolls(id: u32, s: Solid) -> vec4<f32> {
+    if (!is_round(s) || !has(id, CENTERED)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    if (s.kind == BALL) { return vec4<f32>(0.0); }
+    return vec4<f32>(s.axes[1], 1.0);
+}
+
+@compute @workgroup_size(64)
+fn find_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = id.x;
+    if (p >= pair_count()) { return; }
+    let pair = pairs[p];
+    let one = states[pair.a];
+    let two = states[pair.b];
+    var old_pair = Pair(0u, 0u, NO_COLOR, NONE);
+    for (var at = old_starts[pair.a]; at < min(old_starts[pair.a + 1u], world.pair_capacity); at += 1u) {
+        if (old_pairs[at].b == pair.b) { old_pair = old_pairs[at]; }
+    }
+    var color = old_pair.color;
+    // Those in late colors look for an earlier one now and then.
+    if (color > 7u && ((p ^ world.step) & 7u) == 0u) { color = NO_COLOR; }
+    if (old_pair.row != NONE && rests(pair.a, one) && rests(pair.b, two)) {
+        // Nothing changes, but the impulses are needed when they wake up.
+        let row = atomicAdd(&status.contacts, 1u);
+        if (row >= world.row_capacity) {
+            atomicAdd(&status.lost_contacts, 1u);
+            return;
+        }
+        rows[row] = old_rows[old_pair.row];
+        for (var at = 0u; at < 4u; at += 1u) {
+            rows[row].points[at].approach = 0.0;
+            rows[row].points[at].total = 0.0;
+        }
+        pairs[p].row = row;
+        pairs[p].color = color;
+        return;
+    }
+    let first = solid(pair.a);
+    let second = solid(pair.b);
+    let size = min(size_if_dynamic(pair.a), size_if_dynamic(pair.b));
+    let reach = reach_of(pair.a, pair.b);
+    var m = touch(first, second, reach.y, reach.x);
+    if (m.count == 0u) { return; }
+    let kept = keep(&m, 2.0 * min(SLOP, 0.1 * size));
+    let place_in_rows = atomicAdd(&status.contacts, 1u);
+    if (place_in_rows >= world.row_capacity) {
+        atomicAdd(&status.lost_contacts, 1u);
+        return;
+    }
+
+    var row: Row;
+    row.a = pair.a;
+    row.b = pair.b;
+    row.count = kept.count;
+    row.normal = m.normal;
+    row.friction = sqrt(shapes[pair.a].friction * shapes[pair.b].friction);
+    row.restitution = max(shapes[pair.a].restitution, shapes[pair.b].restitution);
+    let roll_a = rolls(pair.a, first);
+    let roll_b = rolls(pair.b, second);
+    row.around_a = roll_a.xyz;
+    row.around_b = roll_b.xyz;
+    row.turns = u32(roll_a.w != 0.0) | (u32(roll_b.w != 0.0) << 1u);
+    row.both = shapes[pair.a].flags & shapes[pair.b].flags & DYNAMIC;
+    for (var at = 0u; at < kept.count; at += 1u) {
+        let place = m.places[kept.points[at]];
+        let arm_a = place - one.center;
+        let arm_b = place - two.center;
+        let speed = two.velocity.xyz + cross(two.spin.xyz, arm_b) - one.velocity.xyz - cross(one.spin.xyz, arm_a);
+        row.points[at] = Point(arm_a, m.gaps[kept.points[at]], arm_b, dot(speed, m.normal), vec2<f32>(0.0), 0.0, 0.0);
+    }
+
+    // Take over what the same pair had in the last step.
+    if (old_pair.row != NONE) {
+        let old = old_rows[old_pair.row];
+        // The points turned along with a body, but not with one that rolls.
+        var turn = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        if (!is_round(first)) { turn = turn_by(world.dt * one.spin.xyz); }
+        let frame = slides(row.normal);
+        let old_frame = slides(old.normal);
+        let near = 0.2 * size;
+        var taken = 0u;
+        for (var k = 0u; k < row.count; k += 1u) {
+            var best = near * near;
+            var found = 4u;
+            for (var other = 0u; other < old.count; other += 1u) {
+                let off = rotate(turn, old.points[other].arm_a) - row.points[k].arm_a;
+                if ((taken & (1u << other)) == 0u && dot(off, off) < best) {
+                    best = dot(off, off);
+                    found = other;
+                }
+            }
+            if (found == 4u) { continue; }
+            taken |= 1u << found;
+            row.points[k].push = world.carry * old.points[found].push;
+            row.points[k].drag = world.carry * ((old_frame * old.points[found].drag) * frame);
+        }
+    }
+    rows[place_in_rows] = row;
+    pairs[p].row = place_in_rows;
+    pairs[p].color = color;
+}
+
+// No two contacts of a color may share a body that moves.
+
+fn pair_count() -> u32 { return atomicLoad(&status.pairs); }
+
+@compute @workgroup_size(64)
+fn keep_colors(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    if (pair.row == NONE) { return; }
+    atomicAdd(&company[2u * pair.a], 1u);
+    atomicAdd(&company[2u * pair.b], 1u);
+    let color = pair.color;
+    if (color == NO_COLOR) { return; }
+    let bit = 1u << color;
+    if (has(pair.a, DYNAMIC)) { atomicOr(&marks[2u * pair.a], bit); }
+    if (has(pair.b, DYNAMIC)) { atomicOr(&marks[2u * pair.b], bit); }
+}
+
+// A body sleeps while all that it touches, directly or through others, is slow
+// for some time. How far to look is about how far the solver carries a hit
+// within a step.
+const SPREAD: u32 = 16u;
+
+@compute @workgroup_size(64)
+fn find_movers(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || !has(i, PRESENT)) { return; }
+    let state = states[i];
+    // Also one whose support is gone, or that is newly touched.
+    let count = f32(atomicLoad(&company[2u * i]));
+    let awake = has(i, DYNAMIC) &&
+        (state.idle < world.sleep_delay || !has(i, CAN_SLEEP) || count != state.spin.w);
+    if (awake || moves(state) || (!has(i, DYNAMIC) && any(state.velocity.xyz != vec3<f32>(0.0)))) {
+        atomicStore(&company[2u * i + 1u], SPREAD + 1u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn spread_wake(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    if (pair.row == NONE) { return; }
+    // Only what woke in the last round goes on, so that the order in which
+    // pairs run doesn't matter.
+    let now = SPREAD + 1u - pass_number.x;
+    let a = atomicLoad(&company[2u * pair.a + 1u]);
+    let b = atomicLoad(&company[2u * pair.b + 1u]);
+    if (a == now && has(pair.b, DYNAMIC)) { atomicMax(&company[2u * pair.b + 1u], now - 1u); }
+    if (b == now && has(pair.a, DYNAMIC)) { atomicMax(&company[2u * pair.a + 1u], now - 1u); }
+}
+
+@compute @workgroup_size(64)
+fn put_to_sleep(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || !has(i, DYNAMIC)) { return; }
+    let sleeping = atomicLoad(&company[2u * i + 1u]) == 0u;
+    states[i].velocity.w = f32(sleeping);
+    if (!sleeping) { return; }
+    atomicAdd(&status.asleep, 1u);
+    // As good as fixed.
+    bodies[i].dynamic = 0u;
+    bodies[i].inverse_mass = vec3<f32>(0.0);
+    bodies[i].inverse_moments = vec3<f32>(0.0);
+    motions[i].velocity = vec4<f32>(0.0);
+    motions[i].spin = vec4<f32>(0.0);
+}
+
+fn is_solved(pair: Pair) -> bool {
+    return pair.row != NONE && (bodies[pair.a].dynamic != 0u || bodies[pair.b].dynamic != 0u);
+}
+
+// Every number once for each pair of a round, and larger in later rounds.
+fn bid(pair: u32, round: u32) -> u32 {
+    var h = (pair + 1u) ^ ((round * 0x9e3779u) & 0x3ffffffu);
+    h = (h * 0x2545f5u) & 0x3ffffffu;
+    h ^= h >> 13u;
+    h = (h * 0x1b873bu) & 0x3ffffffu;
+    return ((round + 1u) << 26u) | h;
+}
+
+// Whether the pair still needs a color.
+fn bid_for(at: u32, round: u32) -> bool {
+    let pair = pairs[at];
+    if (pair.row == NONE || pair.color != NO_COLOR) { return false; }
+    let own = bid(at, round);
+    if (has(pair.a, DYNAMIC)) { atomicMax(&marks[2u * pair.a + 1u], own); }
+    if (has(pair.b, DYNAMIC)) { atomicMax(&marks[2u * pair.b + 1u], own); }
+    return true;
+}
+
+fn take(at: u32, round: u32) {
+    let pair = pairs[at];
+    if (pair.row == NONE || pair.color != NO_COLOR) { return; }
+    let own = bid(at, round);
+    var used = 0u;
+    var wins = true;
+    if (has(pair.a, DYNAMIC)) {
+        wins = wins && atomicLoad(&marks[2u * pair.a + 1u]) == own;
+        used |= atomicLoad(&marks[2u * pair.a]);
+    }
+    if (has(pair.b, DYNAMIC)) {
+        wins = wins && atomicLoad(&marks[2u * pair.b + 1u]) == own;
+        used |= atomicLoad(&marks[2u * pair.b]);
+    }
+    if (!wins || used == NONE) { return; }
+    let color = firstTrailingBit(~used);
+    pairs[at].color = color;
+    if (has(pair.a, DYNAMIC)) { atomicOr(&marks[2u * pair.a], 1u << color); }
+    if (has(pair.b, DYNAMIC)) { atomicOr(&marks[2u * pair.b], 1u << color); }
+}
+
+@compute @workgroup_size(64)
+fn bid_for_color(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < pair_count()) { bid_for(id.x, pass_number.x); }
+}
+
+@compute @workgroup_size(64)
+fn take_color(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < pair_count()) { take(id.x, pass_number.x); }
+}
+
+// The few that are left go into a list, in any order.
+@compute @workgroup_size(64)
+fn list_late(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    if (pair.row != NONE && pair.color == NO_COLOR) { order[atomicAdd(&status.late, 1u)] = id.x; }
+}
+
+const LANES: u32 = 256u;
+var<workgroup> late_count: u32;
+var<workgroup> someone_bids: atomic<u32>;
+var<workgroup> goes_on: u32;
+
+@compute @workgroup_size(LANES)
+fn color_late(@builtin(local_invocation_index) lane: u32) {
+    if (lane == 0u) { late_count = atomicLoad(&status.late); }
+    let count = workgroupUniformLoad(&late_count);
+    if (count == 0u) { return; }
+    for (var round = pass_number.x; round < 63u; round += 1u) {
+        for (var start = 0u; start < count; start += LANES) {
+            if (start + lane < count && bid_for(order[start + lane], round)) { atomicStore(&someone_bids, 1u); }
+        }
+        workgroupBarrier();
+        storageBarrier();
+        if (lane == 0u) { goes_on = atomicExchange(&someone_bids, 0u); }
+        if (workgroupUniformLoad(&goes_on) == 0u) { break; }
+        for (var start = 0u; start < count; start += LANES) {
+            if (start + lane < count) { take(order[start + lane], round); }
+        }
+        storageBarrier();
+    }
+}
+
+@compute @workgroup_size(64)
+fn count_colors(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    if (!is_solved(pair)) { return; }
+    if (pair.color == NO_COLOR) {
+        atomicAdd(&status.lost_contacts, 1u);
+        return;
+    }
+    atomicAdd(&tally[pair.color], 1u);
+}
+
+@compute @workgroup_size(1)
+fn place_colors() {
+    var first = 0u;
+    var used = 0u;
+    for (var color = 0u; color < COLORS; color += 1u) {
+        let count = atomicLoad(&tally[color]);
+        atomicStore(&tally[color], first);
+        colors[color] = Color(first, count);
+        sizes[1u + color] = array<u32, 3>((count + 63u) / 64u, 1u, 1u);
+        first += count;
+        if (count > 0u) { used = color + 1u; }
+        if (count > 256u) { atomicStore(&status.wide_colors, color + 1u); }
+    }
+    colors[COLORS] = Color(used, 0u);
+    atomicStore(&status.colors, used);
+}
+
+@compute @workgroup_size(64)
+fn sort_colors(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= pair_count()) { return; }
+    let pair = pairs[id.x];
+    if (!is_solved(pair) || pair.color == NO_COLOR) { return; }
+    order[atomicAdd(&tally[pair.color], 1u)] = pair.row;
+}
+
+// Fast bodies.
+
+// How far a body moved, as a rotation about an axis by its length.
+fn turned(id: u32) -> vec3<f32> {
+    let motion = motions[id];
+    let spun = world.dt * motion.spin.xyz;
+    // More than half a turn looks like less than that.
+    if (dot(spun, spun) > 9.0) { return spun; }
+    let turn = motion.turn * select(-1.0, 1.0, motion.turn.w >= 0.0);
+    let half = length(turn.xyz);
+    if (half < 1.0e-6) { return 2.0 * turn.xyz; }
+    return turn.xyz * (2.0 * atan2(half, turn.w) / half);
+}
+
+struct Path { shift: vec3<f32>, turn: vec3<f32>, }
+
+fn on_way(id: u32, path: Path, share: f32) -> Solid {
+    let state = states[id];
+    return solid_at(id, state.center + share * path.shift, normalize(times(turn_by(share * path.turn), state.rotation)));
+}
+
+// The share of the step after which `i` first touches `j`, if it then gets
+// deep into it, or 1. Bodies that only graze each other are left to the
+// solver, like in sweep.rs.
+fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
+    let other = Path(motions[j].shift.xyz, turned(j));
+    let inner = shapes[i].inner;
+    let shift = own.shift - other.shift;
+    let between = distance(states[i].center, states[j].center);
+    let outer = shapes[i].outer;
+    // Of the other body only what this one can reach matters.
+    let other_outer = min(shapes[j].outer, between + outer + length(shift));
+    let turning = length(own.turn) * outer + length(other.turn) * other_outer;
+    let fastest = length(shift) + turning;
+    let moved = length(shift) + length(own.turn) * max(outer - inner, 0.0) + length(other.turn) * other_outer;
+    if (moved <= 0.25 * inner) { return 1.0; }
+    if (shapes[j].kind != HALF_SPACE && between > length(shift) + outer + shapes[j].outer) { return 1.0; }
+    let deep = 0.5 * inner;
+    let size = min(inner, size_if_dynamic(j));
+    let gap = 0.5 * min(SLOP, 0.1 * size);
+    let reach = min(REACH, 0.5 * size);
+    var share = 0.0;
+    // Since when they touch without a break. The solver knows of contacts
+    // that it started with, and has to fail before one counts.
+    var since = -1.0;
+    var known_since = false;
+    for (var round = 0u; round < 96u; round += 1u) {
+        if (share >= before) { return 1.0; }
+        let found = apart(on_way(i, own, share), on_way(j, other, share));
+        if (found.gap <= -deep) {
+            // Bodies that start in each other are free to leave.
+            if (round == 0u || since < 0.0) { return 1.0; }
+            return select(since, share, known_since);
+        }
+        let known = round == 0u && found.gap <= max(reach, gap);
+        if (known || found.gap <= 1.1 * gap) {
+            if (since < 0.0) {
+                since = share;
+                known_since = known;
+            }
+            share += max((found.gap + deep) / fastest, 1.0e-4);
+        } else {
+            since = -1.0;
+            let speed = dot(shift, found.normal) + length(cross(own.turn, found.normal)) * outer +
+                length(cross(other.turn, found.normal)) * other_outer;
+            if (speed <= 0.0) { return 1.0; }
+            share += (found.gap - gap) / speed;
+        }
+    }
+    return 1.0;
+}
+
+@compute @workgroup_size(64)
+fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies) { return; }
+    shares[i] = 1.0;
+    let needed = PRESENT | DYNAMIC | CONTINUOUS;
+    if ((shapes[i].flags & needed) != needed) { return; }
+    let path = Path(motions[i].shift.xyz, turned(i));
+    var share = 1.0;
+    for (var at = 0u; at < world.large; at += 1u) {
+        let j = large[at];
+        if (j != i && may_touch(i, j)) { share = min(share, first_hit(i, path, j, share)); }
+    }
+    let inner = shapes[i].inner;
+    let far = length(path.shift);
+    if (!has(i, LARGE) && far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
+        // All cells near the way. One is passed at most every half cell.
+        let stops = u32(min(ceil(2.0 * far / world.cell), 256.0));
+        var last = vec3<i32>(0x7fffffff);
+        for (var stop = 0u; stop <= stops; stop += 1u) {
+            let along = f32(stop) / f32(max(stops, 1u));
+            if (along > share) { break; }
+            let home = cell_of(states[i].center + along * path.shift);
+            if (all(home == last)) { continue; }
+            for (var at = 0; at < 27; at += 1) {
+                let cell = home + vec3<i32>(at % 3, at / 3 % 3, at / 9) - 1;
+                // Those around the last stop are done.
+                if (stop > 0u && all(abs(cell - last) <= vec3<i32>(1))) { continue; }
+                let bin = bucket(cell);
+                for (var k = cell_start(bin); k < atomicLoad(&cells[bin]); k += 1u) {
+                    let j = bitcast<u32>(members[k].w);
+                    if (j == i || any(cell_of(members[k].xyz) != cell) || !may_touch(i, j)) { continue; }
+                    share = min(share, first_hit(i, path, j, share));
+                }
+            }
+            last = home;
+        }
+    }
+    shares[i] = share;
+}
+
+fn is_number(v: vec4<f32>) -> bool { return all(abs(v) <= vec4<f32>(3.0e38)); }
+
+@compute @workgroup_size(64)
+fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || !has(i, PRESENT)) { return; }
+    let motion = motions[i];
+    if (!is_number(motion.velocity) || !is_number(motion.spin) || !is_number(motion.shift) || !is_number(motion.turn)) {
+        atomicAdd(&status.broken, 1u);
+        return;
+    }
+    let share = shares[i];
+    var state = states[i];
+    var turn = motion.turn;
+    if (share < 1.0) {
+        turn = turn_by(share * turned(i));
+        atomicAdd(&status.stopped, 1u);
+    }
+    state.center += share * motion.shift.xyz;
+    state.rotation = normalize(times(turn, state.rotation));
+    state.velocity = vec4<f32>(motion.velocity.xyz, state.velocity.w);
+    state.spin = vec4<f32>(motion.spin.xyz, f32(atomicLoad(&company[2u * i])));
+    if (moves(state)) {
+        state.idle = 0.0;
+    } else {
+        state.idle += world.dt;
+    }
+    if (has(i, DYNAMIC) && state.idle < world.sleep_delay) { atomicAdd(&status.restless, 1u); }
+    states[i] = state;
+}

@@ -25,6 +25,11 @@ wide = "1.7"
 
 [dev-dependencies]
 pollster = "0.4"
+wgpu = "30.0.2"
 
 [profile.release]
 debug = 1
+
+[[example]]
+name = "gpu_scale"
+required-features = ["gpu"]

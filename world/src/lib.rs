@@ -57,4 +57,7 @@ pub enum Error {
     /// The world stays as it was before the step.
     #[error("the step gave numbers without a value")]
     Diverged,
+    /// No GPU can run the shaders.
+    #[error("no GPU that can compute was found")]
+    NoGpu,
 }
