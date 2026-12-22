@@ -164,7 +164,9 @@ let state = world.snapshot(true)?;
 `GrainLimits` holds capacities and stability limits. A step that is too long for
 the stiffness, or would move or press grains too far, is rejected as a whole
 with a reason. `advance` then stops until `resume`, while `step` covers one
-interval and halves the step after each rejection. Grains can be added, removed
+interval and halves the step after each rejection. If the smallest steps are
+rejected too, `step` returns `StepError::Rejected`, and the next call goes on
+with the rest of the interval. Grains can be added, removed
 and loaded with forces, torques or springs between steps.
 
 ## Material points
@@ -241,6 +243,13 @@ let mut gpu = SceneWorld::new(&context, &scene)?;
 gpu.advance(120)?;
 ```
 
+`SceneWorld::step_count` counts the steps that the world has covered. A step that
+stays rejected is an error of `step` and does not count, as in the C++ world. That
+world goes back to the start of the step, while this one keeps the accepted part
+and covers the rest next time. Steps that `advance` had queued behind a rejection
+are lost with `SceneWorld::resume`, and their timed commands wait for the same
+steps again. Resume through the `SceneWorld`, not its inner `world`.
+
 The reader is a little stricter than the C++ one: each number must be a whole
 word, and names must be UTF-8. `SceneWorld` takes one material at most. Stacked
 boxes rest in contact there, while they sink a margin of 1 cm into each other on
@@ -272,7 +281,7 @@ if let Some(view) = viewer.poll(&scene.world)? {
 
 Views lag a frame or two behind. `SceneWorld::pick` finds what a mouse ray hits
 in a view, and `CoupledPointer::begin_in_view` grabs it there. After a rejected
-step `resume_in_view` continues without a readback, and `advance_divided` takes
+step `SceneWorld::resume_in_view` continues without a readback, and `advance_divided` takes
 the next steps in 2, 4, 8… parts. `release_constraint` lets go of one joint.
 
 Browsers check every indirect dispatch, which can take longer than the

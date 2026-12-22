@@ -10,7 +10,7 @@ use fidgets_physics::{
         WorldConfig,
     },
     GpuContext, MaterialSettings, MaterialSnapshot, MaterialTarget, MaterialWorld, Solid,
-    SurfaceMesher, WorldStatus,
+    StepError, SurfaceMesher, WorldStatus,
 };
 
 fn context() -> &'static GpuContext {
@@ -249,6 +249,8 @@ fn steps_beyond_the_limits_are_refused_or_divided() {
     assert_eq!(rejected.failure, Some(StepFailure::MaterialStability));
     assert_eq!(rejected.points, fast);
     world.resume();
+    let Err(StepError::Rejected { failure, .. }) = world.step(0) else { panic!("accepted") };
+    assert_eq!(failure, StepFailure::MaterialStability);
     let report = world.step(3).unwrap();
     assert_eq!((report.attempts, report.subdivision_level), (2, 1));
     let moved = ready(&mut world).points[0].position.x - fast[0].position.x;

@@ -180,10 +180,12 @@ fn couple_restore(@builtin(global_invocation_id) id: vec3u) {
     if (id.x < params.counts.x && !live()) { bodies[id.x] = backup[id.x]; }
 }
 
-// Three lanes per impulse of the host: vector, where and body, moment.
+// Three lanes per impulse of the host: vector, where and body, moment. A flag
+// behind the moment spares frozen worlds.
 @compute @workgroup_size(1)
 fn couple_impulses() {
     for (var i = 0u; i < arrayLength(&impulses); i += 3u) {
+        if (impulses[i + 2u].w != 0.0 && !live()) { continue; }
         let place = impulses[i + 1u];
         let index = bitcast<u32>(place.w);
         var body = bodies[index];

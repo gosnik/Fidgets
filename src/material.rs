@@ -11,7 +11,7 @@ use crate::{
     robot::{allocate, upload},
     solid::{pack_solids, unpack_fixed, unpack_reactions, SUM_WORDS, TOTAL_WORDS},
     world::{lane, xyz},
-    Error, GpuContext, Solid, SolidReaction, StepReport, WorldStatus,
+    Error, GpuContext, Solid, SolidReaction, StepError, StepReport, WorldStatus,
 };
 
 const MAX_SOLIDS: usize = 256;
@@ -184,6 +184,8 @@ pub struct MaterialWorld {
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     restarts: u32,
+    /// Of a step that `step` broke off.
+    rest: Option<u32>,
 }
 
 impl MaterialWorld {
@@ -275,6 +277,7 @@ impl MaterialWorld {
             uniform,
             bindings,
             restarts: 0,
+            rest: None,
         };
         world.set_settings(settings)?;
         Ok(world)
@@ -366,6 +369,11 @@ impl MaterialWorld {
 
     /// Queue fixed steps.
     pub fn advance(&mut self, steps: u32) -> Result<(), Error> {
+        self.rest = None;
+        self.queue(steps)
+    }
+
+    fn queue(&mut self, steps: u32) -> Result<(), Error> {
         let dt = self.params.acceleration_dt[3];
         if dt > self.timestep_limit {
             return Err(Error::InvalidInput("timestep exceeds the material's stability bound"));
@@ -412,9 +420,11 @@ impl MaterialWorld {
 
     /// Cover `settings.dt` once. After a rejection, the rest of the interval
     /// continues in steps of half the size, up to `2^levels` smaller. Waits for
-    /// the GPU. If even those steps are rejected, the accepted ones stay and the
-    /// world is frozen.
-    pub fn step(&mut self, levels: u32) -> Result<StepReport, Error> {
+    /// the GPU. If even those steps are rejected, this returns
+    /// [`StepError::Rejected`] and keeps the accepted ones. The next call tries
+    /// the rest of the interval again, with or without `resume`, while
+    /// `advance` gives it up.
+    pub fn step(&mut self, levels: u32) -> Result<StepReport, StepError> {
         step_within(self, self.settings.dt, self.timestep_limit, levels)
     }
 
@@ -429,6 +439,7 @@ impl MaterialWorld {
         queue.write_buffer(&self.points, 0, bytemuck::cast_slice(&self.initial));
         queue.write_buffer(&self.status, 0, &[0; 4 * STATUS_WORDS as usize]);
         self.restarts = 0;
+        self.rest = None;
     }
 
     pub(crate) fn context(&self) -> &GpuContext {
@@ -476,12 +487,7 @@ impl MaterialWorld {
                 dissipation: sum(energy),
                 boundary_work: sum(energy + 2),
                 status: if fault == 0 { WorldStatus::Ready } else { WorldStatus::Rejected },
-                failure: match fault {
-                    0 => None,
-                    fault if fault & 1 != 0 => Some(StepFailure::Nonfinite),
-                    fault if fault & 2 != 0 => Some(StepFailure::CollisionSearch),
-                    _ => Some(StepFailure::MaterialStability),
-                },
+                failure: (fault != 0).then(|| failure(fault)),
                 completed_steps,
             }
         })
@@ -494,7 +500,7 @@ impl Subdivided for MaterialWorld {
     }
 
     fn queue_steps(&mut self, steps: u32) -> Result<(), Error> {
-        self.advance(steps)
+        self.queue(steps)
     }
 
     fn progress(&self) -> Result<[u32; 2], Error> {
@@ -509,5 +515,22 @@ impl Subdivided for MaterialWorld {
 
     fn restarts(&mut self) -> &mut u32 {
         &mut self.restarts
+    }
+
+    fn rest(&mut self) -> &mut Option<u32> {
+        &mut self.rest
+    }
+
+    fn reason(&self, fault: u32) -> StepFailure {
+        failure(fault)
+    }
+}
+
+/// The most fundamental reason of a fault word that is not zero.
+fn failure(fault: u32) -> StepFailure {
+    match fault {
+        fault if fault & 1 != 0 => StepFailure::Nonfinite,
+        fault if fault & 2 != 0 => StepFailure::CollisionSearch,
+        _ => StepFailure::MaterialStability,
     }
 }

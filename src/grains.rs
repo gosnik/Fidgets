@@ -6,13 +6,13 @@ use wgpu::BufferUsages as Usage;
 use crate::{
     cpu::{GrainDesc, GrainId, GrainLimits, GrainState, Quat, Slots, StepFailure, Vec3},
     kernel::{
-        dispatch, fixed_scale, read_ranges, step_subdivided, unpack_records, Kernels, Scans,
+        dispatch, fixed_scale, read_ranges, step_within, unpack_records, Kernels, Scans,
         Subdivided,
     },
     robot::{allocate, upload},
     solid::{pack_solids, unpack_fixed, unpack_reactions, SolidRecord, SUM_WORDS, TOTAL_WORDS},
     world::{lane, xyz},
-    Error, GpuContext, Solid, SolidReaction, StepReport, WorldStatus,
+    Error, GpuContext, Solid, SolidReaction, StepError, StepReport, WorldStatus,
 };
 
 const MAX_SOLIDS: usize = 4096;
@@ -236,6 +236,8 @@ pub struct GrainWorld {
     scans: Scans,
     /// Rejected attempts of [`step`](Self::step).
     restarts: u32,
+    /// Of a step that `step` broke off.
+    rest: Option<u32>,
 }
 
 impl GrainWorld {
@@ -343,6 +345,7 @@ impl GrainWorld {
             bindings,
             scans,
             restarts: 0,
+            rest: None,
         };
         world.write_params(settings.dt);
         Ok(world)
@@ -486,6 +489,11 @@ impl GrainWorld {
 
     /// Queue fixed steps.
     pub fn advance(&mut self, steps: u32) -> Result<(), Error> {
+        self.rest = None;
+        self.queue(steps)
+    }
+
+    fn queue(&mut self, steps: u32) -> Result<(), Error> {
         let mut commands = self.context.device.create_command_encoder(&Default::default());
         for _ in 0..steps {
             self.encode_step(&mut commands);
@@ -496,10 +504,12 @@ impl GrainWorld {
 
     /// Cover `settings.dt` once. After a rejection, the rest of the interval
     /// continues in steps of half the size, up to `2^levels` smaller. Waits for
-    /// the GPU. If even those steps are rejected, the accepted ones stay and the
-    /// world is frozen.
-    pub fn step(&mut self, levels: u32) -> Result<StepReport, Error> {
-        step_subdivided(self, self.settings.dt, levels)
+    /// the GPU. If even those steps are rejected, this returns
+    /// [`StepError::Rejected`] and keeps the accepted ones. The next call tries
+    /// the rest of the interval again, with or without `resume`, while
+    /// `advance` gives it up.
+    pub fn step(&mut self, levels: u32) -> Result<StepReport, StepError> {
+        step_within(self, self.settings.dt, f32::INFINITY, levels)
     }
 
     /// Continue from the last accepted step after a rejection.
@@ -512,6 +522,7 @@ impl GrainWorld {
         let settings = GrainSettings { dt, ..self.settings };
         settings.validate()?;
         self.settings = settings;
+        self.rest = None;
         self.write_params(dt);
         Ok(())
     }
@@ -691,7 +702,7 @@ impl Subdivided for GrainWorld {
     }
 
     fn queue_steps(&mut self, steps: u32) -> Result<(), Error> {
-        self.advance(steps)
+        self.queue(steps)
     }
 
     fn progress(&self) -> Result<[u32; 2], Error> {
@@ -705,6 +716,14 @@ impl Subdivided for GrainWorld {
 
     fn restarts(&mut self) -> &mut u32 {
         &mut self.restarts
+    }
+
+    fn rest(&mut self) -> &mut Option<u32> {
+        &mut self.rest
+    }
+
+    fn reason(&self, fault: u32) -> StepFailure {
+        failure(fault).unwrap_or(StepFailure::Nonfinite)
     }
 }
 

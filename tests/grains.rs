@@ -9,7 +9,7 @@ use fidgets_physics::{
         PhysicsWorld, Quat, Shape, StepFailure, Vec3, WorldConfig,
     },
     GpuContext, GrainLoad, GrainPartner, GrainSettings, GrainSnapshot, GrainWorld, Solid,
-    WorldStatus,
+    StepError, WorldStatus,
 };
 
 fn context() -> &'static GpuContext {
@@ -375,8 +375,8 @@ fn an_unstable_step_is_rejected_whole_and_can_resume_with_smaller_steps() {
     assert_eq!(rejected.failure, Some(StepFailure::GrainStability));
     assert_eq!(rejected.grains, before.grains);
     world.resume();
-    let report = world.step(1).unwrap();
-    assert_eq!(report.attempts, 2);
+    let Err(StepError::Rejected { failure, report }) = world.step(1) else { panic!("accepted") };
+    assert_eq!((failure, report.attempts), (StepFailure::GrainStability, 2));
     assert_eq!(world.snapshot(false).unwrap().status, WorldStatus::Rejected);
     world.resume();
     let report = world.step(8).unwrap();

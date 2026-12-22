@@ -311,7 +311,7 @@ impl Device {
                 let view = gpu.viewer.poll(&gpu.world.world)?;
                 if let Some(view) = view.filter(|_| self.fault.is_none()) {
                     let levels = self.scene.world.max_step_halvings.max(RECOVERY);
-                    if let Some(failure) = gpu.take(view, levels) {
+                    if let Some(failure) = gpu.take(view, levels)? {
                         gpu.pointer.release(&mut gpu.world.world)?;
                         self.fault = Some(describe(failure).into());
                     }
@@ -335,7 +335,9 @@ impl Device {
         self.fault = None;
         if let Engine::Gpu(gpu) = &mut self.engine {
             if let Some(view) = &gpu.view {
-                gpu.world.world.resume_in_view(view);
+                if let Err(error) = gpu.world.resume_in_view(view) {
+                    self.fault = Some(error.to_string());
+                }
             }
             gpu.calm = 0;
             // Older copies would report the same failure again.
@@ -586,8 +588,8 @@ impl Device {
 impl Gpu {
     /// Show a view. A rejected step is taken again in halves, until that no longer
     /// helps. The steps that were queued behind it are lost, which is one or two
-    /// frames.
-    fn take(&mut self, view: CoupledView, levels: u32) -> Option<StepFailure> {
+    /// frames. The clock of the scene goes back by them.
+    fn take(&mut self, view: CoupledView, levels: u32) -> Result<Option<StepFailure>, Error> {
         self.calm += 1;
         if view.failure.is_some() {
             self.calm = 0;
@@ -598,14 +600,14 @@ impl Gpu {
         let failure = view.failure;
         if failure.is_some() && self.level < levels {
             self.level += 1;
-            self.world.world.resume_in_view(&view);
+            self.world.resume_in_view(&view)?;
             // Copies that are on their way show the same rejection.
             self.viewer = Viewer::new();
             self.view = Some(view);
-            return None;
+            return Ok(None);
         }
         self.view = Some(view);
-        failure
+        Ok(failure)
     }
 
     fn press(&mut self, ray: PointerRay, settings: PointerSettings) -> Result<bool, Error> {
@@ -661,5 +663,47 @@ fn inertia(body: &BodyDesc) -> (f32, Vec3) {
             let sums = Vec3::new(square.y + square.z, square.x + square.z, square.x + square.y);
             (mass, sums * mass / 12.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidgets_physics::GpuContext;
+
+    #[test]
+    fn retry_goes_on_from_the_last_accepted_step() {
+        let base = pollster::block_on(GpuContext::request()).unwrap().0;
+        let context = pollster::block_on(RobotGpuContext::new(&base)).unwrap();
+        let mut device = Device::new(17, Some(&context), &Profile::default()).unwrap();
+        fn world(device: &mut Device) -> &mut SceneWorld {
+            let Engine::Gpu(gpu) = &mut device.engine else { panic!("not on the GPU") };
+            &mut gpu.world
+        }
+        let play = |device: &mut Device, frames: u32| {
+            for _ in 0..frames {
+                device.advance(1.0 / 60.0, false);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        };
+        let spin = |device: &mut Device, angular: f32| {
+            let spin = Impulse { angular: [angular, 0.0, 0.0], ..Impulse::default() };
+            world(device).world.apply_impulse(3, spin).unwrap();
+        };
+        play(&mut device, 30);
+        assert_eq!(device.fault, None);
+        // Too fast for the smallest steps.
+        spin(&mut device, 1.0e4);
+        play(&mut device, 60);
+        assert!(device.fault.is_some());
+        let stopped = world(&mut device).step_count().unwrap();
+        play(&mut device, 5);
+        assert_eq!(world(&mut device).step_count().unwrap(), stopped);
+        spin(&mut device, -1.0e4);
+        device.retry();
+        play(&mut device, 30);
+        assert_eq!(device.fault, None);
+        let count = world(&mut device).step_count().unwrap();
+        assert!((stopped + 40..=stopped + 60).contains(&count), "{stopped} {count}");
     }
 }

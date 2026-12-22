@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::BufferUsages as Usage;
 
 use crate::{
+    cpu::StepFailure,
     gpu::rigid_shader,
     robot::{allocate, bind_slots, upload, valid_vector, BODY_BYTES, CONTACT_BYTES},
     world::{bounded, lane},
@@ -60,6 +61,18 @@ pub struct StepReport {
     pub subdivision_level: u32,
     /// Rejected attempts since the world was created or reset.
     pub restarts: u32,
+}
+
+/// Why a world has not covered a step.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StepError {
+    /// Even the smallest parts were rejected. What was accepted before stays, and
+    /// the next step covers only the rest of this one.
+    #[error("the step was rejected at its smallest size: {failure:?}")]
+    Rejected { failure: StepFailure, report: StepReport },
+    #[error(transparent)]
+    World(#[from] Error),
 }
 
 /// An instantaneous change of momentum.

@@ -212,9 +212,9 @@ fn a_world_resumes_after_a_body_spins_too_fast() {
             assert!(failed.failure.is_some(), "{name}");
             assert_eq!(failed.completed_steps, start, "{name}");
             if waits {
-                scene.world.resume().unwrap();
+                scene.resume().unwrap();
             } else {
-                scene.world.resume_in_view(&failed);
+                scene.resume_in_view(&failed).unwrap();
             }
             spin(&mut scene, -1.0e4);
             scene.advance(4).unwrap();
@@ -231,7 +231,7 @@ fn divided_steps_cover_the_same_time_and_get_past_a_rejection() {
     let height = |level: u32| {
         let mut scene = recipe("elastic-mechanism-board");
         scene.advance_divided(6, level).unwrap();
-        assert_eq!(scene.step_count(), 6);
+        assert_eq!(scene.step_count().unwrap(), 6);
         let view = latest(&scene.world);
         assert_eq!((view.failure, view.completed_steps), (None, 6 << level));
         view.bodies[ball].position[2]
@@ -254,7 +254,7 @@ fn divided_steps_cover_the_same_time_and_get_past_a_rejection() {
     scene.advance(2).unwrap();
     let failed = latest(&scene.world);
     assert_eq!((failed.completed_steps, failed.failure.is_some()), (0, true));
-    scene.world.resume_in_view(&failed);
+    scene.resume_in_view(&failed).unwrap();
     scene.advance_divided(2, 1).unwrap();
     let view = latest(&scene.world);
     assert_eq!((view.failure, view.completed_steps), (None, 4));

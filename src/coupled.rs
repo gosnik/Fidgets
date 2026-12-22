@@ -17,7 +17,7 @@ use crate::{
     world::{bounded, lane, valid_wrench, xyz, BodyRecord},
     BodyPose, ColliderShape, CoupledView, Error, GrainSettings, GrainSnapshot, GrainWorld, Impulse, ImpulsePoint,
     MaterialSettings, MaterialSnapshot, MaterialWorld, RobotGpuContext, RobotScene, RobotSnapshot,
-    RobotWorld, SoftNodeState, SoftSettings, SoftWorld, StepReport, WorldStatus,
+    RobotWorld, SoftNodeState, SoftSettings, SoftWorld, StepError, StepReport, WorldStatus,
 };
 
 const NONE: u32 = u32::MAX;
@@ -323,6 +323,8 @@ pub struct CoupledWorld {
     dispatches: wgpu::Buffer,
     groups: Vec<wgpu::BindGroup>,
     restarts: u32,
+    /// Of a step that `step` broke off.
+    rest: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -570,6 +572,7 @@ impl CoupledWorld {
             dispatches,
             groups,
             restarts: 0,
+            rest: None,
         };
         world.use_step(step.dt);
         Ok(world)
@@ -635,6 +638,17 @@ impl CoupledWorld {
 
     /// Change the momentum of a dynamic body at once, before any later step.
     pub fn apply_impulse(&mut self, body: usize, impulse: Impulse) -> Result<(), Error> {
+        self.queue_impulse(body, impulse, false)
+    }
+
+    /// Unlike [`apply_impulse`](Self::apply_impulse) this can leave out worlds that
+    /// turn out to be frozen when the GPU gets there.
+    pub(crate) fn queue_impulse(
+        &mut self,
+        body: usize,
+        impulse: Impulse,
+        only_live: bool,
+    ) -> Result<(), Error> {
         let (local, point) = match impulse.point {
             ImpulsePoint::Local(point) => (1.0, point),
             ImpulsePoint::World(point) => (0.0, point),
@@ -649,14 +663,14 @@ impl CoupledWorld {
         let records = [
             lane(impulse.linear, local),
             lane(point, f32::from_bits(body as u32)),
-            lane(impulse.angular, 0.0),
+            lane(impulse.angular, f32::from(u8::from(only_live))),
         ];
         let buffer = upload(&base.device, "Fidgets impulses", &records, Usage::STORAGE);
         let pipeline = &base.coupled().impulses;
         let group = bind_slots(
             &base.device,
             &pipeline.get_bind_group_layout(0),
-            [(1, &self.rigid.base.bodies), (29, &buffer)],
+            [(1, &self.rigid.base.bodies), (8, &self.report), (29, &buffer)],
         );
         let mut commands = base.device.create_command_encoder(&Default::default());
         {
@@ -708,6 +722,11 @@ impl CoupledWorld {
 
     /// Queue fixed steps.
     pub fn advance(&mut self, steps: u32) -> Result<(), Error> {
+        self.rest = None;
+        self.queue(steps)
+    }
+
+    fn queue(&mut self, steps: u32) -> Result<(), Error> {
         if self.params.gravity_dt[3] > self.timestep_limit() {
             return Err(Error::InvalidInput("timestep exceeds the material's stability bound"));
         }
@@ -736,25 +755,51 @@ impl CoupledWorld {
     /// with [`resume_in_view`](Self::resume_in_view) it gets past rejected steps
     /// without waiting for the GPU.
     pub fn advance_divided(&mut self, steps: u32, level: u32) -> Result<(), Error> {
+        self.check_level(level)?;
+        let parts = steps.checked_mul(1 << level).ok_or(Error::InvalidInput("too many steps"))?;
+        self.rest = None;
+        self.queue_parts(parts, level)
+    }
+
+    pub(crate) fn check_level(&self, level: u32) -> Result<(), Error> {
         if level > 16 || self.dt / ((1u32 << level) as f32) < 2.0f32.powi(-20) {
             return Err(Error::InvalidInput("too many subdivisions of the step"));
         }
-        let parts = steps.checked_mul(1 << level).ok_or(Error::InvalidInput("too many steps"))?;
+        Ok(())
+    }
+
+    /// Queue parts of `2^-level` of a step.
+    pub(crate) fn queue_parts(&mut self, parts: u32, level: u32) -> Result<(), Error> {
         let dt = self.dt;
         self.use_step(dt / (1u32 << level) as f32);
-        let queued = self.advance(parts);
+        let queued = self.queue(parts);
         self.use_step(dt);
         queued
     }
 
+    /// Fault word and number of accepted steps. Waits for the GPU.
+    pub(crate) fn progress_now(&self) -> Result<[u32; 2], Error> {
+        self.progress()
+    }
+
+    /// Number of steps that the GPU will have accepted unless it rejects one.
+    pub(crate) fn queued_steps(&self) -> u32 {
+        self.rigid.submitted_steps()
+    }
+
+    /// What is left of a step that was broken off.
+    pub(crate) fn unfinished(&mut self) -> &mut Option<u32> {
+        &mut self.rest
+    }
+
     /// Cover the scene's step once. After a rejection, the rest of the interval
     /// continues in steps of half the size, up to `2^levels` smaller. Waits for
-    /// the GPU. If even those steps are rejected, the accepted ones stay and the
-    /// world is frozen.
-    pub fn step(&mut self, levels: u32) -> Result<StepReport, Error> {
-        if levels > 16 || self.dt / ((1u32 << levels) as f32) < 2.0f32.powi(-20) {
-            return Err(Error::InvalidInput("too many subdivisions of the step"));
-        }
+    /// the GPU. If even those steps are rejected, this returns
+    /// [`StepError::Rejected`] and keeps the accepted ones. The next call tries
+    /// the rest of the interval again, with or without `resume`, while
+    /// `advance` gives it up.
+    pub fn step(&mut self, levels: u32) -> Result<StepReport, StepError> {
+        self.check_level(levels)?;
         step_within(self, self.dt, self.timestep_limit(), levels)
     }
 
@@ -1097,7 +1142,7 @@ impl Subdivided for CoupledWorld {
     }
 
     fn queue_steps(&mut self, steps: u32) -> Result<(), Error> {
-        self.advance(steps)
+        self.queue(steps)
     }
 
     fn progress(&self) -> Result<[u32; 2], Error> {
@@ -1112,6 +1157,15 @@ impl Subdivided for CoupledWorld {
 
     fn restarts(&mut self) -> &mut u32 {
         &mut self.restarts
+    }
+
+    fn rest(&mut self) -> &mut Option<u32> {
+        &mut self.rest
+    }
+
+    fn reason(&self, fault: u32) -> StepFailure {
+        let only_material = self.material.is_some() && self.grains.is_none();
+        failure(fault, only_material).unwrap_or(StepFailure::Nonfinite)
     }
 }
 

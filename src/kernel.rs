@@ -6,9 +6,10 @@ use bytemuck::Pod;
 use wgpu::BufferUsages as Usage;
 
 use crate::{
+    cpu::StepFailure,
     gpu::readback,
     robot::{allocate, upload},
-    Error, GpuContext, StepReport,
+    Error, GpuContext, StepError, StepReport,
 };
 
 const WORKGROUP_SIZE: u32 = 64;
@@ -190,30 +191,6 @@ fn plan_scan(batches: &mut Vec<[u32; 4]>, [base, count, tag]: [u32; 3]) -> Vec<S
     passes
 }
 
-/// Like [`step_subdivided`], for steps that cannot be stable above `limit`.
-pub(crate) fn step_within(
-    world: &mut impl Subdivided,
-    dt: f32,
-    limit: f32,
-    levels: u32,
-) -> Result<StepReport, Error> {
-    let known = (0..=levels)
-        .find(|level| dt / (1u32 << level.min(&16)) as f32 <= limit)
-        .ok_or(Error::InvalidInput("timestep exceeds the material's stability bound"))?;
-    let mut report = StepReport::default();
-    for _ in 0..1u32 << known {
-        let part = step_subdivided(world, dt / (1u32 << known) as f32, levels - known)?;
-        report.attempts += part.attempts;
-        report.subdivision_level = report.subdivision_level.max(known + part.subdivision_level);
-        report.restarts = part.restarts;
-        if world.progress()?[0] != 0 {
-            break;
-        }
-    }
-    world.use_step(dt);
-    Ok(report)
-}
-
 /// Copy ranges of buffers into one readback. Sizes are multiples of four.
 pub(crate) fn read_ranges<T>(
     context: &GpuContext,
@@ -259,42 +236,81 @@ pub(crate) trait Subdivided {
     fn clear_fault(&mut self, completed: u32);
     /// Rejected attempts so far.
     fn restarts(&mut self) -> &mut u32;
+    /// What is left of a step that was broken off, in units of `WHOLE`.
+    fn rest(&mut self) -> &mut Option<u32>;
+    /// Meaning of a fault word that is not zero.
+    fn reason(&self, fault: u32) -> StepFailure;
 }
 
-/// Cover `dt` once. After a rejection, the rest continues in steps of half the
-/// size, up to `2^levels` smaller.
-pub(crate) fn step_subdivided(
+/// Units of a whole step. The smallest part is one unit.
+pub(crate) const WHOLE: u32 = 1 << MAX_LEVEL;
+pub(crate) const MAX_LEVEL: u32 = 16;
+
+/// Units of a part of `2^-level`.
+pub(crate) fn part_units(level: u32) -> u32 {
+    WHOLE >> level
+}
+
+/// Level of the largest parts that make up some units.
+pub(crate) fn part_level(units: u32) -> u32 {
+    MAX_LEVEL.saturating_sub(units.trailing_zeros())
+}
+
+/// Cover `dt` once, or what an earlier call has left of it. After a rejection, the
+/// rest continues in steps of half the size, up to `2^levels` smaller. No step is
+/// longer than `limit`, above which none can be stable.
+pub(crate) fn step_within(
     world: &mut impl Subdivided,
     dt: f32,
+    limit: f32,
     levels: u32,
-) -> Result<StepReport, Error> {
-    if levels > 16 {
-        return Err(Error::InvalidInput("at most 16 subdivisions"));
+) -> Result<StepReport, StepError> {
+    if levels > MAX_LEVEL {
+        return Err(Error::InvalidInput("at most 16 subdivisions").into());
     }
-    let mut report = StepReport::default();
-    let mut rest = 1;
-    let [_, mut completed] = world.progress()?;
-    loop {
-        report.attempts += 1;
-        world.use_step(dt / (1u32 << report.subdivision_level) as f32);
-        world.queue_steps(rest)?;
-        let [fault, now] = world.progress()?;
-        rest -= now.wrapping_sub(completed);
-        completed = now;
-        if fault == 0 {
-            break;
-        }
-        *world.restarts() += 1;
-        if report.subdivision_level == levels {
-            break;
-        }
-        report.subdivision_level += 1;
-        rest *= 2;
+    let size = |level: u32| dt / (1u32 << level) as f32;
+    let stable = (0..=levels)
+        .find(|level| size(*level) <= limit)
+        .ok_or(Error::InvalidInput("timestep exceeds the material's stability bound"))?;
+    let [fault, mut completed] = world.progress()?;
+    if fault != 0 {
         world.clear_fault(completed);
+    }
+    let mut left = world.rest().take().unwrap_or(WHOLE);
+    let first = stable.max(part_level(left));
+    let mut report = StepReport { subdivision_level: first, ..StepReport::default() };
+    let mut rejected = None;
+    'interval: while left > 0 {
+        // Every part starts at the first level again.
+        let mut level = first;
+        let mut part = part_units(first);
+        while part > 0 {
+            report.attempts += 1;
+            report.subdivision_level = report.subdivision_level.max(level);
+            world.use_step(size(level));
+            world.queue_steps(part / part_units(level))?;
+            let [fault, now] = world.progress()?;
+            let done = now.wrapping_sub(completed) * part_units(level);
+            part -= done;
+            left -= done;
+            completed = now;
+            if fault == 0 {
+                break;
+            }
+            *world.restarts() += 1;
+            if level >= levels {
+                rejected = Some(world.reason(fault));
+                break 'interval;
+            }
+            level += 1;
+            world.clear_fault(completed);
+        }
     }
     world.use_step(dt);
     report.restarts = *world.restarts();
-    Ok(report)
+    let Some(failure) = rejected else { return Ok(report) };
+    *world.rest() = (left < WHOLE).then_some(left);
+    Err(StepError::Rejected { failure, report })
 }
 
 /// Power of two that turns `value` into about `target`.

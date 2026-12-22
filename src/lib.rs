@@ -47,7 +47,7 @@ pub use robot_constraint::{
     Constraint, ConstraintSettings, ConstraintState, DistanceSpring, GearJoint, MountedSpring,
     PointJoint,
 };
-pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepReport};
+pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepError, StepReport};
 pub use scene_world::SceneWorld;
 pub use soft::{Platen, SoftNodeState, SoftSettings, SoftSnapshot, SoftWorld, SurfaceLimit};
 pub use solid::{Solid, SolidReaction};
