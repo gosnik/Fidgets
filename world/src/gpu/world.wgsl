@@ -784,7 +784,10 @@ fn count_colors(@builtin(global_invocation_id) id: vec3<u32>) {
 fn place_colors() {
     var first = 0u;
     var used = 0u;
-    for (var color = 0u; color < COLORS; color += 1u) {
+    // Only late ones get a color that is not marked. Those of the last step
+    // have to be emptied.
+    let last = select(max(MARKED, colors[COLORS].first), COLORS, atomicLoad(&status.late) > 0u);
+    for (var color = 0u; color < last; color += 1u) {
         let count = atomicLoad(&tally[color]);
         atomicStore(&tally[color], first);
         colors[color] = Color(first, count);
@@ -842,7 +845,12 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
     let fastest = length(shift) + turning;
     let moved = length(shift) + length(own.turn) * max(outer - inner, 0.0) + length(other.turn) * other_outer;
     if (moved <= 0.25 * inner) { return 1.0; }
-    if (shapes[j].kind != HALF_SPACE && between > length(shift) + outer + shapes[j].outer) { return 1.0; }
+    if (shapes[j].kind != HALF_SPACE) {
+        // They pass each other if their centers never get this near.
+        let start = states[shapes[i].body].center - states[body].center;
+        let nearest = clamp(-dot(start, shift) / max(dot(shift, shift), 1.0e-20), 0.0, 1.0);
+        if (length(start + nearest * shift) > outer + shapes[j].outer + SLOP) { return 1.0; }
+    }
     let deep = 0.5 * inner;
     let size = min(inner, size_if_dynamic(j));
     let gap = 0.5 * min(SLOP, 0.1 * size);

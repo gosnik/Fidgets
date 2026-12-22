@@ -929,7 +929,7 @@ struct Twins {
 }
 
 fn twins(settings: Settings, bodies: &[(Body, Collider)], joints: &[Joint<usize>]) -> Twins {
-    let mut cpu = World::new(settings.clone()).unwrap();
+    let mut cpu = World::new(settings).unwrap();
     let mut gpu = with(settings, 4000);
     let cpu_bodies: Vec<_> =
         bodies.iter().map(|(body, shape)| add(&mut cpu, body.clone(), shape.clone())).collect();
@@ -1864,4 +1864,75 @@ fn overlapping_pairs_of_every_kind_come_apart() {
     );
     assert!(deep > 1000);
     assert!(stuck.is_empty() && far.is_empty());
+}
+
+#[test]
+fn the_edge_of_a_hull_stops_at_the_ridge_of_a_roof() {
+    // Only two edges meet. The faces of the roof are too steep to hold it
+    // before it is deep inside.
+    let vertices = [
+        Vec3::new(-2.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(-2.0, -4.0, 2.0),
+        Vec3::new(2.0, -4.0, 2.0),
+        Vec3::new(-2.0, -4.0, -2.0),
+        Vec3::new(2.0, -4.0, -2.0),
+    ];
+    let triangles = [[0, 2, 1], [1, 2, 3], [0, 1, 4], [1, 5, 4]];
+    let roof = Collider::new(Shape::mesh(vertices.to_vec(), triangles.to_vec()).unwrap());
+    let half = Vec3::new(0.2, 0.2, 0.6);
+    let corners: Vec<Vec3> = (0..8)
+        .map(|k| half * Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][k >> 1 & 1], [-1.0, 1.0][k >> 2]))
+        .collect();
+    let reach = 0.2 * 2.0f32.sqrt();
+    for (shape, turn) in
+        [(hull(&corners), 0.0), (hull(&corners), 0.4), (cuboid(0.2, 0.2, 0.6), 0.4)]
+    {
+        let mut world = weightless(16);
+        world.add(Body::fixed(), roof.clone()).unwrap();
+        // One of its long edges is the lowest part.
+        let pose = Quat::from_rotation_y(turn) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let body =
+            Body::dynamic().position(Vec3::Y * (reach + 0.2)).rotation(pose).velocity(Vec3::NEG_Y);
+        let body = world.add(body, shape).unwrap().index as usize;
+        let states = go(&mut world, 1.0);
+        let gap = place(&states[body]).y - reach;
+        assert!(gap.abs() < 6.0e-3, "turned by {turn}: the gap is {gap}");
+        assert!(speed(&states[body]).length() < 0.02, "it still moves");
+    }
+}
+
+#[test]
+fn crossed_edges_of_hulls_stop_each_other() {
+    let half = Vec3::new(0.2, 0.2, 0.6);
+    let corners: Vec<Vec3> = (0..8)
+        .map(|k| half * Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][k >> 1 & 1], [-1.0, 1.0][k >> 2]))
+        .collect();
+    let solids = [hull(&corners), cuboid(half.x, half.y, half.z)];
+    let reach = 0.2 * 2.0f32.sqrt();
+    let upright = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    let mut world = weightless(64);
+    let mut falling = Vec::new();
+    for k in 0..12usize {
+        // Hull on hull, box on hull and hull on box, crossed by several angles
+        // and at several places of the edges.
+        let [below, above] = [[0, 0], [0, 1], [1, 0]][k % 3];
+        let turn = [1.57, 1.0, 0.6, 2.2][k / 3];
+        let middle = Vec3::X * (3.0 * k as f32);
+        let body = Body::fixed().position(middle).rotation(upright);
+        world.add(body, solids[below].clone()).unwrap();
+        let along = Vec3::Z * [0.0, 0.3][k % 2];
+        let body = Body::dynamic()
+            .position(middle + along + Vec3::Y * (2.0 * reach + 0.2))
+            .rotation(Quat::from_rotation_y(turn) * upright)
+            .velocity(Vec3::NEG_Y);
+        falling.push(world.add(body, solids[above].clone()).unwrap());
+    }
+    let states = go(&mut world, 1.0);
+    for (k, body) in falling.iter().enumerate() {
+        let state = &states[body.index as usize];
+        let gap = place(state).y - 2.0 * reach;
+        assert!(gap.abs() < 6.0e-3, "pair {k}: the gap is {gap}");
+        assert!(speed(state).length() < 0.02, "pair {k} still moves");
+    }
 }

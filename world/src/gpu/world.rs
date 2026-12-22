@@ -413,13 +413,28 @@ impl Stage {
 }
 
 impl Pipelines {
-    /// The stages that know hulls. The first call takes a moment.
+    /// Get ready for convex hulls. Otherwise the first world to hold one does
+    /// this, and the driver can take seconds for it on the first run on a
+    /// machine. Any thread can call this.
+    pub fn prepare_hulls(&self) {
+        self.with_hulls();
+    }
+
+    /// The stages that know hulls.
     fn with_hulls(&self) -> &[Stage; 2] {
         self.with_hulls.get_or_init(|| {
             let module = world_module(&self.device, include_str!("hulls.wgsl"));
-            [("find_contacts", FIND_CONTACTS), ("sweep", SWEEP)].map(|(entry, bindings)| {
+            let stage = |entry, bindings| {
                 Stage::new(&self.device, &self.numbers, &module, entry, bindings, true)
-            })
+            };
+            #[cfg(not(target_family = "wasm"))]
+            return std::thread::scope(|threads| {
+                let sweep = threads.spawn(|| stage("sweep", SWEEP));
+                let contacts = stage("find_contacts", FIND_CONTACTS);
+                [contacts, sweep.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))]
+            });
+            #[cfg(target_family = "wasm")]
+            [stage("find_contacts", FIND_CONTACTS), stage("sweep", SWEEP)]
         })
     }
 

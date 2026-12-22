@@ -2,7 +2,8 @@
 // use this. A hull lies in a texture, as the stages have no room for more
 // buffers: the numbers of its corners, faces and edges, then the corners, a
 // plane for each face, where its corners are in the list and how many, that
-// list, and for each edge its corners and faces.
+// list, for each edge its corners and faces, and where each edge goes and its
+// length.
 
 const HULL_ROW: u32 = 2048u;
 // The most corners of a face.
@@ -97,6 +98,17 @@ fn edge_of(s: Solid, f: Flat, at: u32) -> Edge {
         s.axes[u] * select(-1.0, 1.0, (at & 1u) != 0u), s.axes[v] * select(-1.0, 1.0, (at & 2u) != 0u));
 }
 
+// From one end of an edge to the other, and its length.
+fn edge_along(s: Solid, f: Flat, at: u32) -> vec4<f32> {
+    if (f.kind == HULL) {
+        let along = texel(f.first_edge + f.edges + at);
+        return vec4<f32>(s.axes * along.xyz, along.w);
+    }
+    let axis = at / 4u;
+    let long = 2.0 * s.size[axis];
+    return vec4<f32>(s.axes[axis] * long, long);
+}
+
 // Whether an edge is what the solid has farthest along a direction across it.
 fn leads(edge: Edge, out: vec3<f32>) -> bool {
     let along = edge.last - edge.first;
@@ -114,44 +126,77 @@ fn reach_along(s: Solid, f: Flat, out: vec3<f32>) -> f32 {
     return most;
 }
 
+// Whether a direction between the normals beside an edge goes farther than a
+// limit along `there`.
+fn may_reach(edge: Edge, there: vec3<f32>, limit: f32) -> bool {
+    let x = dot(edge.one, there);
+    let y = dot(edge.two, there);
+    if (max(x, y) > limit) { return true; }
+    let bend = dot(edge.one, edge.two);
+    // The best one lies between them.
+    if (x <= bend * y || y <= bend * x) { return false; }
+    return x * x + y * y - 2.0 * bend * x * y > limit * abs(limit) * (1.0 - bend * bend);
+}
+
 // The direction along which two solids are the farthest apart, like
-// `apart_cuboids`. `a` and `b` tell which faces or edges.
-fn apart_flats(a: Solid, fa: Flat, b: Solid, fb: Flat) -> Axis {
+// `apart_cuboids`. `a` and `b` tell which faces or edges. If faces show that
+// they are farther apart than `enough`, the edges are left out.
+fn apart_flats(a: Solid, fa: Flat, b: Solid, fb: Flat, enough: f32) -> Axis {
     let between = b.center - a.center;
     let slack = 0.01 * min(fa.thin, fb.thin);
     var best = Axis(vec3<f32>(0.0, 1.0, 0.0), -1.0e30, 0u, 0u, 0u);
+    // Radii of balls that fit into the solids.
+    var inner = vec2<f32>(1.0e30);
     for (var at = 0u; at < fa.faces; at += 1u) {
         let plane = face(a, fa, at);
+        inner.x = min(inner.x, plane.w);
         let gap = dot(between, plane.xyz) - plane.w - reach_along(b, fb, -plane.xyz);
         if (gap > best.gap) { best = Axis(plane.xyz, gap, 0u, at, 0u); }
     }
     var second = Axis(best.normal, -1.0e30, 1u, 0u, 0u);
     for (var at = 0u; at < fb.faces; at += 1u) {
         let plane = face(b, fb, at);
+        inner.y = min(inner.y, plane.w);
         let gap = -dot(between, plane.xyz) - plane.w - reach_along(a, fa, -plane.xyz);
         if (gap > second.gap) { second = Axis(-plane.xyz, gap, 1u, 0u, at); }
     }
     if (second.gap > best.gap + slack) { best = second; }
+    if (max(best.gap, second.gap) > enough) { return best; }
+    // Seen from the axes of the second solid.
     var edge = Axis(best.normal, -1.0e30, 2u, 0u, 0u);
+    var other = a;
+    other.axes = transpose(b.axes) * a.axes;
+    var home = b;
+    home.axes = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let local = between * b.axes;
+    // To be better than a face an edge has to look at the other solid.
+    let least = best.gap + 2.0 * slack + inner.x + inner.y - 1.0e-4;
+    var chosen = array<u32, 6>();
+    for (var j = 0u; j < fb.edges; j += 1u) {
+        if (may_reach(edge_of(home, fb, j), -local, least)) { chosen[j >> 5u] |= 1u << (j & 31u); }
+    }
     for (var i = 0u; i < fa.edges; i += 1u) {
-        let one = edge_of(a, fa, i);
+        let one = edge_of(other, fa, i);
+        if (!may_reach(one, local, least)) { continue; }
         let u = one.last - one.first;
-        let long = length(u);
-        for (var j = 0u; j < fb.edges; j += 1u) {
-            let two = edge_of(b, fb, j);
-            let v = two.last - two.first;
-            var normal = cross(u, v);
+        let long = 0.02 * length(u);
+        for (var word = 0u; word < 6u; word += 1u) { for (var bits = chosen[word]; bits != 0u; bits &= bits - 1u) {
+            let j = 32u * word + firstTrailingBit(bits);
+            let v = edge_along(home, fb, j);
+            var normal = cross(u, v.xyz);
             let steep = length(normal);
-            if (steep <= 0.02 * long * length(v)) { continue; }
+            if (steep <= long * v.w) { continue; }
             normal /= steep;
             // Out of the first solid.
             normal *= select(-1.0, 1.0, dot(normal, one.first) >= 0.0);
             if (!leads(one, normal)) { continue; }
+            let two = edge_of(home, fb, j);
             if (!leads(two, -normal)) { continue; }
-            let gap = dot(between + two.first - one.first, normal);
+            let gap = dot(local + two.first - one.first, normal);
             if (gap > edge.gap) { edge = Axis(normal, gap, 2u, i, j); }
-        }
+        } }
     }
+    edge.normal = b.axes * edge.normal;
     if (edge.gap > best.gap + 2.0 * slack) { best = edge; }
     return best;
 }
@@ -279,7 +324,7 @@ fn touch_flats(a: Solid, b: Solid, reach: f32, closing: f32) -> Manifold {
     var m: Manifold;
     let fa = flat_of(a);
     let fb = flat_of(b);
-    let best = apart_flats(a, fa, b, fb);
+    let best = apart_flats(a, fa, b, fb, reach);
     m.normal = best.normal;
     if (best.gap > reach) { return m; }
     if (best.kind == 2u) {
@@ -571,7 +616,8 @@ fn apart_hull(a: Solid, b: Solid) -> Apart {
         let near = near_hull(b, a, flat_of(a));
         return Apart(near.out, near.gap);
     }
-    let found = apart_flats(a, flat_of(a), b, flat_of(b));
+    // What moves goes on by no more than the gap, for which less will do.
+    let found = apart_flats(a, flat_of(a), b, flat_of(b), REACH);
     return Apart(found.normal, found.gap);
 }
 
@@ -584,3 +630,4 @@ fn apart_any(a: Solid, b: Solid) -> Apart {
     if (a.kind == HULL || b.kind == HULL) { return apart_hull(a, b); }
     return apart(a, b);
 }
+// 

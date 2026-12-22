@@ -43,6 +43,11 @@ fn main() {
     let (device, queue) = pollster::block_on(request_device()).expect("a GPU");
     let pipelines = Arc::new(Pipelines::new(&device));
     let falls = parts(&kind);
+    if kind == "hulls" {
+        let start = Instant::now();
+        pipelines.prepare_hulls();
+        println!("ready for hulls after {:.1} s", start.elapsed().as_secs_f64());
+    }
     let slots = (count * falls.len() as u32 + 64).min(65_535);
     let capacity = Capacity { pairs: slots * 24, contacts: slots * 9, ..Capacity::bodies(slots) };
     let settings = Settings { substeps: 4, ..Settings::default() };
@@ -82,6 +87,12 @@ fn main() {
             world.add_with(Body::dynamic().position(place).rotation(turn), &falls).unwrap()
         })
         .collect();
+    // The first step gets the pipelines ready.
+    let start = Instant::now();
+    world.step(1.0 / 60.0).unwrap();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let first = start.elapsed().as_secs_f64() * 1.0e3;
+    let mut all = Vec::new();
     let mut lost = [0u64; 4];
     let (mut most, mut colors, mut slowest) = (0, 0, 0.0f64);
     let start = Instant::now();
@@ -90,16 +101,20 @@ fn main() {
         let step = Instant::now();
         world.step(1.0 / 60.0).unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        slowest = slowest.max(step.elapsed().as_secs_f64() * 1.0e3);
+        let took = step.elapsed().as_secs_f64() * 1.0e3;
+        slowest = slowest.max(took);
+        all.push(took);
         let status = world.status().0;
         let now = [status.lost_neighbors, status.lost_pairs, status.lost_contacts, status.broken];
         lost.iter_mut().zip(now).for_each(|(sum, lost)| *sum += u64::from(lost));
         most = most.max(status.contacts);
         colors = colors.max(status.colors);
     }
+    let end = &all[all.len().saturating_sub(60)..];
+    let end = end.iter().sum::<f64>() / end.len() as f64;
     let mean = start.elapsed().as_secs_f64() * 1.0e3 / f64::from(steps);
     println!(
-        "{count} {kind}: {mean:.2} ms/step, slowest {slowest:.1}; up to {most} contacts and {colors} colors; lost neighbors, pairs, contacts, broken {lost:?}"
+        "{count} {kind}: {mean:.2} ms/step, {end:.2} in the last second, slowest {slowest:.1}, first {first:.0}; up to {most} contacts and {colors} colors; lost neighbors, pairs, contacts, broken {lost:?}"
     );
     let states = world.read_states();
     let poses: Vec<Pose> = bodies

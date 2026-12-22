@@ -81,7 +81,12 @@ impl Hull {
         texels.extend(planes);
         texels.extend(lists);
         texels.extend(indices.as_chunks::<4>().0);
+        let along = |edge: &Texel| corners[edge[1] as usize] - corners[edge[0] as usize];
+        let alongs: Vec<Texel> =
+            edges.iter().map(|edge| along(edge).extend(along(edge).length()).to_array()).collect();
         texels.extend(edges);
+        // Most pairs of edges are out after a look at where they go.
+        texels.extend(alongs);
         Ok(Self {
             middle,
             size: corners.iter().fold(Vec3::ZERO, |most, corner| most.max(corner.abs())),
