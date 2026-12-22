@@ -3,6 +3,7 @@
 use super::{
     elastic::due_steps,
     math::{bounded, Mat3, Vec3},
+    surface::march,
     SurfaceVertex,
 };
 
@@ -252,89 +253,4 @@ impl Slime {
         }
         march(&field, [N; 3], ORIGIN, H, 1.3)
     }
-}
-
-/// Triangles where a sampled field crosses a level, by marching tetrahedra.
-/// Normals point toward lower values.
-pub(crate) fn march(
-    field: &[f32],
-    size: [i32; 3],
-    origin: Vec3,
-    spacing: f32,
-    level: f32,
-) -> Vec<SurfaceVertex> {
-    const TETRAHEDRA: [[usize; 4]; 6] =
-        [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7], [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]];
-    const EDGES: [[usize; 2]; 6] = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
-    let value = |node: [i32; 3]| {
-        let [x, y, z]: [i32; 3] = std::array::from_fn(|k| node[k].clamp(0, size[k] - 1));
-        field[((z * size[1] + y) * size[0] + x) as usize]
-    };
-    let mut result = Vec::new();
-    for step in 0..(size[0] - 1) * (size[1] - 1) * (size[2] - 1) {
-        let row = step / (size[0] - 1);
-        let cell = [step % (size[0] - 1), row % (size[1] - 1), row / (size[1] - 1)];
-        let nodes: [[i32; 3]; 8] =
-            std::array::from_fn(|c| std::array::from_fn(|k| cell[k] + (c as i32 >> k & 1)));
-        let values = nodes.map(|node| value(node) - level);
-        let inside = values.iter().filter(|value| **value >= 0.0).count();
-        if inside == 0 || inside == 8 {
-            continue;
-        }
-        let positions = nodes.map(|node| origin + Vec3::from(node.map(|i| i as f32)) * spacing);
-        let normals = nodes.map(|[x, y, z]| {
-            Vec3::new(
-                value([x - 1, y, z]) - value([x + 1, y, z]),
-                value([x, y - 1, z]) - value([x, y + 1, z]),
-                value([x, y, z - 1]) - value([x, y, z + 1]),
-            )
-        });
-        for tetrahedron in TETRAHEDRA {
-            let mut points: Vec<SurfaceVertex> = Vec::with_capacity(4);
-            for edge in EDGES {
-                let [a, b] = edge.map(|corner| tetrahedron[corner]);
-                if (values[a] >= 0.0) == (values[b] >= 0.0) {
-                    continue;
-                }
-                let t = values[a] / (values[a] - values[b]);
-                let position = positions[a] + (positions[b] - positions[a]) * t;
-                let normal = normals[a] + (normals[b] - normals[a]) * t;
-                points.push(SurfaceVertex {
-                    position,
-                    normal: if normal.length_squared() > 1e-12 {
-                        normal / normal.length()
-                    } else {
-                        Vec3::Z
-                    },
-                    uv: [position.x + position.z * 0.67, position.y + position.z * 0.43],
-                });
-            }
-            if points.len() == 4 {
-                // Put the corners of a quadrilateral in order around its center.
-                let center =
-                    points.iter().fold(Vec3::ZERO, |sum, point| sum + point.position * 0.25);
-                let [a, b, c] = [0, 1, 2].map(|i| points[i].position);
-                let normal = (b - a).cross(c - a);
-                if normal.length_squared() < 1e-14 || (a - center).length_squared() < 1e-14 {
-                    continue;
-                }
-                let u = (a - center) / (a - center).length();
-                let v = (normal / normal.length()).cross(u);
-                let angle = |point: &SurfaceVertex| {
-                    let delta = point.position - center;
-                    delta.dot(v).atan2(delta.dot(u))
-                };
-                points.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
-            }
-            for i in 1..points.len().saturating_sub(1) {
-                let [a, mut b, mut c] = [points[0], points[i], points[i + 1]];
-                let face = (b.position - a.position).cross(c.position - a.position);
-                if face.dot(a.normal + b.normal + c.normal) < 0.0 {
-                    std::mem::swap(&mut b, &mut c);
-                }
-                result.extend([a, b, c]);
-            }
-        }
-    }
-    result
 }

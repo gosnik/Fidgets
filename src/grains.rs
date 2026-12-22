@@ -1,25 +1,22 @@
 //! GPU grains with friction and contact history (DEM).
 
-use std::num::NonZeroU64;
-
 use bytemuck::{Pod, Zeroable};
 use wgpu::BufferUsages as Usage;
 
 use crate::{
-    cpu::{
-        CollisionFilter, GrainDesc, GrainId, GrainLimits, GrainState, Quat, Shape, Slots,
-        StepFailure, Vec3,
+    cpu::{GrainDesc, GrainId, GrainLimits, GrainState, Quat, Slots, StepFailure, Vec3},
+    kernel::{
+        dispatch, fixed_scale, read_ranges, step_subdivided, unpack_records, Kernels, Scans,
+        Subdivided,
     },
-    gpu::readback,
     robot::{allocate, upload},
+    solid::{pack_solids, unpack_fixed, unpack_reactions, SUM_WORDS, TOTAL_WORDS},
     world::{lane, xyz},
-    Error, GpuContext, StepReport, WorldStatus,
+    Error, GpuContext, Solid, SolidReaction, StepReport, WorldStatus,
 };
 
-const WORKGROUP_SIZE: u32 = 64;
-const SCAN_RUN: u32 = 64;
 const MAX_SOLIDS: usize = 4096;
-const CONTACT_BYTES: usize = size_of::<ContactRecord>();
+const CONTACT_BYTES: u64 = size_of::<ContactRecord>() as u64;
 const STATE_BYTES: u64 = size_of::<StateRecord>() as u64;
 const STATUS_WORDS: usize = 8;
 
@@ -60,35 +57,6 @@ impl GrainSettings {
     }
 }
 
-/// A fixed or prescribed box or sphere that grains touch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GrainSolid {
-    pub shape: Shape,
-    /// Edge lengths of a box. A sphere takes its diameter from X.
-    pub size: Vec3,
-    pub position: Vec3,
-    pub rotation: Quat,
-    pub velocity: Vec3,
-    pub angular_velocity: Vec3,
-    pub friction: f32,
-    pub filter: CollisionFilter,
-}
-
-impl Default for GrainSolid {
-    fn default() -> Self {
-        Self {
-            shape: Shape::Box,
-            size: Vec3::ONE,
-            position: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-            friction: 0.5,
-            filter: CollisionFilter::default(),
-        }
-    }
-}
-
 /// A persistent force on one grain, with an optional spring and damper that
 /// pull a point of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,21 +91,13 @@ pub struct GrainContactSample {
     pub displacement: Vec3,
 }
 
-/// Impulse on a solid since the world began, with its moment about the
-/// center of the solid.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GrainReaction {
-    pub impulse: Vec3,
-    pub angular_impulse: Vec3,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrainSnapshot {
     pub grains: Vec<(GrainId, GrainState)>,
     /// Ordered by grain. Two touching grains each report the contact.
     pub contacts: Vec<GrainContactSample>,
     /// One per solid.
-    pub reactions: Vec<GrainReaction>,
+    pub reactions: Vec<SolidReaction>,
     /// Pairs in contact in the last attempted step.
     pub contact_count: u32,
     /// Contacts that continue from the step before, once per grain.
@@ -177,18 +137,6 @@ struct StateRecord {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct SolidRecord {
-    position_shape: [f32; 4],
-    half_radius: [f32; 4],
-    rotation: [f32; 4],
-    velocity_mass: [f32; 4],
-    spin_friction: [f32; 4],
-    inertia: [f32; 4],
-    filter: [u32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 struct ContactRecord {
     key: [u32; 4],
     normal: [f32; 4],
@@ -217,7 +165,7 @@ struct Params {
 }
 
 pub(crate) struct GrainPipelines {
-    layouts: [wgpu::BindGroupLayout; 2],
+    kernels: Kernels,
     begin: wgpu::ComputePipeline,
     clear_cells: wgpu::ComputePipeline,
     count_cells: wgpu::ComputePipeline,
@@ -235,52 +183,22 @@ pub(crate) struct GrainPipelines {
 
 impl GrainPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Fidgets grains"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("grains.wgsl").into()),
-        });
-        let entry = |binding, ty, has_dynamic_offset| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size: None },
-            count: None,
-        };
-        let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
-        let state: Vec<_> = [true, false, false, false, false, false, true, false]
-            .into_iter()
-            .zip(0..)
-            .map(|(read_only, binding)| entry(binding, storage(read_only), false))
-            .chain([entry(8, wgpu::BufferBindingType::Uniform, false)])
-            .collect();
-        let batch = [entry(0, wgpu::BufferBindingType::Uniform, true)];
-        let layouts = [&state[..], &batch].map(|entries| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Fidgets grains"),
-                entries,
-            })
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Fidgets grains"),
-            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
-            immediate_size: 0,
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let source = concat!(
+            include_str!("fixed.wgsl"),
+            include_str!("solid.wgsl"),
+            include_str!("scan.wgsl"),
+            include_str!("grains.wgsl"),
+        );
+        let read_only = [true, false, false, false, false, false, true, false];
+        let kernels = Kernels::new(device, "Fidgets grains", source, &read_only, true);
+        let pipeline = |entry| kernels.pipeline(device, entry);
         Self {
             begin: pipeline("grain_begin"),
             clear_cells: pipeline("grain_clear_cells"),
             count_cells: pipeline("grain_count_cells"),
             fill_cells: pipeline("grain_fill_cells"),
-            scan_up: pipeline("grain_scan_up"),
-            scan_down: pipeline("grain_scan_down"),
+            scan_up: pipeline("scan_up"),
+            scan_down: pipeline("scan_down"),
             count_contacts: pipeline("grain_count_contacts"),
             kick: pipeline("grain_kick"),
             kick_solids: pipeline("grain_kick_solids"),
@@ -288,40 +206,9 @@ impl GrainPipelines {
             check: pipeline("grain_check"),
             commit: pipeline("grain_commit"),
             accept: pipeline("grain_accept"),
-            layouts,
+            kernels,
         }
     }
-}
-
-/// One pass over runs of a prefix sum.
-#[derive(Clone, Copy)]
-struct ScanPass {
-    up: bool,
-    /// Index of its uniform slot.
-    slot: u32,
-    runs: u32,
-}
-
-/// Append the passes that sum `count` words from `base` in place.
-fn plan_scan(batches: &mut Vec<[u32; 4]>, base: u32, count: u32, half: u32) -> Vec<ScanPass> {
-    let mut passes = Vec::new();
-    let mut level = [base, count, 1, half];
-    loop {
-        let slot = batches.len() as u32;
-        batches.push(level);
-        passes.push(ScanPass { up: true, slot, runs: level[1].div_ceil(SCAN_RUN) });
-        if level[1] <= SCAN_RUN {
-            break;
-        }
-        level = [base, level[1] / SCAN_RUN, level[2] * SCAN_RUN, half];
-    }
-    for index in (0..passes.len()).rev() {
-        let pass = passes[index];
-        if pass.runs > 1 {
-            passes.push(ScanPass { up: false, runs: pass.runs - 1, ..pass });
-        }
-    }
-    passes
 }
 
 /// Compliant grains in GPU storage, with boxes and spheres around them. A step
@@ -332,7 +219,7 @@ pub struct GrainWorld {
     settings: GrainSettings,
     params: Params,
     grains: Slots<GrainDesc>,
-    solids: Vec<GrainSolid>,
+    solids: Vec<Solid>,
     world: u32,
     records: wgpu::Buffer,
     states: wgpu::Buffer,
@@ -343,10 +230,9 @@ pub struct GrainWorld {
     loads: wgpu::Buffer,
     status: wgpu::Buffer,
     uniform: wgpu::Buffer,
-    bindings: [wgpu::BindGroup; 2],
-    batch_stride: u32,
-    cell_scan: Vec<ScanPass>,
-    range_scans: [Vec<ScanPass>; 2],
+    bindings: wgpu::BindGroup,
+    /// Over the cells, then over each half of the contact ranges.
+    scans: Scans,
     /// Rejected attempts of [`step`](Self::step).
     restarts: u32,
 }
@@ -356,7 +242,7 @@ impl GrainWorld {
     pub fn new(
         context: &GpuContext,
         settings: GrainSettings,
-        solids: &[GrainSolid],
+        solids: &[Solid],
     ) -> Result<Self, Error> {
         settings.validate()?;
         let limits = settings.limits;
@@ -366,18 +252,13 @@ impl GrainWorld {
         {
             return Err(Error::InvalidInput("too many solids for the grain boundary limit"));
         }
-        let mut solid_records = solids.iter().map(pack_solid).collect::<Result<Vec<_>, _>>()?;
-        solid_records.extend_from_within(..);
-        if solid_records.is_empty() {
-            solid_records.push(SolidRecord::zeroed());
-        }
-
+        let solid_records = pack_solids(solids)?;
         let device = &context.device;
         let device_limits = device.limits();
         // Each contact counts for both of its grains.
         let directed = 2 * limits.contacts;
         let cells = (2 * capacity).next_power_of_two().max(64);
-        let contact_bytes = 2 * u64::from(directed) * CONTACT_BYTES as u64;
+        let contact_bytes = 2 * u64::from(directed) * CONTACT_BYTES;
         let largest = contact_bytes.max(2 * STATE_BYTES * u64::from(capacity));
         if device_limits.max_storage_buffers_per_shader_stage < 8
             || device_limits.max_uniform_buffers_per_shader_stage < 2
@@ -386,17 +267,7 @@ impl GrainWorld {
         {
             return Err(Error::DeviceLimits);
         }
-        let mut batches = Vec::new();
-        let cell_scan = plan_scan(&mut batches, 0, cells + 1, 0);
         let ranges = cells + 1 + capacity;
-        let range_scans = [0, 1]
-            .map(|half| plan_scan(&mut batches, ranges + half * capacity, capacity, half + 1));
-        let batch_stride = device_limits.min_uniform_buffer_offset_alignment.max(16);
-        let mut batch_bytes = vec![0u8; batches.len() * batch_stride as usize];
-        for (slot, batch) in batch_bytes.chunks_exact_mut(batch_stride as usize).zip(&batches) {
-            slot[..16].copy_from_slice(bytemuck::bytes_of(batch));
-        }
-
         let storage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
         let buffer = |label, size| allocate(device, label, size, storage);
         let count = u64::from(capacity);
@@ -405,7 +276,10 @@ impl GrainWorld {
         let index = buffer("Fidgets grain index", 4 * u64::from(ranges + 2 * capacity));
         let contacts = buffer("Fidgets grain contacts", contact_bytes);
         let solid_buffer = upload(device, "Fidgets grain solids", &solid_records, storage);
-        let reactions = buffer("Fidgets grain reactions", 4 * (24 * solids.len() as u64 + 2));
+        let reactions = buffer(
+            "Fidgets grain reactions",
+            4 * ((SUM_WORDS + TOTAL_WORDS) * solids.len() as u64 + 2),
+        );
         let loads = buffer("Fidgets grain loads", count * size_of::<LoadRecord>() as u64);
         let status = buffer("Fidgets grain status", 4 * STATUS_WORDS as u64);
         let params = Params {
@@ -415,43 +289,26 @@ impl GrainWorld {
         };
         let uniform =
             upload(device, "Fidgets grain settings", &[params], Usage::UNIFORM | Usage::COPY_DST);
-        let batch_buffer = upload(device, "Fidgets grain scans", &batch_bytes, Usage::UNIFORM);
-        let pipelines = context.grains();
-        let buffers = [
-            &records,
-            &states,
-            &index,
-            &contacts,
-            &solid_buffer,
-            &reactions,
-            &loads,
-            &status,
-            &uniform,
-        ];
-        let state = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Fidgets grain world"),
-            layout: &pipelines.layouts[0],
-            entries: &buffers
-                .into_iter()
-                .zip(0..)
-                .map(|(buffer, binding)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect::<Vec<_>>(),
-        });
-        let batch = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Fidgets grain scans"),
-            layout: &pipelines.layouts[1],
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &batch_buffer,
-                    offset: 0,
-                    size: NonZeroU64::new(16),
-                }),
-            }],
-        });
+        let kernels = &context.grains().kernels;
+        let bindings = kernels.bind(
+            device,
+            &[
+                &records,
+                &states,
+                &index,
+                &contacts,
+                &solid_buffer,
+                &reactions,
+                &loads,
+                &status,
+                &uniform,
+            ],
+        );
+        let scans = Scans::new(
+            device,
+            kernels,
+            &[[0, cells + 1, 0], [ranges, capacity, 1], [ranges + capacity, capacity, 2]],
+        );
         let mut world = Self {
             context: context.clone(),
             settings,
@@ -468,10 +325,8 @@ impl GrainWorld {
             loads,
             status,
             uniform,
-            bindings: [state, batch],
-            batch_stride,
-            cell_scan,
-            range_scans,
+            bindings,
+            scans,
             restarts: 0,
         };
         world.write_params(settings.dt);
@@ -519,12 +374,15 @@ impl GrainWorld {
         }
         // Fixed-point sums leave room for many contacts at the overlap limit.
         let depth = limits.overlap * radii[1];
-        let scale = |value: f32| (1024.0 / value).log2().floor().clamp(-60.0, 60.0).exp2();
         self.params.gravity_dt = lane(settings.gravity, dt);
         self.params.limits =
             [limits.stability, limits.overlap, limits.travel, (-settings.damping * dt).exp()];
-        self.params.radii =
-            [radii[0], radii[1], scale(stiffest * depth * dt), scale(stiffest * depth * depth)];
+        self.params.radii = [
+            radii[0],
+            radii[1],
+            fixed_scale(stiffest * depth * dt, 1024.0),
+            fixed_scale(stiffest * depth * depth, 1024.0),
+        ];
         self.context.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
     }
 
@@ -603,8 +461,8 @@ impl GrainWorld {
     }
 
     /// Place a solid and prescribe its motion from there on.
-    pub fn set_solid(&mut self, index: usize, solid: GrainSolid) -> Result<(), Error> {
-        let record = pack_solid(&solid)?;
+    pub fn set_solid(&mut self, index: usize, solid: Solid) -> Result<(), Error> {
+        let record = solid.pack()?;
         *self.solids.get_mut(index).ok_or(Error::InvalidInput("no such solid"))? = solid;
         self.write_slot(&self.solid_buffer, index as u32, &record);
         Ok(())
@@ -625,38 +483,12 @@ impl GrainWorld {
     /// the GPU. If even those steps are rejected, the accepted ones stay and the
     /// world is frozen.
     pub fn step(&mut self, levels: u32) -> Result<StepReport, Error> {
-        if levels > 16 {
-            return Err(Error::InvalidInput("at most 16 grain subdivisions"));
-        }
-        let mut report = StepReport { attempts: 0, subdivision_level: 0, restarts: self.restarts };
-        let mut rest = 1;
-        let [_, mut completed, ..] = self.read_status()?;
-        loop {
-            report.attempts += 1;
-            self.write_params(self.settings.dt / (1u32 << report.subdivision_level) as f32);
-            self.advance(rest)?;
-            let [fault, now, ..] = self.read_status()?;
-            rest -= now.wrapping_sub(completed);
-            completed = now;
-            if fault == 0 || report.subdivision_level == levels {
-                if fault != 0 {
-                    self.restarts += 1;
-                }
-                break;
-            }
-            self.restarts += 1;
-            report.subdivision_level += 1;
-            rest *= 2;
-            self.resume();
-        }
-        self.write_params(self.settings.dt);
-        report.restarts = self.restarts;
-        Ok(report)
+        step_subdivided(self, self.settings.dt, levels)
     }
 
     /// Continue from the last accepted step after a rejection.
     pub fn resume(&mut self) {
-        self.context.queue.write_buffer(&self.status, 0, &[0; 4]);
+        self.clear_fault();
     }
 
     /// Change the size of later steps.
@@ -670,56 +502,38 @@ impl GrainWorld {
 
     fn encode_step(&self, commands: &mut wgpu::CommandEncoder) {
         let mut pass = commands.begin_compute_pass(&Default::default());
+        let pass = &mut pass;
         let pipelines = self.context.grains();
+        let scan = [&pipelines.scan_up, &pipelines.scan_down];
         let [capacity, solids, cells, _] = self.params.counts;
-        pass.set_bind_group(0, &self.bindings[0], &[]);
-        pass.set_bind_group(1, &self.bindings[1], &[0]);
-        let run = |pass: &mut wgpu::ComputePass<'_>, pipeline, items: u32| {
-            pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(items.max(1).div_ceil(WORKGROUP_SIZE), 1, 1);
-        };
-        let scan = |pass: &mut wgpu::ComputePass<'_>, scans: &[ScanPass]| {
-            for scan in scans {
-                pass.set_bind_group(1, &self.bindings[1], &[scan.slot * self.batch_stride]);
-                run(
-                    pass,
-                    if scan.up { &pipelines.scan_up } else { &pipelines.scan_down },
-                    scan.runs,
-                );
-            }
-        };
+        pass.set_bind_group(0, &self.bindings, &[]);
+        self.scans.bind(pass);
         let build_cells = |pass: &mut wgpu::ComputePass<'_>| {
-            run(pass, &pipelines.clear_cells, cells + 1);
-            run(pass, &pipelines.count_cells, capacity);
-            scan(pass, &self.cell_scan);
-            run(pass, &pipelines.fill_cells, capacity);
+            dispatch(pass, &pipelines.clear_cells, cells + 1);
+            dispatch(pass, &pipelines.count_cells, capacity);
+            self.scans.run(pass, 0, scan);
+            dispatch(pass, &pipelines.fill_cells, capacity);
         };
-        run(&mut pass, &pipelines.begin, capacity.max(solids));
-        build_cells(&mut pass);
-        run(&mut pass, &pipelines.count_contacts, capacity);
+        dispatch(pass, &pipelines.begin, capacity.max(solids));
+        build_cells(pass);
+        dispatch(pass, &pipelines.count_contacts, capacity);
         // Only the GPU knows which half holds the new counts. It skips the other.
-        for scans in &self.range_scans {
-            scan(&mut pass, scans);
-        }
-        run(&mut pass, &pipelines.kick, capacity);
+        self.scans.run(pass, 1, scan);
+        self.scans.run(pass, 2, scan);
+        dispatch(pass, &pipelines.kick, capacity);
         if solids > 0 {
-            run(&mut pass, &pipelines.kick_solids, solids);
+            dispatch(pass, &pipelines.kick_solids, solids);
         }
-        run(&mut pass, &pipelines.drift, capacity);
-        build_cells(&mut pass);
-        run(&mut pass, &pipelines.check, capacity);
-        run(&mut pass, &pipelines.commit, capacity.max(solids));
-        run(&mut pass, &pipelines.accept, 1);
+        dispatch(pass, &pipelines.drift, capacity);
+        build_cells(pass);
+        dispatch(pass, &pipelines.check, capacity);
+        dispatch(pass, &pipelines.commit, capacity.max(solids));
+        dispatch(pass, &pipelines.accept, 1);
     }
 
     fn read_status(&self) -> Result<[u32; STATUS_WORDS], Error> {
-        let device = &self.context.device;
-        let size = 4 * STATUS_WORDS as u64;
-        let staging =
-            allocate(device, "Fidgets grain status", size, Usage::MAP_READ | Usage::COPY_DST);
-        let mut commands = device.create_command_encoder(&Default::default());
-        commands.copy_buffer_to_buffer(&self.status, 0, &staging, 0, size);
-        readback(&self.context, commands, &staging, size, bytemuck::pod_read_unaligned)
+        let range = (&self.status, 0, 4 * STATUS_WORDS as u64);
+        read_ranges(&self.context, &[range], |parts| bytemuck::pod_read_unaligned(parts[0]))
     }
 
     /// Four vec4 lanes per slot: position, velocity, angular velocity and
@@ -733,70 +547,39 @@ impl GrainWorld {
         let status = self.read_status()?;
         let [fault, completed_steps, half, contact_count, _, retained_histories, overlap, _] =
             status;
-        let device = &self.context.device;
         let [capacity, solids, cells, directed] = self.params.counts;
         let used = self.grains.len() as u64;
-        let state_bytes = used * STATE_BYTES;
-        let reaction_bytes = self.reactions.size();
-        let range_bytes = 4 * used;
-        let mut size = state_bytes + reaction_bytes + range_bytes;
-        let read = |size| {
-            allocate(device, "Fidgets grain snapshot", size, Usage::MAP_READ | Usage::COPY_DST)
-        };
-        let staging = read(size);
-        let mut commands = device.create_command_encoder(&Default::default());
-        if used > 0 {
-            commands.copy_buffer_to_buffer(&self.states, 0, &staging, 0, state_bytes);
-            let ranges = 4 * u64::from(cells + 1 + (1 + half) * capacity);
-            let to = state_bytes + reaction_bytes;
-            commands.copy_buffer_to_buffer(&self.index, ranges, &staging, to, range_bytes);
-        }
-        commands.copy_buffer_to_buffer(&self.reactions, 0, &staging, state_bytes, reaction_bytes);
-        let scale = self.params.radii[3];
+        let ranges = [
+            (&self.states, 0, used * STATE_BYTES),
+            (&self.reactions, 0, self.reactions.size()),
+            (&self.index, 4 * u64::from(cells + 1 + (1 + half) * capacity), 4 * used),
+        ];
         let (grains, reactions, elastic_energy, ends) =
-            readback(&self.context, commands, &staging, size, |bytes| {
-                let (states, rest) = bytes.split_at(state_bytes as usize);
-                let (reactions, ranges) = rest.split_at(reaction_bytes as usize);
-                let states: Vec<StateRecord> = states
-                    .chunks_exact(STATE_BYTES as usize)
-                    .map(bytemuck::pod_read_unaligned)
-                    .collect();
+            read_ranges(&self.context, &ranges, |parts| {
+                let states: Vec<StateRecord> = unpack_records(parts[0]);
                 let grains: Vec<_> = self
                     .grains
                     .iter()
                     .map(|(slot, desc)| (self.id(slot), unpack_state(&states[slot as usize], desc)))
                     .collect();
-                let words: Vec<u32> =
-                    reactions.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect();
-                let (solid_words, energy) = words.split_at(24 * solids as usize);
-                let reactions: Vec<_> = solid_words[16 * solids as usize..]
-                    .chunks_exact(8)
-                    .map(|row| {
-                        let at = |i: usize| f32::from_bits(row[i]);
-                        GrainReaction {
-                            impulse: Vec3::new(at(0), at(1), at(2)),
-                            angular_impulse: Vec3::new(at(3), at(4), at(5)),
-                        }
-                    })
-                    .collect();
-                let energy = (u64::from(energy[1]) << 32 | u64::from(energy[0])) as i64;
-                let energy = (energy as f64 / 2f64.powi(32) / f64::from(scale)) as f32;
-                let ends: Vec<u32> =
-                    ranges.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect();
-                (grains, reactions, energy, ends)
+                let words: Vec<u32> = unpack_records(parts[1]);
+                let solids = solids as usize;
+                let totals = SUM_WORDS as usize * solids;
+                let energy = totals + TOTAL_WORDS as usize * solids;
+                (
+                    grains,
+                    unpack_reactions(&words[totals..energy]),
+                    unpack_fixed([words[energy], words[energy + 1]], self.params.radii[3]) as f32,
+                    unpack_records::<u32>(parts[2]),
+                )
             })?;
         let count = ends.last().copied().unwrap_or(0).min(directed);
         let mut samples = Vec::new();
         if contacts && count > 0 && completed_steps > 0 {
-            size = u64::from(count) * CONTACT_BYTES as u64;
-            let staging = read(size);
-            let mut commands = device.create_command_encoder(&Default::default());
-            let from = u64::from(half) * u64::from(directed) * CONTACT_BYTES as u64;
-            commands.copy_buffer_to_buffer(&self.contacts, from, &staging, 0, size);
+            let from = u64::from(half) * u64::from(directed) * CONTACT_BYTES;
+            let range = (&self.contacts, from, u64::from(count) * CONTACT_BYTES);
             let records: Vec<ContactRecord> =
-                readback(&self.context, commands, &staging, size, |bytes| {
-                    bytes.chunks_exact(CONTACT_BYTES).map(bytemuck::pod_read_unaligned).collect()
-                })?;
+                read_ranges(&self.context, &[range], |parts| unpack_records(parts[0]))?;
             let mut start = 0;
             for (slot, &end) in (0..).zip(&ends) {
                 for record in &records[start as usize..end.min(count) as usize] {
@@ -835,6 +618,29 @@ impl GrainWorld {
     }
 }
 
+impl Subdivided for GrainWorld {
+    fn use_step(&mut self, dt: f32) {
+        self.write_params(dt);
+    }
+
+    fn queue_steps(&mut self, steps: u32) -> Result<(), Error> {
+        self.advance(steps)
+    }
+
+    fn progress(&self) -> Result<[u32; 2], Error> {
+        let [fault, completed, ..] = self.read_status()?;
+        Ok([fault, completed])
+    }
+
+    fn clear_fault(&mut self) {
+        self.context.queue.write_buffer(&self.status, 0, &[0; 4]);
+    }
+
+    fn restarts(&mut self) -> &mut u32 {
+        &mut self.restarts
+    }
+}
+
 /// The most fundamental reason of a fault word.
 fn failure(fault: u32) -> Option<StepFailure> {
     [
@@ -865,29 +671,4 @@ fn unpack_state(record: &StateRecord, desc: &GrainDesc) -> GrainState {
         rotation: Quat::from_array(record.rotation),
         ..desc.state().expect("live grains are valid")
     }
-}
-
-fn pack_solid(solid: &GrainSolid) -> Result<SolidRecord, Error> {
-    let small = |v: Vec3| v.to_array().iter().all(|x| x.abs() <= 1.0e6);
-    let size = if solid.shape == Shape::Sphere { Vec3::splat(solid.size.x) } else { solid.size };
-    if ![solid.position, solid.velocity, solid.angular_velocity].into_iter().all(small)
-        || !size.to_array().iter().all(|x| (1.0e-6..=1.0e6).contains(x))
-        || !(0.999..=1.001).contains(&solid.rotation.length_squared())
-        || !(0.0..=10.0).contains(&solid.friction)
-    {
-        return Err(Error::InvalidInput("invalid grain solid"));
-    }
-    let half = size * 0.5;
-    let sphere = solid.shape == Shape::Sphere;
-    let radius = if sphere { half.x } else { half.length() };
-    let CollisionFilter { category, mask, group } = solid.filter;
-    Ok(SolidRecord {
-        position_shape: lane(solid.position.to_array(), if sphere { 1.0 } else { 0.0 }),
-        half_radius: lane(half.to_array(), radius),
-        rotation: solid.rotation.normalize().to_array(),
-        velocity_mass: lane(solid.velocity.to_array(), 0.0),
-        spin_friction: lane(solid.angular_velocity.to_array(), solid.friction),
-        inertia: [0.0; 4],
-        filter: [category, mask, group as u32, 1],
-    })
 }

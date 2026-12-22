@@ -149,7 +149,7 @@ and spheres around the grains stand still or follow prescribed velocities, and
 the snapshot returns the impulse on each:
 
 ```rust
-let floor = GrainSolid { size: Vec3::new(8.0, 8.0, 1.0), ..GrainSolid::default() };
+let floor = Solid { size: Vec3::new(8.0, 8.0, 1.0), ..Solid::default() };
 let mut world = GrainWorld::new(&context, GrainSettings::default(), &[floor])?;
 let grain = world.create_grain(&GrainDesc {
     position: Vec3::new(0.0, 0.0, 0.6),
@@ -164,6 +164,26 @@ the stiffness, or would move or press grains too far, is rejected as a whole
 with a reason. `advance` then stops until `resume`, while `step` covers one
 interval and halves the step after each rejection. Grains can be added, removed
 and loaded with forces, torques or springs between steps.
+
+## Material points
+
+`MaterialWorld` steps up to 65,536 points of a viscoelastic material, such as
+slime, on the GPU (APIC/MPM). Points carry a neo-Hookean strain that relaxes
+into flow, and a grid of up to 262,144 nodes moves them. Boxes and spheres push
+the material with friction, and `set_target` pulls single points:
+
+```rust
+let settings = MaterialSettings::default();
+let mut slime = MaterialWorld::new(&context, settings, grid, &points, &[floor])?;
+slime.step(3)?;
+let mut skin = SurfaceMesher::new(&slime, surface, 100_000)?;
+skin.update();
+```
+
+`SurfaceMesher` wraps the points in a closed triangle surface for display. Its
+buffers can be drawn indirectly without a readback, and
+`MaterialSurface::extract` does the same on the CPU. Steps are rejected and
+divided as in a `GrainWorld`.
 
 ## CPU solvers
 
@@ -202,6 +222,11 @@ material points in one world with step halving, sleeping and stable handles.
   `coupling/dem_contact.cpp`. In place of the sorted pair lists of the
   `dem_*.glsl` shaders, each grain stores its own contacts and finds their
   history by partner. `tests/grains.rs` compares it with the CPU world.
+- `material.wgsl` follows `cpu/mpm.rs`, which ports `solvers/mpm.cpp`, with the
+  solids of `mpm_boundaries.glsl`. Points add to the grid in fixed point, not in
+  the sorted order of `mpm_transfer.glsl`, so sums conserve momentum and do not
+  depend on the order. `surface.wgsl` ports `mpm_surface_field.glsl` and
+  `mpm_surface_mesh.glsl`. `tests/material.rs` compares both with the CPU.
 - `cpu/world.rs` ports `PhysicsWorld`. `tests/cpu_world.rs` and
   `tests/cpu_toys.rs` compare it and the two toys with the C++ output.
 - `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and
@@ -222,8 +247,8 @@ centers along a Morton curve, fit a four-way tree of bounds over them and match
 the pairs found with the accepted ones to keep contact history. The solver
 runs eight parallel colors, then solves the bodies that found none in
 sequence. Revolute duals start cold each
-interval unless a scene enables warm starting. Material points and
-coupling between solvers run only on the CPU so far. Some feature contacts, including
+interval unless a scene enables warm starting. Coupling between
+solvers runs only on the CPU so far. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the
 actual triangles. Terrain contact searches a 64-cell window per axis based on

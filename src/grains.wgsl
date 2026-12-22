@@ -14,18 +14,6 @@ struct Grain {
     friction: f32, category: u32, mask: u32, group: i32,
 }
 struct State { position: vec4f, velocity: vec4f, spin: vec4f, rotation: vec4f, }
-// `w` lanes hold the shape, the bounding radius, inverse mass, friction, the
-// generation and the largest inverse inertia.
-struct Solid {
-    position_shape: vec4f,
-    half_radius: vec4f,
-    rotation: vec4f,
-    velocity_mass: vec4f,
-    spin_friction: vec4f,
-    inertia: vec4f,
-    // Category, mask, group and generation.
-    filter_bits: vec4u,
-}
 struct Contact {
     // Partner slot and kind, partner generation, own generation, box region.
     key: vec4u,
@@ -43,8 +31,6 @@ struct Params {
     radii: vec4f,  // smallest, largest, impulse and energy scale
     more: vec4u,   // neighbors
 }
-// `half` is one more than the half of the contact ranges to sum, or zero.
-struct Batch { base: u32, count: u32, stride: u32, half: u32, }
 
 @group(0) @binding(0) var<storage, read> grains: array<Grain>;
 // Accepted states, then the states in work.
@@ -75,23 +61,15 @@ const ANGULAR = 4u;
 const STABILITY = 8u;
 
 const SOLID = 0x80000000u;
-const SPHERE = 1.0;
 
 fn fail(reason: u32) { atomicOr(&status[FAULT], reason); }
 fn live() -> bool { return atomicLoad(&status[FAULT]) == 0u; }
+// Tells which prefix sum to skip. The accepted ranges are sums already.
+fn scan_skipped() -> bool { return batch.half == atomicLoad(&status[HALF]) + 1u; }
+
 fn finite(v: vec3f) -> bool { return all(abs(v) <= vec3f(3.4e38)); }
 fn work(slot: u32) -> u32 { return params.counts.x + slot; }
 fn solid_work(slot: u32) -> u32 { return params.counts.y + slot; }
-
-fn rotate(q: vec4f, v: vec3f) -> vec3f {
-    let t = cross(q.xyz, v) * 2.0;
-    return v + t * q.w + cross(q.xyz, t);
-}
-fn unrotate(q: vec4f, v: vec3f) -> vec3f { return rotate(vec4f(-q.xyz, q.w), v); }
-fn turned(q: vec4f, v: vec3f) -> vec4f {
-    let next = q + 0.5 * vec4f(q.w * v + cross(v, q.xyz), -dot(v, q.xyz));
-    return next * inverseSqrt(dot(next, next));
-}
 
 fn allowed(a: vec3u, b: vec3u) -> bool {
     if (a.z != 0u && a.z == b.z) { return bitcast<i32>(a.z) > 0; }
@@ -115,32 +93,6 @@ fn range_of(half: u32, slot: u32) -> vec2u {
     return vec2u(start, atomicLoad(&index[base]));
 }
 
-// The accepted ranges are sums already.
-fn scan_skipped() -> bool { return batch.half == atomicLoad(&status[HALF]) + 1u; }
-
-// Prefix sums in place. Every lane sums a run of 64 words at the batch's stride,
-// from narrow strides to wide ones, and then spreads the sums back.
-@compute @workgroup_size(64)
-fn grain_scan_up(@builtin(global_invocation_id) id: vec3u) {
-    let first = id.x * 64u;
-    if (first >= batch.count || scan_skipped()) { return; }
-    var sum = 0u;
-    for (var i = first; i < min(first + 64u, batch.count); i++) {
-        let at = batch.base + (i + 1u) * batch.stride - 1u;
-        sum += atomicLoad(&index[at]);
-        atomicStore(&index[at], sum);
-    }
-}
-@compute @workgroup_size(64)
-fn grain_scan_down(@builtin(global_invocation_id) id: vec3u) {
-    let first = (id.x + 1u) * 64u;
-    if (first >= batch.count || scan_skipped()) { return; }
-    let before = atomicLoad(&index[batch.base + first * batch.stride - 1u]);
-    for (var i = first; i < min(first + 63u, batch.count); i++) {
-        atomicAdd(&index[batch.base + (i + 1u) * batch.stride - 1u], before);
-    }
-}
-
 // Copy the accepted states to work and move prescribed solids.
 @compute @workgroup_size(64)
 fn grain_begin(@builtin(global_invocation_id) id: vec3u) {
@@ -151,15 +103,7 @@ fn grain_begin(@builtin(global_invocation_id) id: vec3u) {
     }
     if (id.x < params.counts.x) { states[work(id.x)] = states[id.x]; }
     if (id.x < params.counts.y) {
-        var solid = solids[id.x];
-        if (solid.velocity_mass.w == 0.0) {
-            let dt = params.gravity_dt.w;
-            solid.position_shape += vec4f(solid.velocity_mass.xyz * dt, 0.0);
-            if (any(solid.spin_friction.xyz != vec3f(0.0))) {
-                solid.rotation = turned(solid.rotation, solid.spin_friction.xyz * dt);
-            }
-        }
-        solids[solid_work(id.x)] = solid;
+        solids[solid_work(id.x)] = solid_moved(solids[id.x], params.gravity_dt.w);
         for (var i = 0u; i < 16u; i++) { atomicStore(&reactions[16u * id.x + i], 0u); }
     }
 }
@@ -360,32 +304,18 @@ fn clip(v: vec3f, limit: f32) -> vec3f {
     return v;
 }
 
-// Add to a 64-bit fixed-point sum, which does not depend on the order.
+// Add to a fixed-point sum.
 fn add_fixed(at: u32, value: f32) {
-    let size = abs(value);
-    if (!(size < 2.0e9)) {
+    let split = fixed_split(value);
+    if (split.z == 0u) {
         fail(NONFINITE);
         return;
     }
-    var high = u32(size);
-    var low = u32(fract(size) * 4294967296.0);
-    if (value < 0.0) {
-        low = ~low + 1u;
-        high = ~high + u32(low == 0u);
-    }
-    let carry = u32(atomicAdd(&reactions[at], low) > 0xffffffffu - low);
-    atomicAdd(&reactions[at + 1u], high + carry);
+    let carry = u32(atomicAdd(&reactions[at], split.x) > 0xffffffffu - split.x);
+    atomicAdd(&reactions[at + 1u], split.y + carry);
 }
 fn read_fixed(at: u32) -> f32 {
-    var low = atomicLoad(&reactions[at]);
-    var high = atomicLoad(&reactions[at + 1u]);
-    let negative = (high & 0x80000000u) != 0u;
-    if (negative) {
-        low = ~low + 1u;
-        high = ~high + u32(low == 0u);
-    }
-    let size = f32(high) + f32(low) / 4294967296.0;
-    return select(size, -size, negative);
+    return fixed_value(vec2u(atomicLoad(&reactions[at]), atomicLoad(&reactions[at + 1u])));
 }
 
 @compute @workgroup_size(64)

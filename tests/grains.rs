@@ -8,7 +8,7 @@ use fidgets_physics::{
         BodyDesc, CollisionFilter, GrainDesc, GrainLimits, GrainMaterial, GrainTarget, Motion,
         PhysicsWorld, Quat, Shape, StepFailure, Vec3, WorldConfig,
     },
-    GpuContext, GrainLoad, GrainPartner, GrainSettings, GrainSnapshot, GrainSolid, GrainWorld,
+    GpuContext, GrainLoad, GrainPartner, GrainSettings, GrainSnapshot, GrainWorld, Solid,
     WorldStatus,
 };
 
@@ -44,8 +44,8 @@ fn floating(grains: u32) -> GrainSettings {
     GrainSettings { gravity: [0.0; 3], ..settings(grains) }
 }
 
-fn floor() -> GrainSolid {
-    GrainSolid { size: v(8.0, 8.0, 1.0), position: v(0.0, 0.0, -0.5), ..GrainSolid::default() }
+fn floor() -> Solid {
+    Solid { size: v(8.0, 8.0, 1.0), position: v(0.0, 0.0, -0.5), ..Solid::default() }
 }
 
 fn pile([nx, ny, nz]: [u32; 3], base: Vec3) -> Vec<GrainDesc> {
@@ -68,7 +68,7 @@ fn ready(world: &mut GrainWorld) -> GrainSnapshot {
 /// Run both solvers and compare states, contacts and energy.
 fn compare(
     name: &str,
-    solids: &[GrainSolid],
+    solids: &[Solid],
     grains: &[GrainDesc],
     load: Option<GrainLoad>,
     steps: u32,
@@ -169,20 +169,20 @@ fn small_scenes_match_the_cpu_world() {
     compare("target", &[], &pair[..1], Some(load), 1600, 2.0e-5);
     let solids = [
         floor(),
-        GrainSolid {
+        Solid {
             size: v(0.5, 0.5, 0.3),
             position: v(0.0, 0.0, 0.22),
             rotation: Quat::from_xyzw(0.1, 0.0, 0.0, 1.0).normalize(),
             angular_velocity: v(0.0, 0.0, 0.5),
             friction: 0.8,
-            ..GrainSolid::default()
+            ..Solid::default()
         },
-        GrainSolid {
+        Solid {
             shape: Shape::Sphere,
             size: Vec3::splat(0.4),
             position: v(0.8, 0.0, 0.2),
             velocity: v(0.05, 0.0, 0.02),
-            ..GrainSolid::default()
+            ..Solid::default()
         },
     ];
     let rolling = |position, velocity, spin| GrainDesc {
@@ -335,10 +335,8 @@ fn shear_history_holds_a_grain_on_a_slope_only_below_the_friction_angle() {
 fn a_floor_carries_the_weight_of_a_settled_pile() {
     let mut settings = settings(64);
     settings.damping = 2.0;
-    let solids = [
-        floor(),
-        GrainSolid { filter: CollisionFilter { mask: 0, ..Default::default() }, ..floor() },
-    ];
+    let solids =
+        [floor(), Solid { filter: CollisionFilter { mask: 0, ..Default::default() }, ..floor() }];
     let mut world = GrainWorld::new(context(), settings, &solids).unwrap();
     let descs = pile([4, 4, 4], v(-0.2, -0.2, 0.058));
     let weight: f32 = descs.iter().map(|desc| desc.state().unwrap().mass * 9.81).sum();
@@ -513,10 +511,10 @@ fn the_largest_world_runs_within_default_device_limits() {
 
 #[test]
 fn invalid_grain_worlds_are_refused() {
-    let new = |settings, solids: &[GrainSolid]| GrainWorld::new(context(), settings, solids);
+    let new = |settings, solids: &[Solid]| GrainWorld::new(context(), settings, solids);
     assert!(new(GrainSettings { dt: 0.0, ..settings(4) }, &[]).is_err());
     assert!(new(GrainSettings { damping: f32::NAN, ..settings(4) }, &[]).is_err());
-    let flat = GrainSolid { size: v(1.0, 0.0, 1.0), ..GrainSolid::default() };
+    let flat = Solid { size: v(1.0, 0.0, 1.0), ..Solid::default() };
     assert!(new(settings(4), &[flat]).is_err());
     let mut few = settings(4);
     few.limits.boundary_visits = 7;

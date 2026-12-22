@@ -5,13 +5,17 @@ mod cord;
 pub mod cpu;
 mod gpu;
 mod grains;
+mod kernel;
 mod large;
 mod live;
+mod material;
 mod robot;
 mod robot_constraint;
 mod robot_hull;
 mod robot_interval;
 mod soft;
+mod solid;
+mod surface;
 mod world;
 
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
@@ -19,10 +23,10 @@ pub use cord::{CordSnapshot, CordWorld};
 pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
 pub use grains::{
-    GrainContactSample, GrainLoad, GrainPartner, GrainReaction, GrainSettings, GrainSnapshot,
-    GrainSolid, GrainWorld,
+    GrainContactSample, GrainLoad, GrainPartner, GrainSettings, GrainSnapshot, GrainWorld,
 };
 pub use live::{BodyId, ColliderId, ConstraintId, JointId, LiveWorld};
+pub use material::{MaterialSettings, MaterialSnapshot, MaterialTarget, MaterialWorld};
 pub use robot::{
     Collider, ColliderShape, ContactSample, JointFeedbackDrive, JointState, PairUsage,
     PositionMotor, RayHit, RayQuery, RevoluteJoint, RobotGpuContext, RobotMicrostep,
@@ -35,6 +39,8 @@ pub use robot_constraint::{
 };
 pub use robot_interval::{Activity, Impulse, ImpulsePoint, Sleeping, StepReport};
 pub use soft::{Platen, SoftNodeState, SoftSettings, SoftSnapshot, SoftWorld, SurfaceLimit};
+pub use solid::{Solid, SolidReaction};
+pub use surface::SurfaceMesher;
 pub use world::{Body, Plane, Settings, MAX_PLANES};
 
 /// Construction, validation, or device readback errors.

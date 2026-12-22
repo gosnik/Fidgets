@@ -8,6 +8,8 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     grains::GrainPipelines,
+    material::MaterialPipelines,
+    surface::SurfacePipelines,
     soft::SoftPipelines,
     world::{lane, valid_wrench, BodyRecord, PlaneRecord},
     Body, Error, Plane, Settings, MAX_PLANES,
@@ -70,6 +72,8 @@ pub struct GpuContext {
     soft: Arc<OnceLock<SoftPipelines>>,
     cord: Arc<OnceLock<wgpu::ComputePipeline>>,
     grains: Arc<OnceLock<GrainPipelines>>,
+    material: Arc<OnceLock<MaterialPipelines>>,
+    surface: Arc<OnceLock<SurfacePipelines>>,
     spin_readback: bool,
 }
 
@@ -80,6 +84,14 @@ impl GpuContext {
 
     pub(crate) fn grains(&self) -> &GrainPipelines {
         self.grains.get_or_init(|| GrainPipelines::new(&self.device))
+    }
+
+    pub(crate) fn material(&self) -> &MaterialPipelines {
+        self.material.get_or_init(|| MaterialPipelines::new(&self.device))
+    }
+
+    pub(crate) fn surface(&self) -> &SurfacePipelines {
+        self.surface.get_or_init(|| SurfacePipelines::new(&self.device))
     }
 
     pub(crate) fn cord(&self) -> &wgpu::ComputePipeline {
@@ -185,6 +197,8 @@ impl GpuContext {
             soft: Default::default(),
             cord: Default::default(),
             grains: Default::default(),
+            material: Default::default(),
+            surface: Default::default(),
             spin_readback: false,
         })
     }

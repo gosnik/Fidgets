@@ -16,6 +16,7 @@ mod mpm;
 mod rotation;
 mod sand;
 mod slime;
+mod surface;
 mod triangle;
 mod world;
 
@@ -29,9 +30,11 @@ pub use grains::{
     GrainTarget,
 };
 pub use math::{Mat3, Quat, Vec3};
+pub(crate) use mpm::mpm_timestep_limit;
 pub use mpm::{MpmBody, MpmGrid, MpmMaterial, MpmNode, MpmPoint};
 pub use sand::{SandGrain, SandTool, SandTray};
 pub use slime::{Slime, SlimePoint, SlimeTool};
+pub use surface::MaterialSurface;
 pub use world::{
     AdvanceResult, BodyDesc, BodyState, CollisionStatistics, CouplingStatus, CpuPolicy, CpuProfile,
     ImpulseCommand, InteractionGroup, JointDesc, KinematicCommand, MeshNodeTarget,
@@ -49,6 +52,14 @@ pub struct SurfaceVertex {
     pub position: Vec3,
     pub normal: Vec3,
     pub uv: [f32; 2],
+}
+
+impl SurfaceVertex {
+    /// Texture coordinates slant with the height.
+    pub(crate) fn textured(position: Vec3, normal: Vec3) -> Self {
+        let uv = [position.x + position.z * 0.67, position.y + position.z * 0.43];
+        Self { position, normal, uv }
+    }
 }
 
 /// Decides which surfaces collide.

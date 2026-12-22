@@ -330,6 +330,11 @@ impl MpmBody {
     }
 }
 
+/// Check the points of a new body and return its longest stable step.
+pub(crate) fn mpm_timestep_limit(grid: MpmGrid, points: &[MpmPoint]) -> Result<f32, Error> {
+    MpmBody::new(grid, points.to_vec()).map(|body| body.timestep_limit())
+}
+
 pub(crate) fn timestep_limit(points: &[MpmPoint], spacing: f32) -> f32 {
     points.iter().fold(f32::INFINITY, |limit, p| {
         let stiffness = p.material.lame_lambda + 2.0 * p.material.shear_modulus;
