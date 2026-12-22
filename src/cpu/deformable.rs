@@ -1,6 +1,8 @@
 //! XPBD soft bodies with distance and signed-volume constraints, ported from
 //! `solvers/deformable.cpp`.
 
+use std::sync::Arc;
+
 use super::{
     math::{finite, friction_disk, tangent, volume, Vec3},
     CollisionFilter,
@@ -202,7 +204,7 @@ struct Element<const N: usize> {
 /// the same prediction, then `finish`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoftBody {
-    pub(crate) description: SoftBodyDesc,
+    pub(crate) description: Arc<SoftBodyDesc>,
     pub(crate) nodes: Vec<SoftNode>,
     edges: Vec<Element<2>>,
     tetrahedra: Vec<Element<4>>,
@@ -237,7 +239,7 @@ impl SoftBody {
                 .collect(),
             edges: elements(&description.edges, description.edge_materials()),
             tetrahedra: elements(&description.tetrahedra, description.volume_materials()),
-            description,
+            description: Arc::new(description),
         })
     }
 

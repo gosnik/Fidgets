@@ -153,3 +153,111 @@ impl Mul for Mat3 {
         )
     }
 }
+
+fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat::from_xyzw(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    )
+}
+
+fn quat_length_squared(q: Quat) -> f32 {
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+}
+
+pub(crate) fn conjugate(q: Quat) -> Quat {
+    Quat::from_xyzw(-q.x, -q.y, -q.z, q.w)
+}
+
+pub(crate) fn normalize(q: Quat) -> Quat {
+    let length = quat_length_squared(q).sqrt();
+    Quat::from_xyzw(q.x / length, q.y / length, q.z / length, q.w / length)
+}
+
+/// Rotation vector from `b` to `a`, to first order.
+pub(crate) fn rotation_between(a: Quat, b: Quat) -> Vec3 {
+    let norm = quat_length_squared(b);
+    let inverse = Quat::from_xyzw(-b.x / norm, -b.y / norm, -b.z / norm, b.w / norm);
+    let delta = quat_mul(a, inverse);
+    Vec3::new(delta.x, delta.y, delta.z) * 2.0
+}
+
+/// Turn by a small rotation vector.
+pub(crate) fn turned(q: Quat, v: Vec3) -> Quat {
+    let d = quat_mul(Quat::from_xyzw(v.x, v.y, v.z, 0.0), q);
+    normalize(Quat::from_xyzw(q.x + d.x * 0.5, q.y + d.y * 0.5, q.z + d.z * 0.5, q.w + d.w * 0.5))
+}
+
+pub(crate) fn rotate(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3::new(q.x, q.y, q.z);
+    let t = u.cross(v) * 2.0;
+    v + t * q.w + u.cross(t)
+}
+
+pub(crate) fn transform(position: Vec3, rotation: Quat, v: Vec3) -> Vec3 {
+    rotate(rotation, v) + position
+}
+
+pub(crate) fn skew(r: Vec3) -> Mat3 {
+    Mat3([Vec3::new(0.0, -r.z, r.y), Vec3::new(r.z, 0.0, -r.x), Vec3::new(-r.y, r.x, 0.0)])
+}
+
+/// Two tangents that complete a normal.
+pub(crate) fn orthonormal(normal: Vec3) -> Mat3 {
+    let first = if normal.x.abs() > normal.z.abs() {
+        Vec3::new(-normal.y, normal.x, 0.0)
+    } else {
+        Vec3::new(0.0, -normal.z, normal.y)
+    };
+    let first = first / first.length();
+    Mat3([normal, first, normal.cross(first)])
+}
+
+fn solve3(a: Mat3, b: Vec3) -> Vec3 {
+    let d1 = a[0][0];
+    let [l21, l31] = [a[1][0] / d1, a[2][0] / d1];
+    let d2 = a[1][1] - l21 * l21 * d1;
+    let l32 = (a[2][1] - l21 * l31 * d1) / d2;
+    let d3 = a[2][2] - (l31 * l31 * d1 + l32 * l32 * d2);
+    let y2 = b.y - l21 * b.x;
+    let y3 = b.z - l31 * b.x - l32 * y2;
+    let z3 = y3 / d3;
+    let z2 = y2 / d2 - l32 * z3;
+    Vec3::new(b.x / d1 - l21 * z2 - l31 * z3, z2, z3)
+}
+
+/// Solve a symmetric 6x6 system by LDL, using the lower triangle.
+pub(crate) fn solve6(linear: Mat3, angular: Mat3, cross: Mat3, b: [Vec3; 2]) -> [Vec3; 2] {
+    if cross.0 == [Vec3::ZERO; 3] {
+        return [solve3(linear, b[0]), solve3(angular, b[1])];
+    }
+    let mut a = [[0.0f32; 6]; 6];
+    for row in 0..3 {
+        for column in 0..3 {
+            a[row][column] = linear[row][column];
+            a[row + 3][column] = cross[row][column];
+            a[row + 3][column + 3] = angular[row][column];
+        }
+    }
+    let mut l = [[0.0f32; 6]; 6];
+    let mut d = [0.0f32; 6];
+    for column in 0..6 {
+        let used = (0..column).fold(0.0, |sum, k| sum + l[column][k] * l[column][k] * d[k]);
+        d[column] = a[column][column] - used;
+        for row in column + 1..6 {
+            let rest =
+                (0..column).fold(a[row][column], |rest, k| rest - l[column][k] * l[row][k] * d[k]);
+            l[row][column] = rest / d[column];
+        }
+    }
+    let mut x = [b[0].x, b[0].y, b[0].z, b[1].x, b[1].y, b[1].z];
+    for row in 0..6 {
+        x[row] = (0..row).fold(x[row], |rest, k| rest - l[row][k] * x[k]);
+    }
+    for row in (0..6).rev() {
+        x[row] = (row + 1..6).fold(x[row] / d[row], |rest, k| rest - l[k][row] * x[k]);
+    }
+    [Vec3::new(x[0], x[1], x[2]), Vec3::new(x[3], x[4], x[5])]
+}

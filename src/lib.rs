@@ -4,6 +4,7 @@ mod chain;
 mod cord;
 pub mod cpu;
 mod gpu;
+mod grains;
 mod large;
 mod live;
 mod robot;
@@ -17,6 +18,10 @@ pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAI
 pub use cord::{CordSnapshot, CordWorld};
 pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
+pub use grains::{
+    GrainContactSample, GrainLoad, GrainPartner, GrainReaction, GrainSettings, GrainSnapshot,
+    GrainSolid, GrainWorld,
+};
 pub use live::{BodyId, ColliderId, ConstraintId, JointId, LiveWorld};
 pub use robot::{
     Collider, ColliderShape, ContactSample, JointFeedbackDrive, JointState, PairUsage,

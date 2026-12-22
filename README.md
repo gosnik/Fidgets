@@ -140,8 +140,37 @@ do not collide with themselves, and a `SoftWorld` has no rigid bodies.
 
 `CordWorld` runs the archived translation-only AVBD cord of 33 nodes.
 
-The `cpu` module holds scalar ports of both solvers (`SoftBody`,
-`ElasticLattice`, `AvbdCord`) in the C++ order of operations. It needs no GPU.
+## Grains
+
+`GrainWorld` steps up to 131,072 frictional spheres of mixed sizes (DEM) on the
+GPU. Contacts are springs and dampers with Coulomb friction. Each contact keeps
+its shear spring from step to step, so grains stick, roll and pile up. Boxes
+and spheres around the grains stand still or follow prescribed velocities, and
+the snapshot returns the impulse on each:
+
+```rust
+let floor = GrainSolid { size: Vec3::new(8.0, 8.0, 1.0), ..GrainSolid::default() };
+let mut world = GrainWorld::new(&context, GrainSettings::default(), &[floor])?;
+let grain = world.create_grain(&GrainDesc {
+    position: Vec3::new(0.0, 0.0, 0.6),
+    ..GrainDesc::default()
+})?;
+world.step(3)?;
+let state = world.snapshot(true)?;
+```
+
+`GrainLimits` holds capacities and stability limits. A step that is too long for
+the stiffness, or would move or press grains too far, is rejected as a whole
+with a reason. `advance` then stops until `resume`, while `step` covers one
+interval and halves the step after each rejection. Grains can be added, removed
+and loaded with forces, torques or springs between steps.
+
+## CPU solvers
+
+The `cpu` module holds scalar ports in the C++ order of operations. It needs no
+GPU. `PhysicsWorld` couples rigid bodies, joints, soft bodies, grains and
+material points in one world with step halving, sleeping and stable handles.
+`SoftBody`, `ElasticLattice`, `AvbdCord`, `SandTray` and `Slime` stand alone.
 
 ## Source correspondence
 
@@ -169,6 +198,12 @@ The `cpu` module holds scalar ports of both solvers (`SoftBody`,
   solve in authoring order and the GPU in color order, so paths differ slightly
   between the two. `tests/soft_bodies.rs` compares the CPU ports with the C++
   output, then the GPU with the CPU port in the same order.
+- `grains.wgsl` follows `cpu/grains.rs`, which ports `granular_world.cpp` and
+  `coupling/dem_contact.cpp`. In place of the sorted pair lists of the
+  `dem_*.glsl` shaders, each grain stores its own contacts and finds their
+  history by partner. `tests/grains.rs` compares it with the CPU world.
+- `cpu/world.rs` ports `PhysicsWorld`. `tests/cpu_world.rs` and
+  `tests/cpu_toys.rs` compare it and the two toys with the C++ output.
 - `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and
   the island rules of `rigid_activity.glsl`. Islands come from a lock-free
   union on the GPU. `tests/robot_features.rs` compares impulses, damping and
@@ -187,8 +222,8 @@ centers along a Morton curve, fit a four-way tree of bounds over them and match
 the pairs found with the accepted ones to keep contact history. The solver
 runs eight parallel colors, then solves the bodies that found none in
 sequence. Revolute duals start cold each
-interval unless a scene enables warm starting. The other material solvers and
-cross-domain coupling remain to be ported. Some feature contacts, including
+interval unless a scene enables warm starting. Material points and
+coupling between solvers run only on the CPU so far. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the
 actual triangles. Terrain contact searches a 64-cell window per axis based on

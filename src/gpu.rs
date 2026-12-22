@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::{
+    grains::GrainPipelines,
     soft::SoftPipelines,
     world::{lane, valid_wrench, BodyRecord, PlaneRecord},
     Body, Error, Plane, Settings, MAX_PLANES,
@@ -68,12 +69,17 @@ pub struct GpuContext {
     // Compiled on first use, since many worlds need neither.
     soft: Arc<OnceLock<SoftPipelines>>,
     cord: Arc<OnceLock<wgpu::ComputePipeline>>,
+    grains: Arc<OnceLock<GrainPipelines>>,
     spin_readback: bool,
 }
 
 impl GpuContext {
     pub(crate) fn soft(&self) -> &SoftPipelines {
         self.soft.get_or_init(|| SoftPipelines::new(&self.device))
+    }
+
+    pub(crate) fn grains(&self) -> &GrainPipelines {
+        self.grains.get_or_init(|| GrainPipelines::new(&self.device))
     }
 
     pub(crate) fn cord(&self) -> &wgpu::ComputePipeline {
@@ -178,6 +184,7 @@ impl GpuContext {
             chain_step,
             soft: Default::default(),
             cord: Default::default(),
+            grains: Default::default(),
             spin_readback: false,
         })
     }
