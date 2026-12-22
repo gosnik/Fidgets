@@ -148,6 +148,9 @@ struct Joint {
     broken: u32,
     position: f32,
     padding: vec2<u32>,
+    // The impulses of all substeps so far.
+    sum_force: vec4<f32>,
+    sum_torque: vec4<f32>,
 }
 
 const PI: f32 = 3.14159265;

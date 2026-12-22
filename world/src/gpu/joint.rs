@@ -107,6 +107,7 @@ pub(crate) struct JointLive {
     pub broken: u32,
     pub position: f32,
     padding: [u32; 2],
+    sums: [[f32; 4]; 2],
 }
 
 /// Bytes of a joint.

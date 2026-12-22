@@ -173,6 +173,21 @@ fn warm_joint(index: u32) {
     save(id_b, b);
 }
 
+// What a substep ends with. A blow may be over in the next one.
+fn add_up(index: u32, s: Spot) {
+    var force = joints[index].point;
+    var torque = rotate(s.axes_a, joints[index].turn);
+    for (var at = 0u; at < joints[index].count; at += 1u) {
+        let axis = axis_of(index, s, at);
+        let row = joints[index].rows[at];
+        let impulse = row.x + row.y - row.z;
+        force += axis.push * impulse;
+        if (all(axis.push == vec3<f32>(0.0))) { torque += axis.arm_b * impulse; }
+    }
+    joints[index].sum_force += vec4<f32>(force, 0.0);
+    joints[index].sum_torque += vec4<f32>(torque, 0.0);
+}
+
 fn solve_joint(index: u32, bias: bool) {
     if (!acts(index)) { return; }
     let id_a = joints[index].a;
@@ -271,29 +286,26 @@ fn solve_joint(index: u32, bias: bool) {
         joints[index].point = point;
         strike(&a, &b, point - old, cross(s.arm_a, point - old), cross(s.arm_b, point - old));
     }
+    if (!bias) { add_up(index, s); }
     save(id_a, a);
     save(id_b, b);
 }
 
-// Measure the load after the last substep, and break what carries too much.
+// Measure the mean load of the step, and break what carries too much.
 fn finish_joint(index: u32) {
     if (!acts(index)) { return; }
     let s = spot(index);
     let kind = joints[index].kind;
-    var force = joints[index].point;
-    var torque = rotate(s.axes_a, joints[index].turn);
     joints[index].position = length(s.gap);
-    for (var at = 0u; at < joints[index].count; at += 1u) {
-        let axis = axis_of(index, s, at);
-        let row = joints[index].rows[at];
-        let impulse = row.x + row.y - row.z;
-        force += axis.push * impulse;
-        if (all(axis.push == vec3<f32>(0.0))) { torque += axis.arm_b * impulse; }
-        if (at > 0u) { continue; }
+    if (joints[index].count > 0u) {
+        let axis = axis_of(index, s, 0u);
         if (kind == HINGE || kind == SLIDER) { joints[index].position = axis.position; }
         if (kind == GEAR) { joints[index].angle = axis.position; }
     }
-    let load = vec2<f32>(length(force), length(torque)) / settings.substep;
+    let sums = vec2<f32>(length(joints[index].sum_force.xyz), length(joints[index].sum_torque.xyz));
+    let load = sums / settings.joint_soft.w;
+    joints[index].sum_force = vec4<f32>(0.0);
+    joints[index].sum_torque = vec4<f32>(0.0);
     joints[index].force = load.x;
     joints[index].torque = load.y;
     if (load.x > joints[index].break_force || load.y > joints[index].break_torque) { joints[index].broken = 2u; }

@@ -95,7 +95,7 @@ pub struct Joint<B = BodyHandle> {
     pub kind: JointKind,
     /// Whether the two bodies still touch each other.
     pub collide: bool,
-    /// The joint breaks above this force in N.
+    /// The joint breaks above this force in N, on average over a step.
     pub break_force: f32,
     /// The joint breaks above this torque in N·m.
     pub break_torque: f32,
@@ -201,7 +201,7 @@ pub(crate) struct JointState {
     rows: [[f32; 3]; ROWS],
     /// Turns of a hinge beyond half a circle, and the lag of a gear.
     angle: f32,
-    /// Force and torque of the last step.
+    /// Mean force and torque of the last step.
     pub load: [f32; 2],
 }
 
@@ -311,6 +311,8 @@ pub(crate) struct JointSim {
     point: Vec3,
     turn: Vec3,
     rows: [[f32; 3]; ROWS],
+    /// The impulses of all substeps so far, of force and of torque.
+    sum: [Vec3; 2],
 }
 
 /// Where the joint is within a step.
@@ -372,6 +374,7 @@ impl JointSim {
             point: joint.point * settings.carry,
             turn: joint.turn * settings.carry,
             rows: joint.rows.map(|row| row.map(|impulse| impulse * settings.carry)),
+            sum: [Vec3::ZERO; 2],
         };
         let mut add = |law: Law| {
             result.laws[result.count] = law;
@@ -720,6 +723,20 @@ impl JointSim {
             let change = self.point - old;
             self.hit(&mut bodies, change, place.arms.map(|arm| arm.cross(change)));
         }
+        if !bias {
+            // What the substep ends with. A blow may be over in the next one.
+            let mut force = self.point;
+            let mut torque = place.axes[0] * self.turn;
+            for (axis, row) in axes[..self.count].iter().zip(&self.rows) {
+                let impulse = row[0] + row[1] - row[2];
+                force += axis.push * impulse;
+                if axis.push == Vec3::ZERO {
+                    torque += axis.arms[1] * impulse;
+                }
+            }
+            self.sum[0] += force;
+            self.sum[1] += torque;
+        }
         unsafe { self.scatter(motions, bodies) };
     }
 
@@ -733,25 +750,15 @@ impl JointSim {
         motions: &Shared<Motion>,
         settings: &StepSettings,
     ) {
-        let bodies = unsafe { self.gather(motions) };
-        let place = self.place(&bodies);
-        let axes = self.axes(&place, &bodies);
         joint.point = self.point;
         joint.turn = self.turn;
         joint.rows = self.rows;
         if matches!(self.kind, JointKind::Hinge { .. } | JointKind::Gear { .. }) {
-            joint.angle = axes[0].position;
+            let bodies = unsafe { self.gather(motions) };
+            joint.angle = self.axes(&self.place(&bodies), &bodies)[0].position;
         }
-        let mut force = self.point;
-        let mut torque = place.axes[0] * self.turn;
-        for (axis, row) in axes[..self.count].iter().zip(&self.rows) {
-            let impulse = row[0] + row[1] - row[2];
-            force += axis.push * impulse;
-            if axis.push == Vec3::ZERO {
-                torque += axis.arms[1] * impulse;
-            }
-        }
-        joint.load = [force, torque].map(|impulse| impulse.length() / settings.substep);
+        let time = settings.substep * settings.substeps as f32;
+        joint.load = self.sum.map(|impulse| impulse.length() / time);
     }
 
     pub fn slot(&self) -> u32 {

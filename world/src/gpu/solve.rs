@@ -107,6 +107,7 @@ impl From<&Motion> for GpuMotion {
 pub(crate) struct GpuSettings {
     soft: [f32; 4],
     fixed_soft: [f32; 4],
+    /// And the length of the step.
     joint_soft: [f32; 4],
     substep: f32,
     push_speed: f32,
@@ -117,10 +118,11 @@ pub(crate) struct GpuSettings {
 impl GpuSettings {
     pub fn new(settings: &StepSettings, bodies: usize) -> Self {
         let soft = |soft: crate::solver::Softness| [soft.rate, soft.mass, soft.impulse, 0.0];
+        let [rate, mass, impulse, _] = soft(settings.joint);
         Self {
             soft: soft(settings.contact),
             fixed_soft: soft(settings.fixed_contact),
-            joint_soft: soft(settings.joint),
+            joint_soft: [rate, mass, impulse, settings.substep * settings.substeps as f32],
             substep: settings.substep,
             push_speed: settings.push_speed,
             bounce_speed: settings.bounce_speed,

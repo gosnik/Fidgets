@@ -366,6 +366,33 @@ fn a_joint_breaks_above_its_load_only() {
 }
 
 #[test]
+fn a_blow_breaks_a_joint_even_if_it_is_over_within_the_step() {
+    // 60 N s in a step are 3600 N, pulled or by a ball that flies into it.
+    for (strength, breaks) in [(4000.0, false), (3000.0, true)] {
+        for ball_hits in [false, true] {
+            let mut world = floating();
+            let hook = world.add_body(Body::fixed()).unwrap();
+            let body = add(&mut world, at(0.0, 0.0, 0.0).mass(10.0), ball(0.2));
+            let joint = Joint::new(RIGID, [hook, body], [Pose::IDENTITY; 2]);
+            world.add_joint(joint.breaks_at(strength, f32::INFINITY)).unwrap();
+            if ball_hits {
+                let start = at(-0.45, 0.0, 0.0).velocity(Vec3::X * 6.0).mass(10.0);
+                add(&mut world, start, ball(0.2));
+            } else {
+                world.apply_impulse(body, Vec3::X * 60.0, Vec3::ZERO).unwrap();
+            }
+            let mut broke = false;
+            for _ in 0..10 {
+                world.step(STEP).unwrap();
+                let events = world.events();
+                broke |= events.iter().any(|event| matches!(event, Event::JointBroke { .. }));
+            }
+            assert_eq!(broke, breaks, "{strength} N, hit by a ball: {ball_hits}");
+        }
+    }
+}
+
+#[test]
 fn joined_bodies_only_touch_if_they_should() {
     for collide in [false, true] {
         let mut world = floating();

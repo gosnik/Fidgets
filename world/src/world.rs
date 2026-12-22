@@ -556,6 +556,29 @@ impl World {
         Ok(())
     }
 
+    /// Change how a body is described: its damping, locked axes, mass and so
+    /// on. It keeps its pose and velocity, which have methods of their own.
+    pub fn edit_body(
+        &mut self,
+        body: BodyHandle,
+        edit: impl FnOnce(&mut Body),
+    ) -> Result<(), Error> {
+        let old = self.body_slot(body)?.desc.clone();
+        let mut new = old.clone();
+        edit(&mut new);
+        (new.pose, new.velocity, new.spin) = (old.pose, old.velocity, old.spin);
+        new.validate()?;
+        if new.kind != old.kind {
+            self.set_kind(body, new.kind)?;
+            let state = &self.bodies.at(body.slot).desc;
+            (new.velocity, new.spin) = (state.velocity, state.spin);
+        }
+        self.body_mut(body)?.desc = new;
+        self.weigh(body.slot);
+        self.tell(body.slot, Change::Shape);
+        Ok(())
+    }
+
     pub fn wake(&mut self, body: BodyHandle) -> Result<(), Error> {
         self.body_mut(body)?;
         self.tell(body.slot, Change::Wake);

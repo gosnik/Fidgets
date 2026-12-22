@@ -6,7 +6,7 @@ use parry3d::{
     bounding_volume::Aabb,
     mass_properties::MassProperties,
     math::Vector,
-    shape::{HeightField, HeightFieldFlags, SharedShape, TriMesh, TriMeshFlags},
+    shape::{HeightField, HeightFieldFlags, SharedShape, TriMesh, TriMeshFlags, TypedShape},
     utils::Array2,
 };
 use std::sync::Arc;
@@ -133,7 +133,8 @@ impl Shape {
 
     /// Terrain around the origin, `size` wide along X and Z, from `rows` lines
     /// of heights: the lines follow each other along Z, their heights along X.
-    /// It stops what comes from above, and on the GPU also from below. Only for bodies that don't move by forces.
+    /// It stops what comes from above, and on the GPU also from below. Only for
+    /// bodies that don't move by forces.
     pub fn height_field(rows: usize, heights: &[f32], size: [f32; 2]) -> Result<Self, Error> {
         let columns = heights.len() / rows.max(1);
         check(
@@ -150,6 +151,106 @@ impl Shape {
             HeightFieldFlags::FIX_INTERNAL_EDGES,
         );
         Ok(Self::plain(SharedShape::new(field)))
+    }
+
+    /// The shape stretched along its axes. A ball, capsule, cylinder or cone
+    /// that loses its round outline becomes a hull of up to 62 corners. Not for compounds with
+    /// turned parts, unless all three factors are the same.
+    pub fn scaled(&self, scale: Vec3) -> Result<Self, Error> {
+        check(
+            scale.is_finite() && scale.to_array().into_iter().all(positive),
+            "a shape scales by positive factors",
+        )?;
+        if scale == Vec3::ONE || self.0.as_halfspace().is_some() {
+            return Ok(self.clone());
+        }
+        if let Some(mesh) = self.0.as_trimesh() {
+            let vertices = mesh.vertices().iter().map(|vertex| *vertex * scale).collect();
+            return Self::mesh(vertices, mesh.indices().to_vec());
+        }
+        if let Some(field) = self.0.as_heightfield() {
+            let field = field.clone().scaled(scale);
+            return Ok(Self::plain(SharedShape::new(field)));
+        }
+        let even = scale.x == scale.y && scale.y == scale.z;
+        if let Some(compound) = self.0.as_compound() {
+            let mut parts = Vec::new();
+            for (pose, part) in compound.shapes() {
+                let straight = pose.rotation.xyz().length() < 1.0e-4;
+                check(even || straight, "a turned part of a compound can't be stretched")?;
+                let place = Pose::from_parts(pose.translation * scale, pose.rotation);
+                parts.push((place, Self::plain(part.clone()).scaled(scale)?));
+            }
+            return Self::compound(&parts);
+        }
+        if let Some(hull) = self.0.as_convex_polyhedron() {
+            let points: Vec<Vec3> = hull.points().iter().map(|point| *point * scale).collect();
+            return Self::convex_hull(&points);
+        }
+        if let Some(cuboid) = self.0.as_cuboid() {
+            return Self::cuboid(cuboid.half_extents * scale);
+        }
+        // What stays round.
+        let upright = scale.x == scale.z;
+        let round = match self.0.as_typed_shape() {
+            TypedShape::Ball(ball) if even => Some(Self::ball(ball.radius * scale.x)),
+            TypedShape::Capsule(capsule) if even => {
+                Some(Self::capsule(capsule.half_height() * scale.x, capsule.radius * scale.x))
+            }
+            TypedShape::Cylinder(tube) if upright => {
+                Some(Self::cylinder(tube.half_height * scale.y, tube.radius * scale.x))
+            }
+            TypedShape::Cone(cone) if upright => {
+                Some(Self::cone(cone.half_height * scale.y, cone.radius * scale.x))
+            }
+            _ => None,
+        };
+        if let Some(round) = round {
+            return round;
+        }
+        // Few enough corners for the GPU.
+        let mut points = Vec::new();
+        let mut ring = |sides: usize, height: f32, radius: f32| {
+            for (sin, cos) in
+                (0..sides).map(|k| (k as f32 * std::f32::consts::TAU / sides as f32).sin_cos())
+            {
+                points.push(Vec3::new(radius * cos, height, radius * sin));
+            }
+        };
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        match self.0.as_typed_shape() {
+            TypedShape::Ball(ball) => {
+                for part in [-2.0f32, -1.0, 0.0, 1.0, 2.0] {
+                    let (sin, cos) = (part * std::f32::consts::FRAC_PI_6).sin_cos();
+                    ring(12, ball.radius * sin, ball.radius * cos);
+                }
+                ring(1, ball.radius, 0.0);
+                ring(1, -ball.radius, 0.0);
+            }
+            TypedShape::Capsule(capsule) => {
+                let (length, radius) = (capsule.half_height(), capsule.radius);
+                for side in [-1.0, 1.0] {
+                    ring(12, side * length, radius);
+                    ring(12, side * (length + half * radius), half * radius);
+                    ring(1, side * (length + radius), 0.0);
+                }
+            }
+            TypedShape::Cylinder(tube) => {
+                ring(16, -tube.half_height, tube.radius);
+                ring(16, tube.half_height, tube.radius);
+            }
+            TypedShape::Cone(cone) => {
+                ring(16, -cone.half_height, cone.radius);
+                ring(1, cone.half_height, 0.0);
+            }
+            _ => return Err(Error::InvalidInput("this shape can't be scaled")),
+        }
+        // The corners lie a little outside, so that it weighs the same.
+        let volume = |shape: &Self| 1.0 / shape.mass(1.0).inv_mass;
+        let lost = volume(self) / volume(&Self::convex_hull(&points)?);
+        let wider = Vec3::new(lost.sqrt(), 1.0, lost.sqrt());
+        points.iter_mut().for_each(|point| *point *= wider * scale);
+        Self::convex_hull(&points)
     }
 
     /// Whether bodies that move by forces can have this shape.

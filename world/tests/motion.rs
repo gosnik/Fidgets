@@ -418,3 +418,28 @@ fn bodies_that_dont_touch_dont_change_each_others_path() {
         }
     }
 }
+
+#[test]
+fn a_body_can_be_edited_while_it_moves() {
+    let mut world = floating();
+    let start = at(0.0, 0.0, 0.0).velocity(Vec3::X).spin(Vec3::Y);
+    let body = add(&mut world, start, ball(0.5));
+    run(&mut world, 0.5);
+    let edit = |body: &mut Body| {
+        // The pose and the velocity are not for this.
+        *body = body.clone().damping(1.0).lock_turning([false, true, false]).mass(3.0);
+        body.pose = Pose::from_translation(Vec3::splat(9.0));
+        body.velocity = Vec3::ZERO;
+    };
+    world.edit_body(body, edit).unwrap();
+    let state = world.body(body).unwrap();
+    close(state.pose().translation.x, 0.5, 1.0e-3);
+    close(state.mass(), 3.0, 1.0e-5);
+    run(&mut world, 1.0);
+    // It fades with e to the minus time.
+    close(velocity(&world, body).x, (-1.0f32).exp(), 0.01);
+    assert!(world.body(body).unwrap().spin().y == 1.0 || world.body(body).unwrap().spin().y == 0.0);
+    assert!(world.edit_body(body, |body| body.damping = -1.0).is_err());
+    world.edit_body(body, |body| body.kind = BodyKind::Fixed).unwrap();
+    assert_eq!(velocity(&world, body), Vec3::ZERO);
+}

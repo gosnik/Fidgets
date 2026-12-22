@@ -318,3 +318,38 @@ fn balls_roll_over_a_row_of_corners() {
         close(end.z / speed, 0.0, 1.0e-4);
     }
 }
+
+#[test]
+fn scaled_shapes_weigh_what_they_fill() {
+    let mass = |shape: Shape| {
+        let mut world = floating();
+        let body = add(&mut world, Body::dynamic(), Collider::new(shape).density(1.0));
+        world.body(body).unwrap().mass()
+    };
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE];
+    let part = Shape::cuboid(Vec3::splat(0.2)).unwrap();
+    let parts = [(Pose::from_translation(Vec3::X), part.clone()), (Pose::IDENTITY, part)];
+    let shapes = [
+        (Shape::ball(0.5).unwrap(), 1.0e-3),
+        (Shape::capsule(0.3, 0.2).unwrap(), 1.0e-3),
+        (Shape::cuboid(Vec3::new(0.1, 0.2, 0.3)).unwrap(), 1.0e-5),
+        (Shape::cylinder(0.3, 0.2).unwrap(), 1.0e-3),
+        (Shape::cone(0.3, 0.2).unwrap(), 1.0e-3),
+        (Shape::convex_hull(&points).unwrap(), 1.0e-4),
+        (Shape::compound(&parts).unwrap(), 1.0e-5),
+    ];
+    for (shape, within) in shapes {
+        for scale in [Vec3::splat(2.0), Vec3::new(1.0, 2.0, 3.0)] {
+            let ratio = mass(shape.scaled(scale).unwrap()) / mass(shape.clone());
+            let wanted = scale.x * scale.y * scale.z;
+            assert!((ratio / wanted - 1.0).abs() < within, "{shape:?} by {scale}: {ratio}");
+        }
+    }
+    let field = Shape::height_field(2, &[1.0, 1.0, 2.0, 2.0], [4.0, 4.0]).unwrap();
+    let mut world = world();
+    let hill = field.scaled(Vec3::new(2.0, 3.0, 2.0)).unwrap();
+    add(&mut world, Body::fixed(), Collider::new(hill));
+    let hit = world.cast_ray(Vec3::Y * 9.0, Vec3::NEG_Y, 9.0, &QueryFilter::default());
+    close(hit.unwrap().unwrap().point.y, 4.5, 1.0e-3);
+    assert!(Shape::ball(1.0).unwrap().scaled(Vec3::new(1.0, 0.0, 1.0)).is_err());
+}
