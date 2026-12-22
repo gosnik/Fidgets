@@ -351,6 +351,34 @@ fn a_long_walk_through_a_level_never_gets_stuck_inside() {
     }
 }
 
+/// A light box that carries a load moves only once friction gives way, which
+/// takes more than to bring the box alone up to speed.
+#[test]
+fn it_pushes_with_all_its_strength_against_what_resists() {
+    let run = |strength: f32| {
+        let mut world = world();
+        ground(&mut world);
+        let size = Vec3::new(1.0, 0.8, 1.0);
+        let block = cuboid(0.5, 0.4, 0.5).density(5.0 / (size.x * size.y * size.z)).friction(0.5);
+        let block = add(&mut world, Body::dynamic().position(Vec3::new(1.5, 0.4, 0.0)), block);
+        // Slides up and down only.
+        let load = Body {
+            lock_movement: [true, false, true],
+            lock_turning: [true; 3],
+            ..Body::dynamic().position(Vec3::new(1.5, 1.1, 0.0))
+        };
+        add(&mut world, load, cuboid(0.3, 0.3, 0.3).density(100.0 / 0.216).friction(0.5));
+        let settings = CharacterSettings { strength, ..CharacterSettings::default() };
+        let mut one = Character::new(settings, Vec3::new(0.0, HEIGHT + SKIN, 0.0)).unwrap();
+        walk(&mut world, &mut one, 2.0 * Vec3::X, 2.0);
+        world.body(block).unwrap().pose().translation.x - 1.5
+    };
+    // Friction below holds 515 N, and that of the load 490 N.
+    let (weak, strong) = (run(900.0), run(1200.0));
+    assert!(weak.abs() < 0.01, "900 N moved it by {weak} m");
+    assert!(strong > 0.2, "1200 N moved it by {strong} m");
+}
+
 #[test]
 fn moving_walls_push_it() {
     let mut world = world();
@@ -445,4 +473,69 @@ fn it_rides_a_loose_cart_that_brakes() {
         assert!(slip.length() < 0.005, "it slipped by {slip}");
     }
     assert!(position(&world, cart).x > 2.0);
+}
+
+/// Bricks tip, spin and shoot away under its feet, and its own body hits them.
+/// None of that may take it along faster than it could run.
+#[test]
+fn loose_rubble_doesnt_fling_it() {
+    for seed in 1..4u32 {
+        let mut world = world();
+        ground(&mut world);
+        let mut random = seed * 77_711;
+        let mut random = || {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            (random % 1000) as f32 / 1000.0
+        };
+        for k in 0..90 {
+            let place =
+                Vec3::new(3.0 * random() - 1.5, 0.3 + 0.05 * k as f32, 3.0 * random() - 1.5);
+            let brick = Body::dynamic().position(place);
+            let brick = brick.rotation(Quat::from_rotation_y(6.0 * random()));
+            add(&mut world, brick, cuboid(0.125, 0.12, 0.25).density(220.0).friction(0.5));
+        }
+        for _ in 0..120 {
+            world.step(STEP).unwrap();
+        }
+        let settings = CharacterSettings { strength: 4000.0, ..CharacterSettings::default() };
+        let mut one = Character::new(settings, Vec3::new(-4.0, 1.0, 0.0)).unwrap();
+        let body = Body::kinematic().position(one.position());
+        let own = add(&mut world, body, Collider::new(Shape::capsule(0.55, 0.35).unwrap()));
+        one.attach(Some(own));
+        let mut climbed = 0;
+        for step in 0..1200 {
+            let angle = 0.013 * step as f32;
+            let goal = Vec3::new(1.5 * angle.cos(), 0.0, 1.2 * (1.7 * angle).sin());
+            let way = (goal - one.position()) * Vec3::new(1.0, 0.0, 1.0);
+            walk(&mut world, &mut one, 2.0 * way.normalize_or_zero(), STEP);
+            let across = one.velocity() * Vec3::new(1.0, 0.0, 1.0);
+            assert!(across.length() < 8.0, "seed {seed}, step {step}: flung at {across}");
+            assert!(one.position().y < 3.5, "seed {seed}, step {step}: thrown up");
+            climbed += usize::from(feet(&one) > 0.15 && one.ground().is_some());
+        }
+        assert!(climbed > 100, "it was on the rubble in {climbed} steps");
+    }
+}
+
+/// The end of a light seesaw falls below its feet, but not faster than the
+/// character does. All its weight on 5 kg would push it away at 40 g.
+#[test]
+fn it_cant_press_on_what_falls_away() {
+    let mut world = world();
+    ground(&mut world);
+    add(&mut world, Body::fixed().position(Vec3::new(0.0, 1.0, 0.0)), cuboid(0.02, 1.0, 0.5));
+    let plank = Body::dynamic().position(Vec3::new(0.0, 2.05, 0.0)).mass(5.0);
+    let plank = add(&mut world, plank, cuboid(1.2, 0.05, 0.3));
+    let mut one = character(1.0, 2.1, 0.0);
+    for step in 1..=18 {
+        walk(&mut world, &mut one, Vec3::ZERO, STEP);
+        let end = world.body(plank).unwrap().velocity_at(Vec3::new(1.0, 2.0, 0.0)).y;
+        // It learns what a step did after it, so give or take a few.
+        let free = -9.81 * STEP * (step + 5) as f32;
+        assert!(end > free, "step {step}: the end falls at {end}, and a stone at {free}");
+    }
+    let place = one.position().y - HEIGHT;
+    assert!(place < 2.0, "it still stands at {place}");
 }

@@ -1,11 +1,18 @@
 //! Moves a character through a world.
 
 use crate::{
-    BodyHandle, BodyKind, BodyRef, Error, Pose, QueryFilter, Shape, ShapeHit, Vec3, World,
+    BodyHandle, BodyKind, BodyRef, Error, Mat3, Pose, QueryFilter, Shape, ShapeHit, Vec3, World,
 };
 
 /// Moves shorter than this are done, in m.
 const TINY: f32 = 1.0e-5;
+
+/// How fast loose ground can change the speed of who stands on it, in m/s².
+const GRIP: f32 = 30.0;
+
+/// How fast it leans on what doesn't yield, per second.
+const LEAN: f32 = 10.0;
+
 /// How often a move may change its direction.
 const TURNS: usize = 6;
 
@@ -85,9 +92,17 @@ pub struct Character {
     ground: Option<Ground>,
     /// Where the ground's body should be after the step.
     ground_pose: Pose,
+    /// Where on the ground it stands, as seen from the body.
+    foot: Vec3,
     jump: Option<f32>,
     velocity: Vec3,
     body: Option<BodyHandle>,
+    /// How hard it leaned on what was in the way in the last step.
+    leaned: Vec<(BodyHandle, f32)>,
+    /// How fast the ground takes it along.
+    riding: Vec3,
+    /// What share of its weight was on the ground, and which one.
+    weighed: Option<(BodyHandle, f32)>,
 }
 
 impl Character {
@@ -116,9 +131,13 @@ impl Character {
             drift: Vec3::ZERO,
             ground: None,
             ground_pose: Pose::IDENTITY,
+            foot: Vec3::ZERO,
             jump: None,
             velocity: Vec3::ZERO,
             body: None,
+            leaned: Vec::new(),
+            riding: Vec3::ZERO,
+            weighed: None,
         })
     }
 
@@ -128,6 +147,22 @@ impl Character {
 
     pub fn position(&self) -> Vec3 {
         self.position
+    }
+
+    /// How much of a way the ground takes it along, with `more` in addition to
+    /// what it already did in this step. Loose bodies that tumble below its
+    /// feet can't fling it, since friction only gives it so much speed.
+    fn ride(&mut self, way: Vec3, more: bool, ground: &BodyRef, dt: f32) -> Vec3 {
+        let wanted = way / dt + if more { self.riding } else { Vec3::ZERO };
+        let mut speed = wanted;
+        if ground.kind() == BodyKind::Dynamic {
+            // What is heavy enough takes anyone along.
+            let grip = GRIP * (ground.mass() / self.settings.mass).max(1.0);
+            speed = self.riding + (wanted - self.riding).clamp_length_max(grip * dt);
+        }
+        let way = (speed - if more { self.riding } else { Vec3::ZERO }) * dt;
+        self.riding = speed;
+        way
     }
 
     /// Put the character somewhere else.
@@ -259,8 +294,8 @@ impl Character {
         if let Some(ground) = old_ground
             && let Some(body) = world.body(ground.body)
         {
-            let carried =
-                body.pose() * (self.ground_pose.inverse() * self.position) - self.position;
+            let carried = body.pose() * self.foot - self.ground_pose * self.foot;
+            let carried = self.ride(carried, true, &body, dt);
             if carried.length() > TINY {
                 self.slide(world, carried, false, &filter, &mut Vec::new())?;
             }
@@ -277,7 +312,7 @@ impl Character {
             }
             _ => {
                 if let Some(speed) = jump {
-                    let ground = old_ground.map_or(Vec3::ZERO, |ground| ground.velocity);
+                    let ground = self.riding;
                     self.rise = speed + ground.dot(up).max(0.0);
                     self.drift = ground.reject_from_normalized(up);
                 }
@@ -307,9 +342,9 @@ impl Character {
 
                 self.ground = Some(Ground { body: hit.body, normal, point: hit.point, velocity });
                 (self.rise, self.drift) = (0.0, Vec3::ZERO);
-            } else if walks && let Some(ground) = old_ground {
+            } else if walks && old_ground.is_some() {
                 // Over an edge it keeps what the ground gave it.
-                (self.rise, self.drift) = (0.0, ground.velocity.reject_from_normalized(up));
+                (self.rise, self.drift) = (0.0, self.riding.reject_from_normalized(up));
             }
         }
 
@@ -321,23 +356,32 @@ impl Character {
             // Along with the ground to where the step brings it, though not
             // against the ground itself, which is still there.
             self.ground_pose = pose_after(&body, dt);
-            let carried =
-                self.ground_pose * (body.pose().inverse() * self.position) - self.position;
+            // It stands upright on ground that tilts, and goes where its foot
+            // does.
+            self.foot = body.pose().inverse() * ground.point;
+            let carried = self.ground_pose * self.foot - ground.point;
             // One that just landed already flew as far sideways.
             let carried = if flown { carried.dot(up) * up } else { carried };
+            let carried = self.ride(carried, false, &body, dt);
             let accept = |name| accept(name) && world.collider_body(name) != Some(ground.body);
             let others = QueryFilter { accept: Some(&accept), ..filter };
             self.slide(world, carried, false, &others, &mut Vec::new())?;
         }
         self.velocity = (self.position - start) / dt;
         let position = self.position;
+        let leaned = std::mem::take(&mut self.leaned);
         for push in pushes {
-            self.push(world, walk, dt, &push)?;
+            self.push(world, walk, dt, &push, &leaned)?;
         }
         if let Some(ground) = self.ground {
             // It weighs on what it stands on.
             let weight = self.settings.mass * gravity * up;
-            press(world, ground.body, weight, ground.point)?;
+            let held = self.weighed.filter(|(body, _)| *body == ground.body);
+            let share = share_of(world, weight, dt, &ground, held.map_or(0.0, |(_, share)| share));
+            self.weighed = Some((ground.body, share));
+            press(world, ground.body, share * weight, ground.point)?;
+        } else {
+            (self.weighed, self.riding) = (None, self.drift);
         }
         if let Some(body) = self.body {
             world.move_to(body, self.pose(position), dt)?;
@@ -345,8 +389,16 @@ impl Character {
         Ok(())
     }
 
-    /// Push a body that is in the way, up to the speed of the character.
-    fn push(&self, world: &mut World, walk: Vec3, dt: f32, hit: &ShapeHit) -> Result<(), Error> {
+    /// Push a body that is in the way, up to the speed of the character. If
+    /// something holds the body back, lean on it more and more.
+    fn push(
+        &mut self,
+        world: &mut World,
+        walk: Vec3,
+        dt: f32,
+        hit: &ShapeHit,
+        leaned: &[(BodyHandle, f32)],
+    ) -> Result<(), Error> {
         let Some(body) = world.body(hit.body).filter(|body| body.kind() == BodyKind::Dynamic)
         else {
             return Ok(());
@@ -355,10 +407,18 @@ impl Character {
         else {
             return Ok(());
         };
+        let strength = self.settings.strength;
         let faster = (walk - body.velocity_at(hit.point)).dot(into);
-        if faster > 0.0 {
-            let mass = 1.0 / (1.0 / self.settings.mass + 1.0 / body.mass());
-            let force = (faster * mass / dt).min(self.settings.strength);
+        let mass = 1.0 / (1.0 / self.settings.mass + 1.0 / body.mass());
+        // What would bring the body alone up to speed at once.
+        let needed = faster * mass / dt;
+        let before = leaned.iter().find(|(name, _)| *name == hit.body).map_or(0.0, |(_, by)| *by);
+        let force = (before + needed).clamp(0.0, strength);
+        if self.leaned.iter().all(|(name, _)| *name != hit.body) {
+            let by = (before + needed * (LEAN * dt).min(1.0)).clamp(0.0, strength);
+            self.leaned.push((hit.body, by));
+        }
+        if force > 0.0 {
             press(world, hit.body, force * into, hit.point)?;
         }
         Ok(())
@@ -457,6 +517,29 @@ fn press(world: &mut World, body: BodyHandle, force: Vec3, point: Vec3) -> Resul
     };
     let arm = point - state.center_of_mass();
     world.apply_force(body, force, arm.cross(force))
+}
+
+/// How much of a weight the ground can take. A light body with nothing below it
+/// would shoot away, whereas a foot can't press on what falls faster than
+/// itself. So this starts with what lets the point fall along with it, and
+/// more than doubles in each step that holds.
+fn share_of(world: &World, weight: Vec3, dt: f32, ground: &Ground, before: f32) -> f32 {
+    let force = weight.length();
+    let Some(body) = world.body(ground.body).filter(|body| body.kind() == BodyKind::Dynamic) else {
+        return 1.0;
+    };
+    let Some(down) = weight.try_normalize() else { return 1.0 };
+    let arm = (ground.point - body.center_of_mass()).cross(down);
+    let turn = Mat3::from_quat(body.pose().rotation);
+    let spin = turn * (body.inertia().inverse() * (turn.transpose() * arm));
+    let mass = 1.0 / (1.0 / body.mass() + arm.dot(spin)).max(f32::MIN_POSITIVE);
+    // As fast as it falls itself in this step and the last one.
+    let fall = world.settings().gravity.length() * dt;
+    let left = 2.0 * fall - body.velocity_at(ground.point).dot(down);
+    if left <= 0.0 {
+        return 0.0;
+    }
+    (2.0 * before + left * mass / (force * dt)).min(1.0)
 }
 
 /// Where a body gets if nothing changes its velocity.
