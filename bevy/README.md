@@ -74,8 +74,9 @@ MeshMaterial3d(materials.add(physics_material(StandardMaterial::default())))
 ```
 
 `Matter` needs no mesh of its own. Give it such a material, and the skin of a
-soft body, the grains or the surface of the slime appear. `Unwatched` saves the
-time to tell the CPU where the points are, if only the picture needs them.
+soft body or the grains appear. Slime is drawn as balls close to each other,
+not as a smooth surface. `Unwatched` saves the time to tell the CPU where the
+points are, if only the picture needs them.
 
 ## In a browser
 
