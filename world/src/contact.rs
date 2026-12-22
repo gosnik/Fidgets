@@ -7,6 +7,7 @@
 use crate::{
     Pose, Vec3,
     body::{BodyHandle, ColliderHandle, ColliderState, RigidBody},
+    near,
     solver::{Motion, Resist, SimBody, Softness, StepSettings},
     threads::Shared,
 };
@@ -14,7 +15,7 @@ use parry3d::{
     math::Real,
     query::{
         ContactManifold, ContactManifoldsWorkspace, DefaultQueryDispatcher,
-        PersistentQueryDispatcher, QueryDispatcher, TrackedContact,
+        PersistentQueryDispatcher, TrackedContact,
     },
     shape::{PackedFeatureId, Shape},
 };
@@ -100,9 +101,7 @@ impl Contact {
         let (first, second) = (&*a.desc.shape.0, &*b.desc.shape.0);
         let dispatcher = DefaultQueryDispatcher;
         if self.sensor {
-            self.touching = dispatcher
-                .intersection_test(&relative, first, second)
-                .is_ok_and(|found| found.intersecting);
+            self.touching = near::overlap([&a.pose, &b.pose], [first, second]);
             return;
         }
         // Points that are kept from the last step turn along with a rolling

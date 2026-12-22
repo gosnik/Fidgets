@@ -3,10 +3,10 @@
 use crate::{
     Pose, Quat, Vec3,
     body::{ColliderState, RigidBody},
+    near,
 };
 use parry3d::{
     bounding_volume::{Aabb, BoundingVolume},
-    query::{ClosestPoints, closest_points, contact},
     shape::Shape,
 };
 
@@ -62,13 +62,14 @@ pub(crate) fn speculation(inner_radius: f32) -> f32 {
 }
 
 /// A convex part of a collider.
-struct Part<'a> {
-    shape: &'a dyn Shape,
+pub(crate) struct Part<'a> {
+    pub shape: &'a dyn Shape,
     /// On its body.
-    pose: Pose,
+    pub pose: Pose,
 }
 
-fn each_part(collider: &ColliderState, near: Option<&Aabb>, work: &mut dyn FnMut(Part)) {
+/// `near` is in the frame of the collider.
+pub(crate) fn each_part(collider: &ColliderState, near: Option<&Aabb>, work: &mut dyn FnMut(Part)) {
     let shape = &*collider.desc.shape.0;
     let Some(composite) = shape.as_composite_shape() else {
         if let Some(field) = shape.as_heightfield() {
@@ -150,20 +151,14 @@ fn part_impact(
             return None;
         }
         let poses = [a.at(time) * part.pose, b.at(time) * target.pose];
-        let closest = closest_points(&poses[0], part.shape, &poses[1], target.shape, far).ok()?;
-        let (distance, speed) = match closest {
-            ClosestPoints::WithinMargin(p, q) => {
-                let distance = p.distance(q);
-                let normal = (q - p) / distance.max(f32::MIN_POSITIVE);
-                let turning =
-                    |sweep: &Sweep| sweep.turn.cross(normal).length() * sweep.outer_radius;
-                (distance, (a.shift - b.shift).dot(normal) + turning(a) + turning(b))
-            }
-            ClosestPoints::Intersecting => {
-                let found = contact(&poses[0], part.shape, &poses[1], target.shape, 0.0).ok()?;
-                (found.map_or(0.0, |found| found.dist.min(0.0)), fastest)
-            }
-            ClosestPoints::Disjoint => return None,
+        let nearest = near::gap([&poses[0], &poses[1]], [part.shape, target.shape], far)?;
+        let distance = nearest.distance;
+        let speed = if distance > 0.0 {
+            let turning =
+                |sweep: &Sweep| sweep.turn.cross(nearest.normal).length() * sweep.outer_radius;
+            (b.shift - a.shift).dot(nearest.normal) + turning(a) + turning(b)
+        } else {
+            fastest
         };
         if distance <= -deep {
             // Bodies that start in each other are free to leave.

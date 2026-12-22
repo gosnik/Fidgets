@@ -1373,14 +1373,7 @@ impl World {
             .get(&(sensor.min(visitor), sensor.max(visitor)))
             .and_then(|&at| self.contacts[at as usize].as_ref())
             .is_some_and(|contact| contact.touching);
-        known
-            || parry3d::query::intersection_test(
-                &a.pose,
-                &*a.desc.shape.0,
-                &b.pose,
-                &*b.desc.shape.0,
-            )
-            .is_ok_and(|found| found.intersecting)
+        known || crate::near::overlap([&a.pose, &b.pose], [&*a.desc.shape.0, &*b.desc.shape.0])
     }
 
     /// When a fast body first hits something, and the sensors on its way.

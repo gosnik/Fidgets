@@ -1,12 +1,10 @@
 //! Questions about where things are, answered at once.
 
 use crate::{
-    BodyHandle, ColliderHandle, Error, Filter, Pose, Shape, Vec3, World, body::ColliderState,
+    BodyHandle, ColliderHandle, Error, Filter, Pose, Shape, Vec3, World, body::ColliderState, near,
+    sweep::each_part,
 };
-use parry3d::{
-    bounding_volume::BoundingVolume,
-    query::{Ray, ShapeCastOptions, ShapeCastStatus, cast_shapes, contact, intersection_test},
-};
+use parry3d::{bounding_volume::BoundingVolume, query::Ray};
 
 /// Decides which colliders a query sees.
 #[derive(Clone, Copy, Default)]
@@ -168,28 +166,19 @@ impl World {
         let mut first: Option<ShapeHit> = None;
         for slot in self.tree.intersect_aabb(&path) {
             let Some((collider, body, state)) = self.sees(filter, slot) else { continue };
-            let options = ShapeCastOptions {
-                max_time_of_impact: first.map_or(length, |first| first.distance),
-                target_distance: 0.0,
-                stop_at_penetration: false,
-                compute_impact_geometry_on_penetration: true,
-            };
-            let other = &*state.desc.shape.0;
-            let hit =
-                cast_shapes(&pose, direction, &*shape.0, &state.pose, Vec3::ZERO, other, options);
-            let Ok(Some(hit)) = hit else { continue };
-            if hit.status == ShapeCastStatus::Failed {
+            let most = first.map_or(length, |first| first.distance);
+            let shapes = [&*shape.0, &*state.desc.shape.0];
+            let Some(hit) = near::cast([&pose, &state.pose], direction, shapes, most) else {
                 continue;
-            }
+            };
             let distance = hit.time_of_impact;
             if first.is_none_or(|first| (distance, collider) < (first.distance, first.collider)) {
-                let point = state.pose * hit.witness2;
                 first = Some(ShapeHit {
                     collider,
                     body,
                     distance,
-                    point,
-                    normal: state.pose.rotation * hit.normal2,
+                    point: hit.witness2,
+                    normal: hit.normal2,
                 });
             }
         }
@@ -212,8 +201,7 @@ impl World {
             .intersect_aabb(&bounds)
             .filter_map(|slot| {
                 let (collider, _, state) = self.sees(filter, slot)?;
-                intersection_test(&pose, &*shape.0, &state.pose, &*state.desc.shape.0)
-                    .is_ok_and(|found| found.intersecting)
+                near::overlap([&pose, &state.pose], [&*shape.0, &*state.desc.shape.0])
                     .then_some(collider)
             })
             .collect();
@@ -256,7 +244,8 @@ impl World {
         Ok(first)
     }
 
-    /// The colliders within `margin` of a shape: how far each is away
+    /// The colliders within `margin` of a shape, each part of a mesh on its
+    /// own: how far each is away
     /// (negative inside), and the direction out of it.
     pub(crate) fn nearby(
         &self,
@@ -271,17 +260,51 @@ impl World {
         slots.sort_unstable();
         for slot in slots {
             let Some((collider, body, state)) = self.sees(filter, slot) else { continue };
-            let found_contact =
-                contact(&pose, &*shape.0, &state.pose, &*state.desc.shape.0, margin);
-            if let Ok(Some(hit)) = found_contact {
+            let shapes = [&*shape.0, &*state.desc.shape.0];
+            near::gaps([&pose, &state.pose], shapes, margin, |gap| {
                 found(ShapeHit {
                     collider,
                     body,
-                    distance: hit.dist,
-                    point: hit.point2,
-                    normal: hit.normal2,
+                    distance: gap.distance,
+                    point: gap.point,
+                    normal: gap.normal,
                 });
-            }
+            });
+        }
+    }
+
+    /// Where a shape on its way meets each convex part of the colliders
+    /// around it.
+    pub(crate) fn cast_at_parts(
+        &self,
+        shape: &Shape,
+        pose: Pose,
+        direction: Vec3,
+        length: f32,
+        filter: &QueryFilter,
+        mut found: impl FnMut(ShapeHit),
+    ) {
+        let start = shape.bounds(&pose);
+        let path = start.merged(&start.translated(length * direction));
+        let mut slots: Vec<u32> = self.tree.intersect_aabb(&path).collect();
+        slots.sort_unstable();
+        for slot in slots {
+            let Some((collider, body, state)) = self.sees(filter, slot) else { continue };
+            let near = path.transform_by(&state.pose.inverse());
+            let on_body = self.bodies.at(state.body).desc.pose;
+            each_part(state, Some(&near), &mut |part| {
+                let shapes = [&*shape.0, part.shape];
+                let hit = near::cast([&pose, &(on_body * part.pose)], direction, shapes, length);
+                if let Some(hit) = hit {
+                    found(ShapeHit {
+                        collider,
+                        body,
+                        distance: hit.time_of_impact,
+                        point: hit.witness2,
+                        normal: hit.normal2,
+                    });
+                }
+            });
         }
     }
 }
