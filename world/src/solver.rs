@@ -336,9 +336,10 @@ impl Coloring {
 }
 
 /// Constraints that a loop covers, and whether several threads may take part.
-struct Batch {
-    range: Range<usize>,
-    alone: bool,
+#[derive(Clone)]
+pub(crate) struct Batch {
+    pub range: Range<usize>,
+    pub alone: bool,
 }
 
 #[derive(Default)]
@@ -349,20 +350,23 @@ pub(crate) struct Solver {
     pub joints: Vec<JointSim>,
     contact_colors: Coloring,
     joint_colors: Coloring,
-    sorted: Vec<Row>,
-    blocks: Vec<Block>,
+    pub sorted: Vec<Row>,
+    pub blocks: Vec<Block>,
+    /// The rows of each block.
+    pub members: Vec<Range<usize>>,
+    pub batches: Vec<Batch>,
+    joint_batches: Vec<Batch>,
 }
 
 impl Solver {
-    /// Move all bodies, and keep the impulses in the contacts and joints.
-    pub fn solve(
+    /// Sort the constraints and work out what stays the same for the step.
+    pub fn prepare(
         &mut self,
         pool: &mut Pool,
         settings: &StepSettings,
-        contacts: &mut [Option<Contact>],
+        contacts: &[Option<Contact>],
         index: &[u32],
         collider: &(impl Fn(u32) -> (crate::Pose, Rolls) + Sync),
-        joint_states: &mut crate::slots::Slots<JointState>,
     ) {
         // Contacts by color, four to a block.
         let bodies = &self.bodies;
@@ -391,7 +395,7 @@ impl Solver {
         self.blocks.resize(members.len(), Block::empty());
         {
             let blocks = Shared::new(&mut self.blocks);
-            let (sorted, contacts) = (&self.sorted, &*contacts);
+            let sorted = &self.sorted;
             pool.run(members.len(), BLOCK_GRAIN, &|range| {
                 for at in range {
                     let rows = &sorted[members[at].clone()];
@@ -407,11 +411,23 @@ impl Solver {
         let mut taken: Vec<Option<JointSim>> = self.joints.drain(..).map(Some).collect();
         self.joints
             .extend(self.joint_colors.order.iter().filter_map(|&at| taken[at as usize].take()));
-        let joint_batches: Vec<Batch> = (0..=COLORS)
+        self.joint_batches = (0..=COLORS)
             .map(|color| Batch { range: self.joint_colors.range(color), alone: color == COLORS })
             .filter(|batch| !batch.range.is_empty())
             .collect();
+        (self.members, self.batches) = (members, batches);
+    }
 
+    /// Move all bodies, and keep the impulses in the contacts and joints.
+    pub fn solve(
+        &mut self,
+        pool: &mut Pool,
+        settings: &StepSettings,
+        contacts: &mut [Option<Contact>],
+        joint_states: &mut crate::slots::Slots<JointState>,
+    ) {
+        let (bodies, members) = (&self.bodies, &self.members);
+        let (batches, joint_batches) = (&self.batches, &self.joint_batches);
         let motions = Shared::new(&mut self.motions);
         let blocks = Shared::new(&mut self.blocks);
         let joints = Shared::new(&mut self.joints);
@@ -419,7 +435,7 @@ impl Solver {
         // a movable body, and the last color runs on one thread. Bodies that
         // aren't movable are only read. The loops over bodies touch each once.
         let each_joint = |pool: &mut Pool, work: &(dyn Fn(&mut JointSim) + Sync)| {
-            for batch in &joint_batches {
+            for batch in joint_batches {
                 let start = batch.range.start;
                 let grain = if batch.alone { usize::MAX } else { JOINT_GRAIN };
                 pool.run(batch.range.len(), grain, &|range| {
@@ -430,7 +446,7 @@ impl Solver {
             }
         };
         let each_block = |pool: &mut Pool, work: &(dyn Fn(&mut Block) + Sync)| {
-            for batch in &batches {
+            for batch in batches {
                 let start = batch.range.start;
                 let grain = if batch.alone { usize::MAX } else { BLOCK_GRAIN };
                 pool.run(batch.range.len(), grain, &|range| {
@@ -482,7 +498,7 @@ impl Solver {
             // color holds two of them.
             let contacts = Shared::new(contacts);
             let sorted = &self.sorted;
-            for batch in &batches {
+            for batch in batches {
                 let start = batch.range.start;
                 let grain = if batch.alone { usize::MAX } else { BLOCK_GRAIN };
                 pool.run(batch.range.len(), grain, &|range| {

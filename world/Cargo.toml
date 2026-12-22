@@ -11,13 +11,20 @@ description = "Rigid-body physics for games, on many CPU threads"
 default = ["threads"]
 # Spread a step over several threads. Has no effect in a browser.
 threads = []
+# Worlds that are computed on a GPU.
+gpu = ["dep:bytemuck", "dep:wgpu"]
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
 foldhash = "0.2"
 glam = { version = "0.33", default-features = false, features = ["std", "f64"] }
 parry3d = "0.31.1"
 thiserror = "2"
+wgpu = { version = "30.0.2", optional = true }
 wide = "1.7"
+
+[dev-dependencies]
+pollster = "0.4"
 
 [profile.release]
 debug = 1

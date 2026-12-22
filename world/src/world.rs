@@ -949,7 +949,8 @@ impl World {
             let collider = self.colliders.at(slot);
             (collider.pose, rolls(collider, self.bodies.at(collider.body)))
         };
-        solver.solve(pool, &settings, &mut self.contacts, &self.index, &rolling, &mut self.joints);
+        solver.prepare(pool, &settings, &self.contacts, &self.index, &rolling);
+        solver.solve(pool, &settings, &mut self.contacts, &mut self.joints);
         let solve = clock.elapsed();
 
         let valid = solver.motions.iter().all(|motion| {
@@ -981,6 +982,34 @@ impl World {
             touching: self.solver.rows.len(),
         };
         Ok(())
+    }
+
+    /// The solver as it starts the next step, for tests of other solvers.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn ready_solver(&mut self, dt: f32) -> (StepSettings, &mut Solver) {
+        let mut pool = Pool::new(1);
+        self.find_pairs(&mut pool);
+        let active = self.active_contacts();
+        self.update_contacts(&mut pool, &active, dt);
+        let settings = self.step_settings(dt / self.settings.substeps as f32);
+        self.gather(&active, &settings);
+        let mut solver = std::mem::take(&mut self.solver);
+        let rolling = |slot: u32| {
+            let collider = self.colliders.at(slot);
+            (collider.pose, rolls(collider, self.bodies.at(collider.body)))
+        };
+        solver.prepare(&mut pool, &settings, &self.contacts, &self.index, &rolling);
+        self.solver = solver;
+        (settings, &mut self.solver)
+    }
+
+    /// What the last solver call found, without moving the world.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn solve_ready(&mut self, settings: &StepSettings) -> &Solver {
+        let mut solver = std::mem::take(&mut self.solver);
+        solver.solve(&mut Pool::new(1), settings, &mut self.contacts, &mut self.joints);
+        self.solver = solver;
+        &self.solver
     }
 
     /// Contacts with a body that is computed.

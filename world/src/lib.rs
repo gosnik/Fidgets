@@ -22,6 +22,8 @@
 
 mod body;
 mod contact;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod joint;
 mod query;
 mod shape;
