@@ -174,35 +174,6 @@ fn material_to_grid(@builtin(global_invocation_id) id: vec3u) {
     }
 }
 
-struct Surface { normal: vec3f, distance: f32, }
-
-fn surface_of(solid: Solid, point: vec3f) -> Surface {
-    let local = unrotate(solid.rotation, point - solid.position_shape.xyz);
-    let half = solid.half_radius.xyz;
-    var surface: Surface;
-    if (solid.position_shape.w == SPHERE) {
-        let radius = length(local);
-        surface.normal = vec3f(0.0, 0.0, 1.0);
-        if (radius > 1.0e-8) { surface.normal = local / radius; }
-        surface.distance = radius - half.x;
-    } else {
-        let delta = local - clamp(local, -half, half);
-        surface.distance = length(delta);
-        if (surface.distance > 0.0) {
-            surface.normal = delta / surface.distance;
-        } else {
-            var axis = 0u;
-            for (var k = 1u; k < 3u; k++) {
-                if (half[k] - abs(local[k]) < half[axis] - abs(local[axis])) { axis = k; }
-            }
-            surface.normal[axis] = select(-1.0, 1.0, local[axis] >= 0.0);
-            surface.distance = abs(local[axis]) - half[axis];
-        }
-    }
-    surface.normal = rotate(solid.rotation, surface.normal);
-    return surface;
-}
-
 // Inelastic frictional contact of a node with a prescribed solid. Returns the
 // change of the node's velocity.
 fn contact_change(velocity: vec3f, boundary: vec3f, normal: vec3f, friction: f32) -> vec3f {

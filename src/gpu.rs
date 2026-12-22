@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::{
+    coupled::CoupledPipelines,
     grains::GrainPipelines,
     material::MaterialPipelines,
     surface::SurfacePipelines,
@@ -74,10 +75,15 @@ pub struct GpuContext {
     grains: Arc<OnceLock<GrainPipelines>>,
     material: Arc<OnceLock<MaterialPipelines>>,
     surface: Arc<OnceLock<SurfacePipelines>>,
+    coupled: Arc<OnceLock<CoupledPipelines>>,
     spin_readback: bool,
 }
 
 impl GpuContext {
+    pub(crate) fn coupled(&self) -> &CoupledPipelines {
+        self.coupled.get_or_init(|| CoupledPipelines::new(&self.device))
+    }
+
     pub(crate) fn soft(&self) -> &SoftPipelines {
         self.soft.get_or_init(|| SoftPipelines::new(&self.device))
     }
@@ -102,9 +108,11 @@ impl GpuContext {
     ///
     /// Set `FIDGETS_SPIN_READBACK=1` to poll briefly before blocking on readback.
     pub async fn request() -> Result<(Self, wgpu::AdapterInfo), Error> {
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-        );
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // The worlds bound their own dispatch sizes, and checking each of them
+        // again takes longer than most of the dispatches.
+        descriptor.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        let instance = wgpu::Instance::new(descriptor.with_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -199,6 +207,7 @@ impl GpuContext {
             grains: Default::default(),
             material: Default::default(),
             surface: Default::default(),
+            coupled: Default::default(),
             spin_readback: false,
         })
     }

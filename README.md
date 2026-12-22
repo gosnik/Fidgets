@@ -185,6 +185,42 @@ buffers can be drawn indirectly without a readback, and
 `MaterialSurface::extract` does the same on the CPU. Steps are rejected and
 divided as in a `GrainWorld`.
 
+## Coupled worlds
+
+`CoupledWorld` steps rigid bodies, a soft body, grains and material points
+together on the GPU, so that they push each other:
+
+```rust
+let mut world = CoupledWorld::new(&context, &CoupledScene {
+    soft: Some(CoupledSoftBody { description: &cloth, settings, target_nodes: &[], attachments: &pins }),
+    grains: Some(GrainSettings::default()),
+    material: Some(CoupledMaterial { settings: slime, grid, points: &points }),
+    ..CoupledScene::new(RobotScene { bodies: &bodies, colliders: &colliders, ..Default::default() })
+})?;
+let grain = world.grains().unwrap().create_grain(&description)?;
+world.step(3)?;
+let state = world.snapshot()?;
+```
+
+`SoftAttachment` fastens a node to a point of a body. The surface of the soft
+body touches boxes, spheres, capsules and half-spaces with friction, and a sphere
+or the ends of a capsule cannot jump through it in one step. Grains touch
+colliders and the soft surface, and the material touches colliders and grains.
+Material and soft bodies pass through each other, as in the C++ world, which
+refuses that pair. Hulls and height fields only touch rigid bodies and must be
+listed in `ignored_colliders`.
+
+All parts accept or reject a step together. Rejected worlds freeze until
+`resume`, and `step` divides the rest of its interval instead. Rigid and soft
+bodies solve in turns, `coupling_iterations` times per step, and
+`max_interface_residual` can reject steps that end with a gap between them. Every
+turn repeats all rigid and soft iterations, so a coupled step costs much more
+than a step of a part alone. Coupled worlds have no sleeping.
+
+`CoupledPointer` drags bodies, soft nodes, grains and material with a mouse ray:
+`begin` on press, `move_to` on motion, `advance` before every step and `release`.
+`pick` only looks. `cpu::WorldPointer` does the same for a `PhysicsWorld`.
+
 ## CPU solvers
 
 The `cpu` module holds scalar ports in the C++ order of operations. It needs no
@@ -227,6 +263,13 @@ material points in one world with step halving, sleeping and stable handles.
   the sorted order of `mpm_transfer.glsl`, so sums conserve momentum and do not
   depend on the order. `surface.wgsl` ports `mpm_surface_field.glsl` and
   `mpm_surface_mesh.glsl`. `tests/material.rs` compares both with the CPU.
+- `coupled_surface.wgsl`, `coupled_solids.wgsl` and `coupled_material.wgsl`
+  follow `cpu/domains.rs` and `cpu/world.rs`, which port `coupling/*.cpp`. All
+  contacts of the soft surface and of the material grid respond at once and share
+  the mass of what they touch, where the C++ solves them in sequence. Contact
+  forces start cold every step. `tests/coupled.rs` compares the coupled GPU world
+  with the CPU world, and `tests/cpu_pointer.rs` compares picks and drags with
+  the C++ pointer.
 - `cpu/world.rs` ports `PhysicsWorld`. `tests/cpu_world.rs` and
   `tests/cpu_toys.rs` compare it and the two toys with the C++ output.
 - `robot_interval.wgsl` follows the retry order of `retry_schedule.glsl` and
@@ -247,8 +290,7 @@ centers along a Morton curve, fit a four-way tree of bounds over them and match
 the pairs found with the accepted ones to keep contact history. The solver
 runs eight parallel colors, then solves the bodies that found none in
 sequence. Revolute duals start cold each
-interval unless a scene enables warm starting. Coupling between
-solvers runs only on the CPU so far. Some feature contacts, including
+interval unless a scene enables warm starting. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the
 actual triangles. Terrain contact searches a 64-cell window per axis based on

@@ -15,7 +15,7 @@ for source in $engine $toys $(cd archive && ls third_party/avbd/*.cpp); do
     [ -e "$object" ] || g++ $flags -c "archive/$source" -o "$object" &
 done
 wait
-for name in joints world soft engine toys; do
+for name in joints world soft engine toys pointer; do
     g++ $flags "tests/reference/$name.cpp" "$out"/obj/*.o -o "$out/$name"
     "$out/$name" > "tests/reference/$name.txt"
 done

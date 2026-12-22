@@ -94,6 +94,17 @@ impl MpmGrid {
         self.size.iter().product()
     }
 
+    /// The closest position for a pointer, clear of the outer cells.
+    pub(crate) fn held_inside(&self, position: Vec3) -> Vec3 {
+        let mut held = position;
+        for axis in 0..3 {
+            let lower = self.origin[axis] + 1.6 * self.spacing;
+            let upper = self.origin[axis] + (self.size[axis] as f32 - 1.6) * self.spacing;
+            held[axis] = held[axis].max(lower).min(upper);
+        }
+        held
+    }
+
     pub(crate) fn validate(&self) -> Check {
         check(
             finite(self.origin) && self.spacing.is_finite() && self.spacing > 0.0,

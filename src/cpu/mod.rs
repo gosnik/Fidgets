@@ -13,6 +13,7 @@ mod elastic;
 mod grains;
 pub(crate) mod math;
 mod mpm;
+mod pointer;
 mod rotation;
 mod sand;
 mod slime;
@@ -32,6 +33,9 @@ pub use grains::{
 pub use math::{Mat3, Quat, Vec3};
 pub(crate) use mpm::mpm_timestep_limit;
 pub use mpm::{MpmBody, MpmGrid, MpmMaterial, MpmNode, MpmPoint};
+pub(crate) use math::{conjugate, rotate};
+pub(crate) use pointer::{grain_damping, point_radius, Drag, Nearest};
+pub use pointer::{PointerHit, PointerRay, PointerSettings, PointerTarget, WorldPointer};
 pub use sand::{SandGrain, SandTool, SandTray};
 pub use slime::{Slime, SlimePoint, SlimeTool};
 pub use surface::MaterialSurface;

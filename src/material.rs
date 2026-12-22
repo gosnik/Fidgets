@@ -6,7 +6,7 @@ use wgpu::BufferUsages as Usage;
 use crate::{
     cpu::{mpm_timestep_limit, Mat3, MpmGrid, MpmMaterial, MpmPoint, StepFailure, Vec3},
     kernel::{
-        dispatch, fixed_scale, read_ranges, step_subdivided, unpack_records, Kernels, Subdivided,
+        dispatch, fixed_scale, read_ranges, step_within, unpack_records, Kernels, Subdivided,
     },
     robot::{allocate, upload},
     solid::{pack_solids, unpack_fixed, unpack_reactions, SUM_WORDS, TOTAL_WORDS},
@@ -39,6 +39,13 @@ pub struct MaterialTarget {
     /// In rad/s.
     pub frequency: f32,
     pub max_acceleration: f32,
+}
+
+impl MaterialTarget {
+    /// As soft as the target of a pointer.
+    pub fn new(position: Vec3) -> Self {
+        Self { position, frequency: 8.0, max_acceleration: 10.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,7 +174,9 @@ pub struct MaterialWorld {
     targets: wgpu::Buffer,
     solids: wgpu::Buffer,
     reactions: wgpu::Buffer,
-    status: wgpu::Buffer,
+    pub(crate) status: wgpu::Buffer,
+    /// Velocity and mass of the grid nodes.
+    pub(crate) nodes: wgpu::Buffer,
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     restarts: u32,
@@ -218,7 +227,7 @@ impl MaterialWorld {
             u64::from(count.max(1)) * size_of::<TargetRecord>() as u64,
         );
         let sums = buffer("Fidgets material sums", 32 * u64::from(nodes));
-        let velocities = buffer("Fidgets material grid", 16 * u64::from(nodes));
+        let nodes_buffer = buffer("Fidgets material grid", 16 * u64::from(nodes));
         let solid_buffer =
             upload(device, "Fidgets material solids", &pack_solids(solids)?, storage);
         let reactions = buffer(
@@ -238,7 +247,7 @@ impl MaterialWorld {
                 &points_buffer,
                 &targets,
                 &sums,
-                &velocities,
+                &nodes_buffer,
                 &solid_buffer,
                 &reactions,
                 &status,
@@ -258,6 +267,7 @@ impl MaterialWorld {
             solids: solid_buffer,
             reactions,
             status,
+            nodes: nodes_buffer,
             uniform,
             bindings,
             restarts: 0,
@@ -356,24 +366,44 @@ impl MaterialWorld {
         if dt > self.timestep_limit {
             return Err(Error::InvalidInput("timestep exceeds the material's stability bound"));
         }
-        let pipelines = self.context.material();
-        let [solids, nodes, ..] = self.params.counts;
-        let points = self.initial.len() as u32;
         let mut commands = self.context.device.create_command_encoder(&Default::default());
         {
             let mut pass = commands.begin_compute_pass(&Default::default());
-            pass.set_bind_group(0, &self.bindings, &[]);
             for _ in 0..steps {
-                dispatch(&mut pass, &pipelines.begin, nodes.max(solids));
-                dispatch(&mut pass, &pipelines.to_grid, points);
-                dispatch(&mut pass, &pipelines.update_grid, nodes);
-                dispatch(&mut pass, &pipelines.to_points, points);
-                dispatch(&mut pass, &pipelines.commit, points.max(solids));
-                dispatch(&mut pass, &pipelines.accept, 1);
+                self.to_grid(&mut pass);
+                self.to_points(&mut pass);
+                self.commit(&mut pass);
             }
         }
         self.context.queue.submit([commands.finish()]);
         Ok(())
+    }
+
+    /// Move the material to its grid, with gravity and its own solids.
+    pub(crate) fn to_grid(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.material();
+        let [solids, nodes, ..] = self.params.counts;
+        pass.set_bind_group(0, &self.bindings, &[]);
+        dispatch(pass, &pipelines.begin, nodes.max(solids));
+        dispatch(pass, &pipelines.to_grid, self.initial.len() as u32);
+        dispatch(pass, &pipelines.update_grid, nodes);
+    }
+
+    pub(crate) fn to_points(&self, pass: &mut wgpu::ComputePass<'_>) {
+        pass.set_bind_group(0, &self.bindings, &[]);
+        dispatch(pass, &self.context.material().to_points, self.initial.len() as u32);
+    }
+
+    pub(crate) fn commit(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.material();
+        pass.set_bind_group(0, &self.bindings, &[]);
+        dispatch(pass, &pipelines.commit, (self.initial.len() as u32).max(self.params.counts[0]));
+        dispatch(pass, &pipelines.accept, 1);
+    }
+
+    /// Scale of fixed-point momenta.
+    pub(crate) fn impulse_scale(&self) -> f32 {
+        self.params.scales[2]
     }
 
     /// Cover `settings.dt` once. After a rejection, the rest of the interval
@@ -381,28 +411,12 @@ impl MaterialWorld {
     /// the GPU. If even those steps are rejected, the accepted ones stay and the
     /// world is frozen.
     pub fn step(&mut self, levels: u32) -> Result<StepReport, Error> {
-        // Steps that cannot be stable need no attempt.
-        let dt = self.settings.dt;
-        let known = (0..=levels)
-            .find(|level| dt / (1u32 << level.min(&16)) as f32 <= self.timestep_limit)
-            .ok_or(Error::InvalidInput("timestep exceeds the material's stability bound"))?;
-        let mut report = StepReport::default();
-        for _ in 0..1u32 << known {
-            let part = step_subdivided(self, dt / (1u32 << known) as f32, levels - known)?;
-            report.attempts += part.attempts;
-            report.subdivision_level = report.subdivision_level.max(known + part.subdivision_level);
-            report.restarts = part.restarts;
-            if self.progress()?[0] != 0 {
-                break;
-            }
-        }
-        self.write_params(dt);
-        Ok(report)
+        step_within(self, self.settings.dt, self.timestep_limit, levels)
     }
 
     /// Continue from the last accepted step after a rejection.
     pub fn resume(&mut self) {
-        self.clear_fault();
+        self.clear_fault(0);
     }
 
     /// Restore the initial points. Targets and solids stay as they are.
@@ -480,7 +494,7 @@ impl Subdivided for MaterialWorld {
         })
     }
 
-    fn clear_fault(&mut self) {
+    fn clear_fault(&mut self, _: u32) {
         self.context.queue.write_buffer(&self.status, 0, &[0; 4]);
     }
 

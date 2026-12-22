@@ -135,7 +135,7 @@ fn compare(
     assert_eq!(snapshot.contact_count, statistics.contacts, "{name}");
     let pairs = snapshot.contacts.iter().filter(|c| match c.partner {
         GrainPartner::Grain(other) => c.grain < other,
-        GrainPartner::Solid(_) => true,
+        _ => true,
     });
     assert_eq!(pairs.count() as u32, statistics.contacts, "{name}");
     if load.is_none() {
@@ -440,7 +440,7 @@ fn every_overlap_of_a_dense_cloud_is_found_once_per_grain() {
         .iter()
         .map(|contact| match contact.partner {
             GrainPartner::Grain(other) => (slots[&contact.grain], slots[&other]),
-            GrainPartner::Solid(_) => unreachable!(),
+            _ => unreachable!(),
         })
         .collect();
     found.sort_unstable();
@@ -453,7 +453,7 @@ fn every_overlap_of_a_dense_cloud_is_found_once_per_grain() {
         .iter()
         .map(|c| match c.partner {
             GrainPartner::Grain(other) => ((c.grain, other), c.impulse),
-            GrainPartner::Solid(_) => unreachable!(),
+            _ => unreachable!(),
         })
         .collect();
     assert_eq!(impulses.len(), sorted.len());

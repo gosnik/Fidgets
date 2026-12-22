@@ -2,6 +2,8 @@
 
 mod chain;
 mod cord;
+mod coupled;
+mod coupled_pointer;
 pub mod cpu;
 mod gpu;
 mod grains;
@@ -20,6 +22,11 @@ mod world;
 
 pub use chain::{ChainParticle, ChainSettings, ChainSnapshot, XpbdChain, MAX_CHAIN_PARTICLES};
 pub use cord::{CordSnapshot, CordWorld};
+pub use coupled::{
+    CoupledMaterial, CoupledScene, CoupledSnapshot, CoupledSoftBody, CoupledWorld, SoftAttachment,
+    SurfaceContactSample,
+};
+pub use coupled_pointer::{CoupledHit, CoupledPointer, CoupledTarget};
 pub use fidgets_contact as contact;
 pub use gpu::{GpuContext, GpuWorld, Snapshot, WorldStatus};
 pub use grains::{

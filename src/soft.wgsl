@@ -64,9 +64,14 @@ fn soft_predict(@builtin(global_invocation_id) id: vec3u) {
     work[id.x].inertial = vec4f(inertial, 0.0);
 }
 
+// Begin or repeat the solve at the prediction.
 @compute @workgroup_size(64)
 fn soft_reset(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x < params.counts.y && live()) { multipliers[id.x].trial = vec4f(0.0); }
+    if (!live()) { return; }
+    if (id.x < params.counts.x) {
+        work[id.x].position = vec4f(work[id.x].predicted.xyz, work[id.x].position.w);
+    }
+    if (id.x < params.counts.y) { multipliers[id.x].trial = vec4f(0.0); }
 }
 
 fn move_node(node: u32, correction: vec3f) {

@@ -190,6 +190,30 @@ fn plan_scan(batches: &mut Vec<[u32; 4]>, [base, count, tag]: [u32; 3]) -> Vec<S
     passes
 }
 
+/// Like [`step_subdivided`], for steps that cannot be stable above `limit`.
+pub(crate) fn step_within(
+    world: &mut impl Subdivided,
+    dt: f32,
+    limit: f32,
+    levels: u32,
+) -> Result<StepReport, Error> {
+    let known = (0..=levels)
+        .find(|level| dt / (1u32 << level.min(&16)) as f32 <= limit)
+        .ok_or(Error::InvalidInput("timestep exceeds the material's stability bound"))?;
+    let mut report = StepReport::default();
+    for _ in 0..1u32 << known {
+        let part = step_subdivided(world, dt / (1u32 << known) as f32, levels - known)?;
+        report.attempts += part.attempts;
+        report.subdivision_level = report.subdivision_level.max(known + part.subdivision_level);
+        report.restarts = part.restarts;
+        if world.progress()?[0] != 0 {
+            break;
+        }
+    }
+    world.use_step(dt);
+    Ok(report)
+}
+
 /// Copy ranges of buffers into one readback. Sizes are multiples of four.
 pub(crate) fn read_ranges<T>(
     context: &GpuContext,
@@ -231,7 +255,8 @@ pub(crate) trait Subdivided {
     fn queue_steps(&mut self, steps: u32) -> Result<(), Error>;
     /// Fault word and number of accepted steps.
     fn progress(&self) -> Result<[u32; 2], Error>;
-    fn clear_fault(&mut self);
+    /// Continue after `completed` accepted steps.
+    fn clear_fault(&mut self, completed: u32);
     /// Rejected attempts so far.
     fn restarts(&mut self) -> &mut u32;
 }
@@ -265,7 +290,7 @@ pub(crate) fn step_subdivided(
         }
         report.subdivision_level += 1;
         rest *= 2;
-        world.clear_fault();
+        world.clear_fault(completed);
     }
     world.use_step(dt);
     report.restarts = *world.restarts();

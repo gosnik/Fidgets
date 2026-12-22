@@ -506,7 +506,7 @@ struct HitRecord {
 /// Articulation and collision pipelines shared between worlds on one device.
 #[derive(Clone)]
 pub struct RobotGpuContext {
-    base: GpuContext,
+    pub(crate) base: GpuContext,
     state_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     prepare: wgpu::ComputePipeline,
@@ -799,7 +799,7 @@ struct HostJoint {
 /// `GpuWorld` and have no effect on this world's explicit collision shapes.
 pub struct RobotWorld {
     context: RobotGpuContext,
-    base: GpuWorld,
+    pub(crate) base: GpuWorld,
     joint_buffer: wgpu::Buffer,
     pair_buffer: wgpu::Buffer,
     microstep_joint_buffer: wgpu::Buffer,
@@ -818,7 +818,7 @@ pub struct RobotWorld {
     ray_body_bindings: wgpu::BindGroup,
     ray_collider_bindings: wgpu::BindGroup,
     collider_buffer: wgpu::Buffer,
-    scratch: wgpu::Buffer,
+    pub(crate) scratch: wgpu::Buffer,
     pair_count: u32,
     /// Colliders of every pair of a small graph.
     pairs: Vec<[u32; 2]>,
@@ -869,6 +869,16 @@ impl RobotWorld {
     /// Build a world that may also contain point joints, welds, springs and
     /// gears, or warm-started revolute joints.
     pub fn from_scene(context: &RobotGpuContext, scene: &RobotScene<'_>) -> Result<Self, Error> {
+        Self::build(context, scene, false)
+    }
+
+    /// A coupled world adds terms to the bodies, for which only the large-graph
+    /// path has room.
+    pub(crate) fn build(
+        context: &RobotGpuContext,
+        scene: &RobotScene<'_>,
+        coupled: bool,
+    ) -> Result<Self, Error> {
         let &RobotScene {
             settings,
             bodies,
@@ -978,7 +988,10 @@ impl RobotWorld {
             .collect::<Result<Vec<_>, _>>()?;
         let slot_count = joints.len().max(1) + constraints.len();
         // Small graphs list their pairs here. Others leave that to the device.
-        let small_pairs = if bodies.len() > MAX_GRAPH_BODIES || slot_count > MAX_JOINT_COUNT {
+        let small_pairs = if coupled
+            || bodies.len() > MAX_GRAPH_BODIES
+            || slot_count > MAX_JOINT_COUNT
+        {
             None
         } else {
             collision_pairs(
@@ -1022,7 +1035,10 @@ impl RobotWorld {
         let mut base = GpuWorld::new(&context.base, settings, bodies, &[])?;
         let large = is_large
             .then(|| {
-                let inputs = large_inputs(scene, &hulls, slot_count, extended)?;
+                let inputs = LargeInputs {
+                    coupled,
+                    ..large_inputs(scene, &hulls, slot_count, extended)?
+                };
                 LargeGraph::new(device, context.large(), &base.status, inputs)
             })
             .transpose()?;
@@ -1292,6 +1308,28 @@ impl RobotWorld {
             world.interval()?;
         }
         Ok(world)
+    }
+
+    /// The solver of a coupled world with its bindings.
+    pub(crate) fn coupled_parts(&self) -> (&LargeGraph, [&wgpu::BindGroup; 2]) {
+        let large = self.large.as_deref().expect("coupled worlds use the large-graph path");
+        (large, [&self.state_bindings, &self.bindings])
+    }
+
+    /// Count steps that a coupled world has queued.
+    pub(crate) fn count_steps(&mut self, steps: u32) -> Result<(), Error> {
+        self.base.count_steps(steps)?;
+        self.record_steps(self.submitted_steps + steps);
+        Ok(())
+    }
+
+    /// Continue from the last of `completed` accepted steps after a rejection.
+    pub(crate) fn clear_fault(&mut self, completed: u32) {
+        self.context.base.queue.write_buffer(&self.base.status, 0, &[0; 4]);
+        self.base.rewind_submissions(self.submitted_steps - completed);
+        self.submitted_steps = completed;
+        self.timestep_ranges.retain(|&(end, _)| end < completed);
+        self.timestep_ranges.push((completed, self.base.settings().dt));
     }
 
     fn interval(&mut self) -> Result<&mut Interval, Error> {
@@ -3329,6 +3367,7 @@ fn large_inputs(
         },
         iterations: scene.settings.iterations,
         extended,
+        coupled: false,
     })
 }
 

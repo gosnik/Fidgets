@@ -8,12 +8,12 @@ use wgpu::BufferUsages as Usage;
 use crate::{
     cpu::{LatticeShape, SoftBodyDesc, SoftCollision},
     gpu::readback,
+    kernel::dispatch,
     robot::{allocate, upload},
     world::{bounded, lane, xyz},
     Error, GpuContext, Settings, WorldStatus,
 };
 
-const WORKGROUP_SIZE: u32 = 64;
 const MAX_COLORS: usize = 256;
 const MAX_NODES: usize = 1 << 17;
 const MAX_CONSTRAINTS: usize = 1 << 18;
@@ -212,11 +212,12 @@ pub struct SoftWorld {
     settings: SoftSettings,
     params: Params,
     initial: Vec<[[f32; 4]; 2]>,
-    accepted: wgpu::Buffer,
-    work: wgpu::Buffer,
+    pub(crate) accepted: wgpu::Buffer,
+    pub(crate) work: wgpu::Buffer,
+    constraints: wgpu::Buffer,
     multipliers: wgpu::Buffer,
-    targets: wgpu::Buffer,
-    status: wgpu::Buffer,
+    pub(crate) targets: wgpu::Buffer,
+    pub(crate) status: wgpu::Buffer,
     uniform: wgpu::Buffer,
     bindings: [wgpu::BindGroup; 2],
     batches: Vec<u32>,
@@ -227,6 +228,8 @@ pub struct SoftWorld {
     target_constraints: Vec<u32>,
     surface_constraints: Vec<u32>,
     surface_normals: Vec<[f32; 3]>,
+    /// Constraint of the pointer.
+    pointer: Option<u32>,
 }
 
 impl SoftWorld {
@@ -249,6 +252,18 @@ impl SoftWorld {
         description: &SoftBodyDesc,
         target_nodes: &[u32],
         surface_nodes: &[[u32; 3]],
+    ) -> Result<Self, Error> {
+        Self::with_pointer(context, settings, description, target_nodes, surface_nodes, false)
+    }
+
+    /// A pointer adds a target slot whose node may change.
+    pub(crate) fn with_pointer(
+        context: &GpuContext,
+        settings: SoftSettings,
+        description: &SoftBodyDesc,
+        target_nodes: &[u32],
+        surface_nodes: &[[u32; 3]],
+        pointer: bool,
     ) -> Result<Self, Error> {
         settings.step.validate()?;
         description.validate()?;
@@ -275,7 +290,8 @@ impl SoftWorld {
         let total = description.edges.len()
             + description.tetrahedra.len()
             + target_nodes.len()
-            + surface_nodes.len();
+            + surface_nodes.len()
+            + usize::from(pointer);
         if count > MAX_NODES || total > MAX_CONSTRAINTS {
             return Err(Error::InvalidInput(
                 "soft worlds support at most 131072 nodes and 262144 constraints",
@@ -324,6 +340,9 @@ impl SoftWorld {
             let [a, b, c] = surface_nodes[index];
             slot_record([a, b, c, 0], SURFACE, target_nodes.len() + 4 * index)
         });
+        let pointer_lane = target_nodes.len() + 4 * surface_nodes.len();
+        let pointer = pointer
+            .then(|| place(&[vec![0]], &|_| slot_record([0; 4], TARGET, pointer_lane))[0]);
         if records.is_empty() {
             records.push(ConstraintRecord::zeroed());
         }
@@ -362,10 +381,15 @@ impl SoftWorld {
         };
         let accepted = upload(device, "Fidgets soft nodes", &initial, storage);
         let work = allocate(device, "Fidgets soft workspace", 64 * count as u64, storage);
-        let constraints = upload(device, "Fidgets soft constraints", &records, Usage::STORAGE);
+        let constraints = upload(
+            device,
+            "Fidgets soft constraints",
+            &records,
+            Usage::STORAGE | Usage::COPY_DST,
+        );
         let multipliers =
             allocate(device, "Fidgets soft multipliers", 32 * records.len() as u64, storage);
-        let target_lanes = (target_nodes.len() + 4 * surface_nodes.len()).max(1);
+        let target_lanes = (pointer_lane + usize::from(pointer.is_some())).max(1);
         let targets = allocate(device, "Fidgets soft targets", 16 * target_lanes as u64, storage);
         let status = allocate(device, "Fidgets soft status", 8, storage);
         let uniform =
@@ -410,6 +434,8 @@ impl SoftWorld {
             initial,
             accepted,
             work,
+            constraints,
+            pointer,
             multipliers,
             targets,
             status,
@@ -500,6 +526,28 @@ impl SoftWorld {
         Ok(())
     }
 
+    /// Pull any node with the pointer's spring, or let it go.
+    pub(crate) fn set_pointer(&mut self, pull: Option<(u32, [f32; 3], f32)>) {
+        let Some(pointer) = self.pointer else { return };
+        let lane_index = self.target_constraints.len() + 4 * self.surface_constraints.len();
+        let (node, target, stiffness) = pull.unwrap_or_default();
+        let offset = u64::from(pointer) * size_of::<ConstraintRecord>() as u64;
+        self.context.queue.write_buffer(&self.constraints, offset, bytemuck::bytes_of(&node));
+        self.write_targets(lane_index, &[lane(target, stiffness)]);
+    }
+
+    /// Change the size of later steps.
+    pub(crate) fn use_dt(&mut self, dt: f32) {
+        self.params.gravity_dt[3] = dt;
+        self.params.limits[0] = (-self.settings.damping * dt).exp();
+        self.write_params();
+    }
+
+    /// Continue from the last accepted step after a rejection.
+    pub(crate) fn clear_fault(&self) {
+        self.context.queue.write_buffer(&self.status, 0, &[0; 4]);
+    }
+
     /// Move a node a fixed part of the way to a point in every iteration, as
     /// the archived pointer does, or release it.
     pub fn set_grab(&mut self, grab: Option<(usize, [f32; 3])>) -> Result<(), Error> {
@@ -569,36 +617,59 @@ impl SoftWorld {
     }
 
     fn encode_step(&self, pass: &mut wgpu::ComputePass<'_>) {
-        let pipelines = self.context.soft();
-        let [nodes, constraints, _, iterations] = self.params.counts;
-        let groups = |items: u32| items.max(1).div_ceil(WORKGROUP_SIZE);
+        self.predict(pass);
+        self.solve(pass, |_| {});
+        self.commit(pass);
+    }
+
+    fn run(&self, pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline, items: u32) {
         pass.set_bind_group(0, &self.bindings[0], &[]);
         pass.set_bind_group(1, &self.bindings[1], &[0]);
-        let mut run = |pipeline, items| {
-            pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(groups(items), 1, 1);
-        };
-        run(&pipelines.predict, nodes);
-        run(&pipelines.reset, constraints);
+        dispatch(pass, pipeline, items);
+    }
+
+    pub(crate) fn predict(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.run(pass, &self.context.soft().predict, self.params.counts[0]);
+    }
+
+    /// Solve from the prediction. `contacts` runs after the elements of every
+    /// iteration and may bind groups of its own.
+    pub(crate) fn solve(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        contacts: impl Fn(&mut wgpu::ComputePass<'_>),
+    ) {
+        let pipelines = self.context.soft();
+        let [nodes, constraints, _, iterations] = self.params.counts;
+        self.run(pass, &pipelines.reset, nodes.max(constraints));
         let [floor, plate, ..] = self.params.planes;
         let limited = floor > -FAR || plate < FAR || self.params.counts[2] != u32::MAX;
         for _ in 0..iterations {
-            pass.set_pipeline(&pipelines.project);
+            pass.set_bind_group(0, &self.bindings[0], &[]);
             for (index, &count) in self.batches.iter().enumerate() {
                 pass.set_bind_group(1, &self.bindings[1], &[index as u32 * self.batch_stride]);
-                pass.dispatch_workgroups(groups(count), 1, 1);
+                dispatch(pass, &pipelines.project, count);
             }
+            contacts(pass);
             if limited {
-                pass.set_pipeline(&pipelines.limit);
-                pass.dispatch_workgroups(groups(nodes), 1, 1);
+                self.run(pass, &pipelines.limit, nodes);
             }
         }
-        for (pipeline, items) in
-            [(&pipelines.check, nodes), (&pipelines.commit, nodes.max(constraints))]
-        {
-            pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(groups(items), 1, 1);
-        }
+    }
+
+    /// Check the solution and publish it, unless the world has been rejected.
+    pub(crate) fn check(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.run(pass, &self.context.soft().check, self.params.counts[0]);
+    }
+
+    pub(crate) fn publish(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let [nodes, constraints, ..] = self.params.counts;
+        self.run(pass, &self.context.soft().commit, nodes.max(constraints));
+    }
+
+    fn commit(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.check(pass);
+        self.publish(pass);
     }
 
     /// Two vec4 lanes per node: position with inverse mass, then velocity.

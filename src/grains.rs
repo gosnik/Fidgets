@@ -10,7 +10,7 @@ use crate::{
         Subdivided,
     },
     robot::{allocate, upload},
-    solid::{pack_solids, unpack_fixed, unpack_reactions, SUM_WORDS, TOTAL_WORDS},
+    solid::{pack_solids, unpack_fixed, unpack_reactions, SolidRecord, SUM_WORDS, TOTAL_WORDS},
     world::{lane, xyz},
     Error, GpuContext, Solid, SolidReaction, StepReport, WorldStatus,
 };
@@ -74,6 +74,8 @@ pub enum GrainPartner {
     Grain(GrainId),
     /// Index of a solid.
     Solid(u32),
+    /// Triangle of a coupled soft body.
+    Surface(u32),
 }
 
 /// A contact of the last accepted step, seen from one grain.
@@ -174,7 +176,6 @@ pub(crate) struct GrainPipelines {
     scan_down: wgpu::ComputePipeline,
     count_contacts: wgpu::ComputePipeline,
     kick: wgpu::ComputePipeline,
-    kick_solids: wgpu::ComputePipeline,
     drift: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     commit: wgpu::ComputePipeline,
@@ -187,6 +188,7 @@ impl GrainPipelines {
             include_str!("fixed.wgsl"),
             include_str!("solid.wgsl"),
             include_str!("scan.wgsl"),
+            include_str!("triangle.wgsl"),
             include_str!("grains.wgsl"),
         );
         let read_only = [true, false, false, false, false, false, true, false];
@@ -201,7 +203,6 @@ impl GrainPipelines {
             scan_down: pipeline("scan_down"),
             count_contacts: pipeline("grain_count_contacts"),
             kick: pipeline("grain_kick"),
-            kick_solids: pipeline("grain_kick_solids"),
             drift: pipeline("grain_move"),
             check: pipeline("grain_check"),
             commit: pipeline("grain_commit"),
@@ -221,14 +222,14 @@ pub struct GrainWorld {
     grains: Slots<GrainDesc>,
     solids: Vec<Solid>,
     world: u32,
-    records: wgpu::Buffer,
-    states: wgpu::Buffer,
+    pub(crate) records: wgpu::Buffer,
+    pub(crate) states: wgpu::Buffer,
     index: wgpu::Buffer,
     contacts: wgpu::Buffer,
-    solid_buffer: wgpu::Buffer,
-    reactions: wgpu::Buffer,
+    pub(crate) solid_buffer: wgpu::Buffer,
+    pub(crate) reactions: wgpu::Buffer,
     loads: wgpu::Buffer,
-    status: wgpu::Buffer,
+    pub(crate) status: wgpu::Buffer,
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     /// Over the cells, then over each half of the contact ranges.
@@ -244,15 +245,29 @@ impl GrainWorld {
         settings: GrainSettings,
         solids: &[Solid],
     ) -> Result<Self, Error> {
+        let mut world = Self::surrounded(context, settings, pack_solids(solids)?, solids.len(), None)?;
+        world.solids = solids.to_vec();
+        Ok(world)
+    }
+
+    /// Reserve room for grains among `count` solids. A coupled world updates
+    /// those in work itself, and so it does with triangles after them.
+    pub(crate) fn surrounded(
+        context: &GpuContext,
+        settings: GrainSettings,
+        solid_records: Vec<SolidRecord>,
+        count: usize,
+        coupled: Option<[u32; 2]>,
+    ) -> Result<Self, Error> {
         settings.validate()?;
         let limits = settings.limits;
         let capacity = limits.grains;
-        if solids.len() > MAX_SOLIDS
-            || solids.len() as u64 * u64::from(capacity) > u64::from(limits.boundary_visits)
-        {
+        let [triangles, surface_nodes] = coupled.unwrap_or_default();
+        let around = count as u64 + u64::from(triangles);
+        if count > MAX_SOLIDS || around * u64::from(capacity) > u64::from(limits.boundary_visits) {
             return Err(Error::InvalidInput("too many solids for the grain boundary limit"));
         }
-        let solid_records = pack_solids(solids)?;
+        let solids = count;
         let device = &context.device;
         let device_limits = device.limits();
         // Each contact counts for both of its grains.
@@ -278,13 +293,13 @@ impl GrainWorld {
         let solid_buffer = upload(device, "Fidgets grain solids", &solid_records, storage);
         let reactions = buffer(
             "Fidgets grain reactions",
-            4 * ((SUM_WORDS + TOTAL_WORDS) * solids.len() as u64 + 2),
+            4 * ((SUM_WORDS + TOTAL_WORDS) * solids as u64 + 2 + 10 * u64::from(surface_nodes)),
         );
         let loads = buffer("Fidgets grain loads", count * size_of::<LoadRecord>() as u64);
         let status = buffer("Fidgets grain status", 4 * STATUS_WORDS as u64);
         let params = Params {
-            counts: [capacity, solids.len() as u32, cells, directed],
-            more: [limits.neighbors, 0, 0, 0],
+            counts: [capacity, solids as u32, cells, directed],
+            more: [limits.neighbors, triangles, surface_nodes, u32::from(coupled.is_some())],
             ..Params::zeroed()
         };
         let uniform =
@@ -314,7 +329,7 @@ impl GrainWorld {
             settings,
             params,
             grains: Slots::default(),
-            solids: solids.to_vec(),
+            solids: Vec::new(),
             world: crate::cpu::next_world_id(),
             records,
             states,
@@ -370,7 +385,8 @@ impl GrainWorld {
             stiffest = stiffest.max(grain.material.normal_stiffness);
         }
         if radii[1] == 0.0 {
-            radii = [1.0; 2];
+            // Nothing limits the motion around no grains.
+            radii = [1.0e30, 1.0];
         }
         // Fixed-point sums leave room for many contacts at the overlap limit.
         let depth = limits.overlap * radii[1];
@@ -488,7 +504,7 @@ impl GrainWorld {
 
     /// Continue from the last accepted step after a rejection.
     pub fn resume(&mut self) {
-        self.clear_fault();
+        self.clear_fault(0);
     }
 
     /// Change the size of later steps.
@@ -500,33 +516,77 @@ impl GrainWorld {
         Ok(())
     }
 
+    pub(crate) fn capacity(&self) -> u32 {
+        self.params.counts[0]
+    }
+
+    /// Farthest move of a boundary in one step.
+    pub(crate) fn boundary_travel(&self) -> f32 {
+        self.params.limits[2] * self.params.radii[0]
+    }
+
+    /// Scale of fixed-point impulses.
+    pub(crate) fn impulse_scale(&self) -> f32 {
+        self.params.radii[2]
+    }
+
     fn encode_step(&self, commands: &mut wgpu::CommandEncoder) {
         let mut pass = commands.begin_compute_pass(&Default::default());
-        let pass = &mut pass;
-        let pipelines = self.context.grains();
-        let scan = [&pipelines.scan_up, &pipelines.scan_down];
-        let [capacity, solids, cells, _] = self.params.counts;
+        self.begin(&mut pass);
+        self.kick(&mut pass);
+        self.drift(&mut pass);
+        self.commit(&mut pass);
+    }
+
+    fn bind(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_bind_group(0, &self.bindings, &[]);
         self.scans.bind(pass);
-        let build_cells = |pass: &mut wgpu::ComputePass<'_>| {
-            dispatch(pass, &pipelines.clear_cells, cells + 1);
-            dispatch(pass, &pipelines.count_cells, capacity);
-            self.scans.run(pass, 0, scan);
-            dispatch(pass, &pipelines.fill_cells, capacity);
-        };
-        dispatch(pass, &pipelines.begin, capacity.max(solids));
-        build_cells(pass);
+    }
+
+    fn build_cells(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.grains();
+        let [capacity, _, cells, _] = self.params.counts;
+        dispatch(pass, &pipelines.clear_cells, cells + 1);
+        dispatch(pass, &pipelines.count_cells, capacity);
+        self.scans.run(pass, 0, [&pipelines.scan_up, &pipelines.scan_down]);
+        dispatch(pass, &pipelines.fill_cells, capacity);
+    }
+
+    /// Copy the accepted state to work.
+    pub(crate) fn begin(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.bind(pass);
+        let [capacity, solids, ..] = self.params.counts;
+        let items = capacity.max(solids).max(self.params.more[2]);
+        dispatch(pass, &self.context.grains().begin, items);
+    }
+
+    /// Find the contacts and apply their impulses to the grains.
+    pub(crate) fn kick(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.grains();
+        let scan = [&pipelines.scan_up, &pipelines.scan_down];
+        let capacity = self.params.counts[0];
+        self.bind(pass);
+        self.build_cells(pass);
         dispatch(pass, &pipelines.count_contacts, capacity);
         // Only the GPU knows which half holds the new counts. It skips the other.
         self.scans.run(pass, 1, scan);
         self.scans.run(pass, 2, scan);
         dispatch(pass, &pipelines.kick, capacity);
-        if solids > 0 {
-            dispatch(pass, &pipelines.kick_solids, solids);
-        }
-        dispatch(pass, &pipelines.drift, capacity);
-        build_cells(pass);
-        dispatch(pass, &pipelines.check, capacity);
+    }
+
+    /// Move the grains and check where they are then.
+    pub(crate) fn drift(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.grains();
+        self.bind(pass);
+        dispatch(pass, &pipelines.drift, self.params.counts[0]);
+        self.build_cells(pass);
+        dispatch(pass, &pipelines.check, self.params.counts[0]);
+    }
+
+    pub(crate) fn commit(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let pipelines = self.context.grains();
+        let [capacity, solids, ..] = self.params.counts;
+        self.bind(pass);
         dispatch(pass, &pipelines.commit, capacity.max(solids));
         dispatch(pass, &pipelines.accept, 1);
     }
@@ -588,10 +648,10 @@ impl GrainWorld {
                     let vector = |lane| Vec3::from(xyz(lane));
                     samples.push(GrainContactSample {
                         grain: id(slot, own),
-                        partner: if other >> 31 == 1 {
-                            GrainPartner::Solid(other & !(1 << 31))
-                        } else {
-                            GrainPartner::Grain(id(other, generation))
+                        partner: match other >> 30 {
+                            0 => GrainPartner::Grain(id(other, generation)),
+                            1 => GrainPartner::Surface(other & !(3 << 30)),
+                            _ => GrainPartner::Solid(other & !(3 << 30)),
                         },
                         point: vector(record.point),
                         normal: vector(record.normal),
@@ -632,7 +692,7 @@ impl Subdivided for GrainWorld {
         Ok([fault, completed])
     }
 
-    fn clear_fault(&mut self) {
+    fn clear_fault(&mut self, _: u32) {
         self.context.queue.write_buffer(&self.status, 0, &[0; 4]);
     }
 

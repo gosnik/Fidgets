@@ -253,6 +253,8 @@ struct StageRecord {
     body_ranges: u32,
     color_scratch: u32,
     color_order: u32,
+    coupled: u32,
+    padding: [u32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -292,7 +294,12 @@ pub(crate) struct LargeInputs {
     pub pair_capacity: usize,
     pub iterations: u32,
     pub extended: bool,
+    /// Reserve words for terms of a coupled world.
+    pub coupled: bool,
 }
+
+/// Mirrors `COUPLED_WORDS`.
+pub(crate) const COUPLED_WORDS: usize = 33;
 
 pub(crate) struct LargeGraph {
     pub(crate) pair_capacity: usize,
@@ -303,6 +310,8 @@ pub(crate) struct LargeGraph {
     accepted_word: usize,
     root_word: usize,
     color_word: usize,
+    /// Word offset in the scratch buffer.
+    pub(crate) coupled_word: usize,
     args: wgpu::Buffer,
     stage_bindings: wgpu::BindGroup,
     broad: Vec<Step>,
@@ -477,6 +486,12 @@ impl LargeGraph {
         end = end.next_multiple_of(4);
         let accepted = reserve(&mut end, accepted_words);
 
+        let coupled = if inputs.coupled {
+            reserve(&mut end, COUPLED_WORDS * bodies.max(1))
+        } else {
+            0
+        };
+
         let bytes = 4 * (ADJACENCY_WORD + end) as u64;
         if bytes > binding {
             return Err(Error::DeviceLimits);
@@ -514,6 +529,7 @@ impl LargeGraph {
             body_ranges: body_ranges as u32,
             color_scratch: color_word as u32,
             color_order: color_order as u32,
+            coupled: coupled as u32,
             ..Default::default()
         };
         let mut plan = Plan {
@@ -645,6 +661,7 @@ impl LargeGraph {
             accepted_word: ADJACENCY_WORD + accepted,
             root_word: ADJACENCY_WORD + nodes,
             color_word: ADJACENCY_WORD + color_word,
+            coupled_word: ADJACENCY_WORD + coupled,
             pair_args: args_stage(&pipelines.pair_args),
             color_args: args_stage(&pipelines.color_args),
             args,
@@ -683,6 +700,20 @@ impl LargeGraph {
         groups: [&wgpu::BindGroup; 2],
         activity: &[&Stage],
     ) {
+        self.begin(pass, groups, activity);
+        for _ in 0..self.iterations {
+            self.run(pass, &self.iteration);
+        }
+        self.finish(pass, groups);
+    }
+
+    /// Find the contacts of the predicted bodies and schedule them.
+    pub(crate) fn begin(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        groups: [&wgpu::BindGroup; 2],
+        activity: &[&Stage],
+    ) {
         let bind = |pass: &mut wgpu::ComputePass<'_>| {
             pass.set_bind_group(0, groups[0], &[]);
             pass.set_bind_group(1, groups[1], &[]);
@@ -704,9 +735,27 @@ impl LargeGraph {
         // A contact preparation fault leaves nothing to solve.
         self.pair_args.run(pass);
         bind(pass);
+    }
+
+    /// The iterations of [`solve`](Self::solve). `terms` runs before each one
+    /// and may bind groups of its own.
+    pub(crate) fn iterate(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        groups: [&wgpu::BindGroup; 2],
+        terms: impl Fn(&mut wgpu::ComputePass<'_>),
+    ) {
         for _ in 0..self.iterations {
+            terms(pass);
+            pass.set_bind_group(0, groups[0], &[]);
+            pass.set_bind_group(1, groups[1], &[]);
             self.run(pass, &self.iteration);
         }
+    }
+
+    pub(crate) fn finish(&self, pass: &mut wgpu::ComputePass<'_>, groups: [&wgpu::BindGroup; 2]) {
+        pass.set_bind_group(0, groups[0], &[]);
+        pass.set_bind_group(1, groups[1], &[]);
         self.run(pass, &self.finish);
     }
 

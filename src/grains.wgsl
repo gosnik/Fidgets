@@ -29,7 +29,7 @@ struct Params {
     counts: vec4u, // grains, solids, hash cells, contacts
     limits: vec4f, // stability, overlap, travel, velocity decay
     radii: vec4f,  // smallest, largest, impulse and energy scale
-    more: vec4u,   // neighbors
+    more: vec4u,   // neighbors, triangles, their nodes, coupled
 }
 
 @group(0) @binding(0) var<storage, read> grains: array<Grain>;
@@ -38,8 +38,10 @@ struct Params {
 // Cell starts, cell entries and two halves of contact range ends.
 @group(0) @binding(2) var<storage, read_write> index: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> contacts: array<Contact>;
+// Accepted solids, solids in work, then the triangles of a coupled soft body.
 @group(0) @binding(4) var<storage, read_write> solids: array<Solid>;
-// Sixteen words per solid, then accepted totals of eight, then energy.
+// Sixteen words per solid, then accepted totals of eight, then energy, then ten
+// words per soft body node: impulse, stiffness and damping.
 // Moments are about the center of the solid.
 @group(0) @binding(5) var<storage, read_write> reactions: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> loads: array<Load>;
@@ -61,6 +63,8 @@ const ANGULAR = 4u;
 const STABILITY = 8u;
 
 const SOLID = 0x80000000u;
+const SURFACE = 0x40000000u;
+const MAX_SURFACE_CONTACTS = 32u;
 
 fn fail(reason: u32) { atomicOr(&status[FAULT], reason); }
 fn live() -> bool { return atomicLoad(&status[FAULT]) == 0u; }
@@ -70,6 +74,7 @@ fn scan_skipped() -> bool { return batch.half == atomicLoad(&status[HALF]) + 1u;
 fn finite(v: vec3f) -> bool { return all(abs(v) <= vec3f(3.4e38)); }
 fn work(slot: u32) -> u32 { return params.counts.x + slot; }
 fn solid_work(slot: u32) -> u32 { return params.counts.y + slot; }
+fn node_sums(node: u32) -> u32 { return 24u * params.counts.y + 2u + 10u * node; }
 
 fn allowed(a: vec3u, b: vec3u) -> bool {
     if (a.z != 0u && a.z == b.z) { return bitcast<i32>(a.z) > 0; }
@@ -105,6 +110,9 @@ fn grain_begin(@builtin(global_invocation_id) id: vec3u) {
     if (id.x < params.counts.y) {
         solids[solid_work(id.x)] = solid_moved(solids[id.x], params.gravity_dt.w);
         for (var i = 0u; i < 16u; i++) { atomicStore(&reactions[16u * id.x + i], 0u); }
+    }
+    if (id.x < params.more.z) {
+        for (var i = 0u; i < 10u; i++) { atomicStore(&reactions[node_sums(id.x) + i], 0u); }
     }
 }
 
@@ -155,6 +163,16 @@ fn touch_solid(slot: u32, other: u32) -> Touch {
         if (distance > 1.0e-8) { touch.normal = local / distance; }
         touch.overlap = radius + half.x - distance;
         touch.point = touch.normal * (half.x - 0.5 * touch.overlap);
+    } else if (solid.position_shape.w == HALF_SPACE) {
+        touch.normal = vec3f(0.0, 1.0, 0.0);
+        touch.overlap = radius - local.y;
+        touch.point = vec3f(local.x, -0.5 * touch.overlap, local.z);
+    } else if (solid.position_shape.w == CAPSULE) {
+        let along = vec3f(0.0, clamp(local.y, -half.y, half.y), 0.0);
+        let distance = length(local - along);
+        if (distance > 1.0e-8) { touch.normal = (local - along) / distance; }
+        touch.overlap = radius + half.x - distance;
+        touch.point = along + touch.normal * (half.x - 0.5 * touch.overlap);
     } else {
         touch.point = clamp(local, -half, half);
         let outward = local - touch.point;
@@ -184,6 +202,58 @@ fn touch_solid(slot: u32, other: u32) -> Touch {
     touch.normal = rotate(solid.rotation, touch.normal);
     touch.point = origin + rotate(solid.rotation, touch.point);
     return touch;
+}
+
+// The triangle in the place of a solid. Its lanes hold the corners with their
+// inverse masses, then the velocities with the nodes, then the filter and friction.
+struct Triangle { corners: array<vec3f, 3>, velocities: array<vec3f, 3>, inverse_masses: vec3f, nodes: vec3u, }
+
+fn triangle_record(index: u32) -> Solid { return solids[2u * params.counts.y + index]; }
+fn triangle_of(s: Solid) -> Triangle {
+    return Triangle(
+        array(s.position_shape.xyz, s.half_radius.xyz, s.rotation.xyz),
+        array(s.velocity_mass.xyz, s.spin_friction.xyz, s.inertia.xyz),
+        vec3f(s.position_shape.w, s.half_radius.w, s.rotation.w),
+        bitcast<vec3u>(vec3f(s.velocity_mass.w, s.spin_friction.w, s.inertia.w)));
+}
+
+struct SurfaceTouch { touch: Touch, weights: vec3f, }
+
+fn touch_surface(slot: u32, triangle: Triangle) -> SurfaceTouch {
+    let center = states[work(slot)].position.xyz;
+    let hit = closest_on_triangle(center, triangle.corners);
+    let delta = center - hit.point;
+    let distance = length(delta);
+    var normal = delta / max(distance, 1.0e-30);
+    if (distance <= 1.0e-8) {
+        normal = face_normal(triangle.corners);
+        let size = length(normal);
+        if (size < 1.0e-8) { fail(SEARCH); }
+        normal /= max(size, 1.0e-30);
+    }
+    return SurfaceTouch(Touch(normal, grains[slot].radius - distance, hit.point, 0u), hit.weights);
+}
+
+// Least-squares spin of the corners, or zero for a sliver.
+fn triangle_spin(t: Triangle) -> vec3f {
+    var m = mat3x3f();
+    var moment = vec3f(0.0);
+    for (var a = 0u; a < 3u; a++) {
+        let b = (a + 1u) % 3u;
+        let e = t.corners[b] - t.corners[a];
+        moment += cross(e, t.velocities[b] - t.velocities[a]);
+        let size = dot(e, e);
+        m += mat3x3f(vec3f(size, 0.0, 0.0) - e * e.x, vec3f(0.0, size, 0.0) - e * e.y,
+            vec3f(0.0, 0.0, size) - e * e.z);
+    }
+    let trace = 0.5 * (m[0][0] + m[1][1] + m[2][2]);
+    let area = face_normal(t.corners);
+    if (trace <= 0.0 || 3.0 * dot(area, area) < 1.0e-12 * trace * trace) { return vec3f(0.0); }
+    m = m * (1.0 / trace);
+    let x = cross(m[1], m[2]);
+    let y = cross(m[2], m[0]);
+    let z = cross(m[0], m[1]);
+    return vec3f(dot(x, moment), dot(y, moment), dot(z, moment)) / (dot(m[0], x) * trace);
 }
 
 const COUNT = 0u;
@@ -228,6 +298,47 @@ fn visit(slot: u32, mode: u32, first: u32) -> u32 {
         if (store) {
             contacts[first + count].key =
                 vec4u(other | SOLID, solid.filter_bits.w, grain.generation, touch.region);
+        }
+        count++;
+    }
+    var points: array<vec3f, MAX_SURFACE_CONTACTS>;
+    var normals: array<vec3f, MAX_SURFACE_CONTACTS>;
+    var kept = 0u;
+    for (var index = 0u; index < params.more.y; index++) {
+        let record = triangle_record(index);
+        if (!allowed(bits, record.filter_bits.xyz)) { continue; }
+        let triangle = triangle_of(record);
+        let low = min(triangle.corners[0], min(triangle.corners[1], triangle.corners[2]));
+        let high = max(triangle.corners[0], max(triangle.corners[1], triangle.corners[2]));
+        if (any(center + grain.radius < low) || any(center - grain.radius > high)) { continue; }
+        let hit = touch_surface(slot, triangle);
+        if (hit.touch.overlap <= 0.0) { continue; }
+        deepest = max(deepest, hit.touch.overlap / grain.radius);
+        // Faces that share the closest point make one contact.
+        var known = false;
+        for (var i = 0u; i < kept && !known; i++) {
+            let apart = points[i] - hit.touch.point;
+            known = dot(apart, apart) < 1.0e-12 && dot(normals[i], hit.touch.normal) > 0.99999;
+        }
+        if (known) { continue; }
+        if (kept == MAX_SURFACE_CONTACTS) {
+            fail(SEARCH);
+            break;
+        }
+        points[kept] = hit.touch.point;
+        normals[kept] = hit.touch.normal;
+        kept++;
+        if (store) {
+            // Eighteen bits per node, then the side. The contact keeps its
+            // history when it passes to another triangle along an edge.
+            let feature = feature_of(triangle.nodes, hit.weights);
+            var side = 0u;
+            if (feature.count == 3u) {
+                side = side_of(triangle.nodes, triangle.corners, hit.touch.normal);
+            }
+            let nodes = feature.nodes;
+            contacts[first + count].key = vec4u(index | SURFACE, nodes.x | (nodes.y << 18u),
+                grain.generation, (nodes.y >> 14u) | (nodes.z << 4u) | (side << 31u));
         }
         count++;
     }
@@ -281,6 +392,9 @@ fn grain_count_contacts(@builtin(global_invocation_id) id: vec3u) {
 fn half_base(half: u32) -> u32 { return half * params.counts.w; }
 
 fn before(a: vec4u, b: vec4u) -> bool { return a.x < b.x; }
+fn same_contact(a: vec4u, b: vec4u) -> bool {
+    return all(a.yzw == b.yzw) && (a.x == b.x || (a.x & b.x & SURFACE) != 0u);
+}
 
 // Carry a shear spring into the new contact plane.
 fn transport(old: Contact, normal: vec3f, twist: f32) -> vec3f {
@@ -352,8 +466,11 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
     var retained = 0u;
     for (var i = 0u; i < count; i++) {
         let key = contacts[first + i].key;
-        let other = key.x & ~SOLID;
+        let other = key.x & ~(SOLID | SURFACE);
         let with_solid = (key.x & SOLID) != 0u;
+        let with_surface = (key.x & SURFACE) != 0u;
+        var triangle: Triangle;
+        var weights = vec3f(0.0);
         var touch: Touch;
         var coefficients = grain.coefficients;
         var friction = grain.friction;
@@ -375,6 +492,18 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
             dynamic = solid.velocity_mass.w > 0.0;
             if (dynamic) {
                 response = solid.velocity_mass.w + dot(arm, arm) * solid.inertia.w;
+            }
+        } else if (with_surface) {
+            let record = triangle_record(other);
+            triangle = triangle_of(record);
+            let hit = touch_surface(slot, triangle);
+            touch = hit.touch;
+            weights = hit.weights;
+            friction = sqrt(friction * bitcast<f32>(record.filter_bits.w));
+            spin = triangle_spin(triangle);
+            for (var k = 0u; k < 3u; k++) {
+                velocity += triangle.velocities[k] * weights[k];
+                response += weights[k] * weights[k] * triangle.inverse_masses[k];
             }
         } else {
             touch = touch_grains(min(slot, other), max(slot, other));
@@ -399,7 +528,7 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
         var old = Contact();
         for (var at = old_range.x; at < old_range.y; at++) {
             let candidate = contacts[half_base(old_half) + at];
-            if (all(candidate.key == key)) {
+            if (same_contact(candidate.key, key)) {
                 old = candidate;
                 retained++;
                 break;
@@ -423,6 +552,8 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
         moment += cross(touch.point - state.position.xyz, own);
         let k = response * max(coefficients.x, coefficients.y);
         let d = response * max(coefficients.z, coefficients.w);
+        // Dimensionless, so that a stable sum stays far below one.
+        let stiffening = k * dt * dt;
         stiffness += k;
         damping += d;
         contacts[first + i] = Contact(key, vec4f(normal, 1.0), vec4f(displacement, 0.0),
@@ -436,12 +567,21 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
                 add_fixed(16u * other + 6u + 2u * axis, torque[axis]);
             }
             if (dynamic) {
-                // Dimensionless, so that a stable sum stays far below one.
-                add_fixed(16u * other + 12u, min(k * dt * dt, 1.0e4));
+                add_fixed(16u * other + 12u, min(stiffening, 1.0e4));
                 add_fixed(16u * other + 14u, min(d * dt, 1.0e4));
             }
         }
-        if (with_solid || slot < other) {
+        if (with_surface) {
+            for (var k = 0u; k < 3u; k++) {
+                if (triangle.inverse_masses[k] == 0.0 || weights[k] <= 0.0) { continue; }
+                let at = node_sums(triangle.nodes[k]);
+                let part = -own * (weights[k] * params.radii.z);
+                for (var axis = 0u; axis < 3u; axis++) { add_fixed(at + 2u * axis, part[axis]); }
+                add_fixed(at + 6u, min(stiffening, 1.0e4));
+                add_fixed(at + 8u, min(d * dt, 1.0e4));
+            }
+        }
+        if (with_solid || with_surface || slot < other) {
             let energy = 0.5 * (coefficients.x * touch.overlap * touch.overlap
                 + coefficients.y * dot(displacement, displacement));
             add_fixed(24u * params.counts.y, energy * params.radii.w);
@@ -468,24 +608,6 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
     }
     states[work(slot)].velocity += vec4f(impulse / grain.mass, 0.0);
     states[work(slot)].spin += vec4f(moment / grain.inertia, 0.0);
-}
-
-// Kick moving solids and check their stability bounds.
-@compute @workgroup_size(64)
-fn grain_kick_solids(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= params.counts.y || !live()) { return; }
-    let solid = solids[solid_work(id.x)];
-    if (solid.velocity_mass.w == 0.0) { return; }
-    let base = 16u * id.x;
-    let k = read_fixed(base + 12u);
-    let d = read_fixed(base + 14u);
-    if (sqrt(2.0 * k) > params.limits.x || 2.0 * d > params.limits.x) { fail(STABILITY); }
-    let scale = 1.0 / params.radii.z;
-    let linear = vec3f(read_fixed(base), read_fixed(base + 2u), read_fixed(base + 4u)) * scale;
-    let moment = vec3f(read_fixed(base + 6u), read_fixed(base + 8u), read_fixed(base + 10u)) * scale;
-    solids[solid_work(id.x)].velocity_mass += vec4f(linear * solid.velocity_mass.w, 0.0);
-    let spin = rotate(solid.rotation, unrotate(solid.rotation, moment) * solid.inertia.xyz);
-    solids[solid_work(id.x)].spin_friction += vec4f(spin, 0.0);
 }
 
 @compute @workgroup_size(64)
@@ -515,6 +637,8 @@ fn grain_move(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(64)
 fn grain_check(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= params.counts.x || !live() || grains[id.x].generation == 0u) { return; }
+    // A coupling stage has replaced the velocities by what the step moved.
+    if (params.more.w != 0u) { check_solid_travel(id.x); }
     _ = visit(id.x, CHECK, 0u);
 }
 

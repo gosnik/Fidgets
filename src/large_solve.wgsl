@@ -29,6 +29,21 @@ fn large_stage_joints(@builtin(global_invocation_id) id: vec3<u32>) {
     store_multipliers(id.x, initial);
 }
 
+fn coupled_lane(at: u32) -> vec3<f32> {
+    return bitcast<vec3<f32>>(vec3<u32>(robot_scratch.adjacency[at], robot_scratch.adjacency[at + 1u],
+        robot_scratch.adjacency[at + 2u]));
+}
+// Eleven lanes per body: the columns of the three blocks, then the gradients.
+const COUPLED_WORDS: u32 = 33u;
+fn add_coupled(id: u32, block: ptr<function, RobotBlock>) {
+    let at = stage.coupled + COUPLED_WORDS * id;
+    (*block).linear += mat3x3<f32>(coupled_lane(at), coupled_lane(at + 3u), coupled_lane(at + 6u));
+    (*block).angular += mat3x3<f32>(coupled_lane(at + 9u), coupled_lane(at + 12u), coupled_lane(at + 15u));
+    (*block).coupling += mat3x3<f32>(coupled_lane(at + 18u), coupled_lane(at + 21u), coupled_lane(at + 24u));
+    (*block).linear_gradient += coupled_lane(at + 27u);
+    (*block).angular_gradient += coupled_lane(at + 30u);
+}
+
 fn solve_body(id: u32) {
     let trial = candidates[id];
     var block = robot_block(trial, robot_scratch.targets[id], params.dt);
@@ -49,6 +64,7 @@ fn solve_body(id: u32) {
             add_contact_rows(&block, evaluate_contact(robot_contacts[point], entry % 2u == 1u));
         }
     }
+    if (stage.coupled != 0u) { add_coupled(id, &block); }
     let proposal = robot_primal(trial, block);
     if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
 }
