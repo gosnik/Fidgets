@@ -3,7 +3,7 @@
 
 use crate::{
     BodyOptions, Character, CharacterGround, CharacterState, Collider, Joint, Matter, Motion,
-    NoInterpolation, Physics, RigidBody, Velocity, events::*,
+    NoInterpolation, Physics, RigidBody, Unwatched, Velocity, events::*,
 };
 use bevy::{
     ecs::{entity::EntityIndexSet, system::SystemParam},
@@ -81,7 +81,7 @@ pub(crate) struct Fresh<'w, 's> {
         (With<Collider>, Changed<Transform>, Without<RigidBody>, Without<Character>),
     >,
     joints: Query<'w, 's, (Entity, &'static Joint), Changed<Joint>>,
-    matter: Query<'w, 's, (Entity, &'static Matter), Changed<Matter>>,
+    matter: Query<'w, 's, (Entity, &'static Matter, Has<Unwatched>), Changed<Matter>>,
 }
 
 /// What there is.
@@ -284,7 +284,7 @@ pub(crate) fn enter(
         }
     }
 
-    for (entity, matter) in &fresh.matter {
+    for (entity, matter, unwatched) in &fresh.matter {
         if let Some(old) = physics.matter.remove(&entity) {
             let _ = physics.world.remove_matter(old);
         }
@@ -301,7 +301,12 @@ pub(crate) fn enter(
             }
         };
         match added {
-            Ok(matter) => _ = physics.matter.insert(entity, matter),
+            Ok(matter) => {
+                physics.matter.insert(entity, matter);
+                if unwatched {
+                    let _ = physics.world.watch_points(matter, false);
+                }
+            }
             Err(error) => complain("matter", entity, error),
         }
     }
@@ -355,6 +360,7 @@ pub(crate) fn follow_transforms(
             physics.world.move_to(body, there, time.delta_secs())
         } else {
             (motion.last, motion.now) = (there, there);
+            motion.jumped = physics.steps + 1;
             physics.world.set_pose(body, there)
         };
         if let Err(error) = done {
@@ -500,6 +506,7 @@ pub(crate) fn step(
         error!("the physics didn't step: {error}");
         return;
     }
+    physics.steps = physics.steps.wrapping_add(1);
     let bodies = |bodies: [_; 2]| bodies.map(|body| physics.body_name(body));
     let colliders = |colliders: [_; 2]| colliders.map(|collider| physics.collider_name(collider));
     let contact = |report: &fidgets::ContactReport| Contact {

@@ -22,6 +22,8 @@ pub struct Physics {
     pub(crate) body_names: HashMap<BodyHandle, Entity>,
     pub(crate) collider_names: HashMap<ColliderHandle, Entity>,
     pub(crate) joint_names: HashMap<JointHandle, Entity>,
+    /// Counts them.
+    pub(crate) steps: u32,
     /// Fixed bodies of colliders without one.
     pub(crate) lone: bevy::ecs::entity::EntityHashSet,
 }
@@ -77,6 +79,7 @@ impl Physics {
             body_names: default(),
             collider_names: default(),
             joint_names: default(),
+            steps: 0,
             lone: default(),
         }
     }

@@ -11,13 +11,14 @@ description = "Physics for Bevy: rigid bodies, joints, sand, slime and soft bodi
 default = ["render", "debug"]
 # Let the GPU that draws also compute, and draw what lives there without
 # reading it back.
-render = ["fidgets/gpu", "bevy/3d_bevy_render"]
+render = ["fidgets/gpu", "bevy/3d_bevy_render", "dep:wgpu"]
 # Draw colliders, joints and contacts as lines.
 debug = ["bevy/bevy_gizmos"]
 
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_asset", "bevy_log", "bevy_mesh", "async_executor", "multi_threaded"] }
 fidgets = { version = "0.1.0", path = "../world" }
+wgpu = { version = "30.0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui"] }

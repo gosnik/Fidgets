@@ -27,11 +27,15 @@
 //! between its last two poses.
 
 mod components;
+#[cfg(feature = "render")]
+mod draw;
 mod events;
 mod physics;
 mod sync;
 
 pub use components::*;
+#[cfg(feature = "render")]
+pub use draw::{FromPhysics, PhysicsMaterial, physics_material};
 pub use events::*;
 pub use fidgets;
 pub use physics::{Closest, Hit, Physics, Seen};
@@ -43,8 +47,10 @@ pub mod prelude {
     pub use crate::{
         BodyOptions, Character, CharacterState, Collider, ContactBegan, ContactEnded,
         ContactStayed, Joint, JointBroke, Matter, Physics, PhysicsPlugin, PhysicsSystems,
-        RigidBody, Seen, SensorEntered, SensorLeft, Velocity,
+        RigidBody, Seen, SensorEntered, SensorLeft, Unwatched, Velocity,
     };
+    #[cfg(feature = "render")]
+    pub use crate::{PhysicsMaterial, physics_material};
     pub use fidgets::{
         CharacterSettings, Filter, Grains, Home, JointKind, Motor, Pose, Settings, Shape, Slime,
         Soft, Spring,
@@ -63,9 +69,31 @@ pub enum PhysicsSystems {
 }
 
 /// Adds the physics to an app.
-#[derive(Clone, Debug, Default)]
+///
+/// Add it after Bevy's own plugins, so that it can share the GPU that draws.
+#[derive(Clone, Debug)]
 pub struct PhysicsPlugin {
     pub settings: fidgets::Settings,
+    /// How the GPU takes part, or `None` to leave it alone. By default the
+    /// physics compares and lets it work if that saves time.
+    #[cfg(feature = "render")]
+    pub gpu: Option<fidgets::GpuOptions>,
+}
+
+impl Default for PhysicsPlugin {
+    fn default() -> Self {
+        Self::new(fidgets::Settings::default())
+    }
+}
+
+impl PhysicsPlugin {
+    pub fn new(settings: fidgets::Settings) -> Self {
+        Self {
+            settings,
+            #[cfg(feature = "render")]
+            gpu: Some(fidgets::GpuOptions::default()),
+        }
+    }
 }
 
 impl Plugin for PhysicsPlugin {
@@ -104,5 +132,15 @@ impl Plugin for PhysicsPlugin {
                     sync::interpolate.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
                 ),
             );
+        #[cfg(feature = "render")]
+        if app.is_plugin_added::<bevy::pbr::PbrPlugin>() {
+            draw::build(app);
+        }
+    }
+
+    // Now Bevy has its GPU.
+    #[cfg(feature = "render")]
+    fn cleanup(&self, app: &mut App) {
+        draw::start(app, self.gpu);
     }
 }

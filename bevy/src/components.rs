@@ -345,6 +345,12 @@ impl Character {
     }
 }
 
+/// Matter that is on the GPU doesn't tell where its points are, which saves
+/// time. A [`PhysicsMaterial`](crate::PhysicsMaterial) draws it nevertheless.
+/// Add it together with the [`Matter`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Unwatched;
+
 /// What a [`Character`] did in the last step.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct CharacterState {
@@ -377,6 +383,8 @@ pub struct Motion {
     pub(crate) now: Pose,
     /// What the physics wrote last. Another value came from you.
     pub(crate) written: Option<Transform>,
+    /// The step that it jumped before, for the drawing.
+    pub(crate) jumped: u32,
     /// Somebody else wrote the transform.
     pub(crate) moved: bool,
     /// Whether a kinematic body follows its transform.

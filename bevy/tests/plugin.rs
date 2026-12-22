@@ -13,7 +13,7 @@ fn app_with(settings: Settings, frame: Duration) -> App {
         MinimalPlugins,
         TransformPlugin,
         bevy::asset::AssetPlugin::default(),
-        PhysicsPlugin { settings },
+        PhysicsPlugin::new(settings),
     ));
     app.init_asset::<Mesh>();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
