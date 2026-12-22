@@ -94,6 +94,12 @@ What the GPU computes differs in these points:
 The feature `threads`, on by default, spreads steps over the cores.
 `Settings::threads` limits them.
 
-## Where it comes from
+## With Bevy or C
 
-See [THIRD_PARTY.md](THIRD_PARTY.md).
+[`bevy/`](../bevy/README.md) has a plugin for Bevy, and [`c/`](../c/README.md) a
+C interface.
+
+## Licence
+
+MIT or Apache-2.0, at your option. [THIRD_PARTY.md](THIRD_PARTY.md) tells where
+ideas and libraries come from.

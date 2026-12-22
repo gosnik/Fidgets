@@ -1,0 +1,26 @@
+[package]
+name = "fidgets-c"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The physics engine fidgets for C and whatever calls C"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+
+[workspace]
+
+[lib]
+name = "fidgets_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["gpu"]
+# A world can ask for a GPU of its own.
+gpu = ["fidgets/gpu", "dep:pollster"]
+
+[dependencies]
+fidgets = { version = "0.1.0", path = "../world" }
+pollster = { version = "1.0.3", optional = true }
+
+[profile.release]
+debug = 0

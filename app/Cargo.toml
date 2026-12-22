@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 description = "The Fidgets toys in a window or a browser"
+license = "MIT OR Apache-2.0"
 
 # Separate from the physics crate, which stays headless.
 [workspace]

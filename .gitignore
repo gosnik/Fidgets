@@ -3,3 +3,5 @@
 __pycache__/
 /world/target/
 /bevy/target/
+/bevy/web/dist/
+/c/target/

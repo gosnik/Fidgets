@@ -1,5 +1,13 @@
 # Fidgets Physics
 
+This repository has two physics engines. For a new game take the first:
+
+- [`world/`](world/README.md) is an engine for games, whose CPU and GPU parts
+  work on one world. [`bevy/`](bevy/README.md) is its plugin for Bevy, and
+  [`c/`](c/README.md) its C interface.
+- `fidgets-physics`, the crate at the top, is the port of the C++ toys in
+  [`archive/`](archive/README.md). It is what the rest of this page is about.
+
 `fidgets-physics` is a headless Rust port of the physics engine in
 `pipe_dreams/fidgets`. Build and run it with Cargo on a `wgpu` compute adapter.
 The [app](#app) is a crate of its own in [`app/`](app/), so the physics crate
@@ -558,3 +566,13 @@ separately from the equilibrium solution. For a finite receiver, create a
 `advance(inflow, drain, dt)` each tick using the rates from the network or
 gameplay. `fraction` is its bounded 0-to-1 fill gauge; `advance` returns the
 volume that overflowed during that timestep.
+
+## Licence
+
+MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
+at your option.
+
+Some parts are by others and keep their own licence: the solver and contacts that
+were ported from AVBD Demo3D by Chris Giles, also in `archive/third_party/avbd`,
+and the font Karla in the app. [THIRD_PARTY.md](THIRD_PARTY.md) lists the files
+and has the notices.
