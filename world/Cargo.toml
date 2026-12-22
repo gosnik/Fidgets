@@ -1,0 +1,23 @@
+[package]
+name = "fidgets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Rigid-body physics for games, on many CPU threads"
+
+[workspace]
+
+[features]
+default = ["threads"]
+# Spread a step over several threads. Has no effect in a browser.
+threads = []
+
+[dependencies]
+foldhash = "0.2"
+glam = { version = "0.33", default-features = false, features = ["std", "f64"] }
+parry3d = "0.31.1"
+thiserror = "2"
+wide = "1.7"
+
+[profile.release]
+debug = 1
