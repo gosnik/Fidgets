@@ -44,8 +44,27 @@ fn add_coupled(id: u32, block: ptr<function, RobotBlock>) {
     (*block).angular_gradient += coupled_lane(at + 30u);
 }
 
+fn add_joints(id: u32, block: ptr<function, RobotBlock>) {
+    for (var arc = robot_scratch.adjacency[id]; arc < robot_scratch.adjacency[id + 1u]; arc += 1u) {
+        let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
+        if (EXTENDED_WORLD && robot_joints[joint_id].ids.z != CONSTRAINT_REVOLUTE) {
+            assemble_constraint(joint_id, robot_joints[joint_id], id, block);
+            continue;
+        }
+        robot_joint_assemble(robot_joints[joint_id], robot_scratch.joint_initial[joint_id],
+            load_multipliers(joint_id), robot_scratch.joint_duals[joint_id].effort.x, id, block);
+    }
+}
+fn move_body(id: u32, trial: Body, block: ptr<function, RobotBlock>) {
+    if (stage.coupled != 0u) { add_coupled(id, block); }
+    let proposal = robot_primal(trial, *block);
+    if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
+}
+
 fn solve_body(id: u32) {
-    var block = start_block(id);
+    let trial = candidates[id];
+    var block = robot_block(trial, robot_scratch.targets[id], params.dt);
+    add_joints(id, &block);
     for (var i = table(stage.body_ranges, 2u * id); i < table(stage.body_ranges, 2u * id + 1u); i += 1u) {
         let entry = table(stage.incidence, i);
         let first = (entry / 2u) * ROBOT_MANIFOLD_CAPACITY;
@@ -54,7 +73,7 @@ fn solve_body(id: u32) {
             add_contact_rows(&block, evaluate_contact(robot_contacts[point], entry % 2u == 1u));
         }
     }
-    finish_block(id, &block);
+    move_body(id, trial, &block);
 }
 
 fn color_member(index: u32) -> u32 {
@@ -117,26 +136,6 @@ var<workgroup> iteration: Iteration;
 var<workgroup> row_starts: array<u32, 257>;
 var<workgroup> staged_rows: array<ContactRows, LANES>;
 
-fn row_body(id: u32) -> u32 { return select(id, ROBOT_STATIC_BODY, id == 0xffffu); }
-fn start_block(id: u32) -> RobotBlock {
-    var block = robot_block(candidates[id], robot_scratch.targets[id], params.dt);
-    for (var arc = robot_scratch.adjacency[id]; arc < robot_scratch.adjacency[id + 1u]; arc += 1u) {
-        let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
-        if (EXTENDED_WORLD && robot_joints[joint_id].ids.z != CONSTRAINT_REVOLUTE) {
-            assemble_constraint(joint_id, robot_joints[joint_id], id, &block);
-            continue;
-        }
-        robot_joint_assemble(robot_joints[joint_id], robot_scratch.joint_initial[joint_id],
-            load_multipliers(joint_id), robot_scratch.joint_duals[joint_id].effort.x, id, &block);
-    }
-    return block;
-}
-fn finish_block(id: u32, block: ptr<function, RobotBlock>) {
-    if (stage.coupled != 0u) { add_coupled(id, block); }
-    let proposal = robot_primal(candidates[id], *block);
-    if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
-}
-
 @compute @workgroup_size(LANES)
 fn large_iterate(@builtin(local_invocation_index) lane: u32) {
     if (lane == 0u) {
@@ -160,18 +159,19 @@ fn large_iterate(@builtin(local_invocation_index) lane: u32) {
                 let last = min(first + width, end);
                 let owner = first + lane < last;
                 var id = 0u;
+                var trial: Body;
                 var block: RobotBlock;
                 if (owner) {
                     id = table(members, first + lane);
-                    block = start_block(id);
+                    trial = candidates[id];
+                    block = robot_block(trial, robot_scratch.targets[id], params.dt);
+                    add_joints(id, &block);
                 }
                 let rows_end = workgroupUniformLoad(&row_starts[last]);
                 for (var batch = workgroupUniformLoad(&row_starts[first]); batch < rows_end; batch += LANES) {
                     if (batch + lane < rows_end) {
-                        let item = table(rows, 2u * (batch + lane));
-                        let ends = table(rows, 2u * (batch + lane) + 1u);
-                        staged_rows[lane] = evaluate_contact_between(robot_contacts[item >> 1u],
-                            row_body(ends & 0xffffu), row_body(ends >> 16u), (item & 1u) != 0u);
+                        let item = table(rows, batch + lane);
+                        staged_rows[lane] = evaluate_contact(robot_contacts[item >> 1u], (item & 1u) != 0u);
                     }
                     workgroupBarrier();
                     if (owner) {
@@ -182,7 +182,7 @@ fn large_iterate(@builtin(local_invocation_index) lane: u32) {
                     }
                     workgroupBarrier();
                 }
-                if (owner) { finish_block(id, &block); }
+                if (owner) { move_body(id, trial, &block); }
                 storageBarrier();
             }
         }

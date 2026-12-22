@@ -32,6 +32,8 @@ pub(crate) struct Moves {
     pub colliders: Vec<Option<usize>>,
     pub joints: Vec<Option<usize>>,
     pub constraints: Vec<Option<usize>>,
+    /// Friction that every collider was built with.
+    pub friction: Vec<f32>,
     /// New bodies whose pose was replaced. Their contacts start afresh.
     pub placed: HashSet<usize>,
 }
@@ -106,6 +108,10 @@ impl RobotWorld {
         let accepted = self.large.as_ref().map(|large| large.report_offsets()[0] as usize);
         let small_contacts =
             if accepted.is_some() { 0 } else { self.contact_slots as usize * CONTACT_BYTES };
+        // A large world probably has about as many pairs as its last report.
+        let guess = self.large.as_ref().map_or(0, |large| {
+            (self.large_report_pairs * 5 / 4 + 64).min(large.pair_capacity)
+        });
         let ranges = [
             (&self.base.status, 0, 8),
             (&self.base.bodies, 0, self.body_count * BODY_BYTES),
@@ -113,26 +119,31 @@ impl RobotWorld {
             (&self.joint_buffer, 0, slots * size_of::<JointRecord>()),
             (&self.scratch, 4 * self.history_word(), history * size_of::<HistoryRecord>()),
             (&self.scratch, accepted.unwrap_or(0), accepted.map_or(0, |_| 16)),
-            (&self.observation_buffer, 0, small_contacts),
+            (&self.observation_buffer, 0, small_contacts + guess * size_of::<Manifold>()),
             (
                 interval.map_or(&self.scratch, Interval::state),
                 0,
                 interval.map_or(0, |_| REPORT_BYTES as usize),
             ),
         ];
-        let data = self.read_ranges(&ranges)?;
-        let [status, bodies, colliders, joints, history, accepted, contacts, report] = &data[..]
+        let mut data = self.read_ranges(&ranges)?;
+        let [status, bodies, colliders, joints, history, accepted, contacts, report] = &mut data[..]
         else {
             unreachable!("one result per range")
         };
         let further = match records::<u32, 4>(accepted).next() {
-            Some(pairs) if pairs > 0 => {
-                let size = pairs as usize * size_of::<Manifold>();
-                self.read_ranges(&[(&self.observation_buffer, 0, size)])?.remove(0)
+            Some(pairs) if pairs as usize > guess => {
+                let size = size_of::<Manifold>();
+                let range = (guess * size, (pairs as usize - guess) * size);
+                self.read_ranges(&[(&self.observation_buffer, range.0, range.1)])?.remove(0)
             }
-            _ => Vec::new(),
+            Some(pairs) => {
+                contacts.truncate(pairs as usize * size_of::<Manifold>());
+                Vec::new()
+            }
+            None => Vec::new(),
         };
-        let manifolds = [contacts, &further]
+        let manifolds = [&*contacts, &further]
             .into_iter()
             .flat_map(|bytes| records::<Manifold, { size_of::<Manifold>() }>(bytes))
             .filter(|manifold| manifold.iter().any(|contact| contact.ids[2] != 0))
@@ -171,11 +182,11 @@ impl RobotWorld {
         scatter(&queue, &self.base.bodies, 0, bodies);
 
         for (record, index) in old.colliders.iter().zip(&moves.colliders) {
-            if let Some(index) = index {
+            let friction = record.half_friction[3];
+            if let Some(index) = index.filter(|&index| moves.friction.get(index) != Some(&friction)) {
                 let offset = (index + 1) * size_of::<ColliderRecord>()
                     + std::mem::offset_of!(ColliderRecord, half_friction)
                     + 3 * size_of::<f32>();
-                let friction = record.half_friction[3];
                 queue.write_buffer(&self.collider_buffer, offset as u64, bytemuck::bytes_of(&friction));
             }
         }

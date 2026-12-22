@@ -1041,7 +1041,7 @@ impl RobotWorld {
                     direct: context.base.direct_dispatches,
                     ..large_inputs(scene, &hulls, slot_count, extended)?
                 };
-                LargeGraph::new(device, context.large(), &base.status, inputs)
+                LargeGraph::new(device, &context.base.queue, context.large(), &base.status, inputs)
             })
             .transpose()?;
         if pair_records.is_empty() {

@@ -69,7 +69,8 @@ boxes: `cargo run --locked --release --example articulated 48`.
   remove bodies, colliders, joints and constraints, or change collision filters,
   groups and separated pairs. Handles such as `BodyId` stay valid across edits
   and never refer to a later part in the same slot. Edits apply together at the
-  next step or snapshot. They build the world anew on the device and carry over
+  next step or snapshot, which takes one to two milliseconds with up to a
+  thousand bodies. They build the world anew on the device and carry over
   motion, contact and joint multipliers, soil, fractures, drives and
   scheduled commands. `resume` continues a rejected world.
 - `RobotWorld::advance` queues a batch of fixed intervals with resident body,
@@ -185,7 +186,8 @@ skin.update();
 ```
 
 `SurfaceMesher` wraps the points in a closed triangle surface for display. Its
-buffers can be drawn indirectly without a readback, and
+buffers can be drawn indirectly without a readback, `SurfaceMesher::from_points`
+wraps points from the CPU, and
 `MaterialSurface::extract` does the same on the CPU. Steps are rejected and
 divided as in a `GrainWorld`.
 
@@ -262,11 +264,12 @@ runner byte for byte.
 
 `cargo run --release --example scene_timing -- FILE...` compares both backends
 with real time. On an RTX 5080 the tray and the mechanism board of the C++ app
-(steps of 8.33 ms, 4 iterations in 4 turns) take about 1.4 ms and 0.9 ms per
-step on the GPU, and its combined playground 1.1 ms per step of 3.75 ms. The
-grain and membrane tray needs steps of 0.125 ms and takes 1.1 ms for each, so it
+(steps of 8.33 ms, 4 iterations in 4 turns) take about 0.9 ms and 0.5 ms per
+step on the GPU, and its combined playground 0.6 ms per step of 3.75 ms. The
+grain and membrane tray needs steps of 0.125 ms and takes 0.7 ms for each, so it
 is far from real time on the GPU. All of these small scenes are faster on the
-CPU, where that tray runs at 6 times real time.
+CPU, where that tray runs at 7 times real time. `CoupledWorld::profile_step` tells
+how long the GPU spends on each part of a step.
 
 ## Views without waiting
 
@@ -301,18 +304,22 @@ cargo run --release -- --help               # all options
 cargo run --release --features box3d -- --physics box3d
 ```
 
-Drag to grab, drag with the right button to orbit, scroll to zoom. Coupled
-scenes and the playground run on the GPU, or on the CPU without compute shaders
-or with `--compute off`. The rigid toys, the sand and the slime always run on the
-CPU, and so does the grain membrane tray, which the GPU can't keep up with.
-The two material scenes take steps of 1 ms, at most 2 or 8 per frame as in the
-C++ app, so they play at about an eighth and half of real time at 60 frames per
-second. After a pull that is too fast for one step the GPU scenes go on in smaller steps.
+Drag to grab, drag with the right button to orbit, scroll to zoom. The
+playground runs on the GPU, or on the CPU without compute shaders or with
+`--compute off`. The CPU steps all other scenes. Scenes 17 to 23 are so small that it
+is faster at them, though their details offer the GPU solver, except for the grain
+membrane tray (21), and so does `--solver gpu`. As many steps run per frame as
+real time needs, up to a limit of time. After a pull that is too fast for one step the GPU scenes go on in smaller steps.
 
 The feature `box3d` adds [Box3D](https://github.com/erincatto/box3d) as a second
 solver for rigid toys. It compiles the C sources in `box3d-sys` and needs CMake and
 Clang. As in the C++ app, Box3D refuses the spring platform (sheared
 springs) and the gear board (gears).
+
+`cargo run --release --example pace -- [fastest|gpu|cpu] [SCENE...]` plays scenes
+off screen like a 60 Hz display and prints their share of real time and what the
+physics and the picture of a frame take. On an RTX 5080 and a Core Ultra 7 270K Plus
+all coupled scenes and the playground keep real time.
 
 For a browser, build with [Trunk](https://trunkrs.dev) and serve `app/dist`:
 
@@ -321,7 +328,7 @@ cd app
 trunk build
 ```
 
-The page uses WebGPU where the browser has it, else WebGL2 with all physics on
+The page needs WebAssembly SIMD, which `app/.cargo/config.toml` turns on. It uses WebGPU where the browser has it, else WebGL2 with all physics on
 the CPU. It takes the same options in its address, as in `?scene=3&renderer=webgl2`.
 `web/build-box3d.sh` builds the page with Box3D, for which it needs Emscripten.
 
@@ -402,7 +409,9 @@ bounding-sphere cull precede the narrow phase. Larger worlds sort collider
 centers along a Morton curve, fit a four-way tree of bounds over them and match
 the pairs found with the accepted ones to keep contact history. The solver
 runs eight parallel colors, then solves the bodies that found none in
-sequence. Revolute duals start cold each
+sequence. With up to 256 bodies on this path, as in most coupled worlds, one
+workgroup takes the stages one after the other instead of a dispatch for each,
+with the same results. Revolute duals start cold each
 interval unless a scene enables warm starting. Some feature contacts, including
 capsule pairs, use a single witness. Height-field support uses triangle-face
 witnesses and terrain-vertex witnesses for convex hulls. Rays intersect the

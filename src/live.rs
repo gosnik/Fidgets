@@ -511,6 +511,7 @@ impl LiveWorld {
             colliders: self.colliders.moves(),
             joints: self.joints.moves(),
             constraints: self.constraints.moves(),
+            friction: colliders.iter().map(|collider| collider.friction).collect(),
             placed,
         };
         world.import(&carried, &moves)?;

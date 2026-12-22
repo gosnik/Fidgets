@@ -415,6 +415,7 @@ impl LargeGraph {
 
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pipelines: &LargePipelines,
         status: &wgpu::Buffer,
         inputs: LargeInputs,
@@ -511,7 +512,7 @@ impl LargeGraph {
         let small = bodies <= SMALL && inputs.joint_slots <= 4 * SMALL && colliders <= 2 * SMALL;
         let [rows, active_points, row_scratch] = if small {
             [
-                reserve(&mut end, bodies + 1 + 2 * MANIFOLD_CAPACITY * entries),
+                reserve(&mut end, bodies + 1 + MANIFOLD_CAPACITY * entries),
                 reserve(&mut end, 1 + MANIFOLD_CAPACITY * pair_capacity),
                 reserve(&mut end, entries + 1),
             ]
@@ -527,13 +528,9 @@ impl LargeGraph {
             label: Some("Fidgets large-graph scratch"),
             size: bytes,
             usage: Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
-            mapped_at_creation: true,
+            mapped_at_creation: false,
         });
-        scratch
-            .slice(4 * ADJACENCY_WORD as u64..4 * (ADJACENCY_WORD + words.len()) as u64)
-            .get_mapped_range_mut()?
-            .copy_from_slice(bytemuck::cast_slice(&words));
-        scratch.unmap();
+        queue.write_buffer(&scratch, 4 * ADJACENCY_WORD as u64, bytemuck::cast_slice(&words));
 
         let body_bits = u32::BITS - (bodies as u32).leading_zeros();
         let shared = StageRecord {

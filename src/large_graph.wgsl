@@ -556,8 +556,8 @@ fn large_color_finish(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // --- Rows of small worlds ------------------------------------------------------
-// `rows` starts with the first row of every body in color order. Two words per
-// row follow: the point with its side, and the bodies of both sides.
+// `rows` starts with the first row of every body in color order. The rows
+// follow, each a point with its side.
 // `active_points` holds a count and then every point once.
 var<workgroup> row_shift: array<u32, SORT_BLOCK>;
 
@@ -676,10 +676,8 @@ fn list_rows(lane: u32) {
         let entry = table(stage.incidence, at);
         let point = (entry / 2u) * MANIFOLD_LANES;
         let row = row_shift[body] + table(stage.row_scratch, at);
-        let ends = (pair_body(entry / 2u, 0u) & 0xffffu) | (pair_body(entry / 2u, 1u) << 16u);
         for (var k = 0u; k < active_points(entry / 2u); k += 1u) {
-            put(rows, 2u * (row + k), ((point + k) << 1u) | (entry % 2u));
-            put(rows, 2u * (row + k) + 1u, ends);
+            put(rows, row + k, ((point + k) << 1u) | (entry % 2u));
         }
     }
 

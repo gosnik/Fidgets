@@ -292,7 +292,8 @@ impl GrainWorld {
         let count = u64::from(capacity);
         let records = buffer("Fidgets grain records", count * size_of::<GrainRecord>() as u64);
         let states = buffer("Fidgets grain states", 2 * count * STATE_BYTES);
-        let index = buffer("Fidgets grain index", 4 * u64::from(ranges + 2 * capacity + 7 + solids as u32));
+        let near = 7 + solids as u32;
+        let index = buffer("Fidgets grain index", 4 * u64::from(ranges + 2 * capacity + near));
         let contacts = buffer("Fidgets grain contacts", contact_bytes);
         let solid_buffer = upload(device, "Fidgets grain solids", &solid_records, storage);
         let reactions = buffer(
