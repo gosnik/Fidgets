@@ -151,6 +151,9 @@ fn touch_round_triangle(round: Solid, t: Solid, reach: f32) -> Manifold {
             if (slope > 0.0) { high = min(high, -start / slope); } else { low = max(low, -start / slope); }
         }
         if (high - low > 1.0e-3) {
+            // The nearest point can be a little beside the face.
+            low = min(low, near.share);
+            high = max(high, near.share);
             m.normal = -f.up;
             for (var at = 0u; at < 2u; at += 1u) {
                 let place = c + select(low, high, at == 1u) * d;

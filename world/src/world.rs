@@ -1038,6 +1038,11 @@ impl World {
         (settings, &mut self.solver)
     }
 
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn solver(&mut self) -> &mut Solver {
+        &mut self.solver
+    }
+
     /// What the last solver call found, without moving the world.
     #[cfg(all(test, feature = "gpu"))]
     pub(crate) fn solve_ready(&mut self, settings: &StepSettings) -> &Solver {

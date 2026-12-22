@@ -1,6 +1,7 @@
 //! A world that stays on the GPU, for many bodies of simple shapes.
 
 use super::{
+    hull::{self, Hull, Hulls},
     joint::{self, JOINT, JointLive, JointShape},
     readback::Readback,
     solve::{
@@ -17,10 +18,11 @@ use bytemuck::{Pod, Zeroable};
 use parry3d::{
     bounding_volume::{Aabb, BoundingVolume},
     mass_properties::MassProperties,
+    shape::SharedShape,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use wgpu::BufferUsages as Usage;
 
@@ -34,6 +36,13 @@ const CAN_SLEEP: u32 = 64;
 const SENSOR: u32 = 128;
 const EVENTS: u32 = 256;
 const KINEMATIC: u32 = 512;
+const PART: u32 = 1024;
+const LOOSE: u32 = 2048;
+
+/// The numbers of some shapes in shapes.wgsl.
+const HALF_SPACE: u32 = 3;
+const TRIANGLE: u32 = 4;
+const HULL: u32 = 5;
 
 const NEIGHBORS: u64 = 96;
 /// Rounds in which all contacts look for a color, before the few that found
@@ -66,6 +75,8 @@ struct Params {
     tree_nodes: u32,
     joints: u32,
     joined: u32,
+    parts: u32,
+    padding: [u32; 3],
 }
 
 /// `Shape` in world.wgsl.
@@ -89,10 +100,11 @@ struct GpuShape {
     gravity_scale: f32,
     outer: f32,
     inner: f32,
-    unused: u32,
+    body: u32,
     groups: u32,
     mask: u32,
-    padding: [u32; 2],
+    hull: u32,
+    far: f32,
 }
 
 /// How a body moves, as it lies in the buffer on the GPU.
@@ -256,8 +268,8 @@ const BROKEN: u32 = 2;
 /// The size of what comes before the list in `Touches`.
 const TOUCHES_START: u64 = 16;
 
-/// What touched in the last step that arrived.
-type Touching = BTreeMap<[GpuBody; 2], bool>;
+/// What touched in the last step that arrived, and whether in a sensor.
+type Touching = BTreeSet<([GpuBody; 2], bool)>;
 
 /// A stage and the bindings that it uses.
 struct Stage {
@@ -268,6 +280,9 @@ struct Stage {
 
 /// What all worlds on a device share.
 pub struct Pipelines {
+    device: wgpu::Device,
+    /// `find_contacts` and `sweep` for worlds with hulls, once there is one.
+    with_hulls: OnceLock<[Stage; 2]>,
     numbers: Numbers,
     solve: Solve,
     place: Stage,
@@ -324,58 +339,101 @@ const COMPANY: u32 = 22;
 const TOUCHES: u32 = 23;
 const JOINTS: u32 = 24;
 const JOINED: u32 = 25;
+const HULLS: u32 = 26;
+
+const FIND_CONTACTS: &[u32] =
+    &[PARAMS, SHAPES, STATES, PAIRS, ROWS, OLD_STARTS, OLD_PAIRS, OLD_ROWS, STATUS];
+const SWEEP: &[u32] =
+    &[PARAMS, SHAPES, STATES, CELLS, MEMBERS, MOTIONS, LARGE_LIST, SHARES, JOINED];
 
 fn binding(number: u32) -> (u32, wgpu::BindingType) {
     let kind = match number {
         PARAMS => uniform(false, size_of::<Params>() as u64),
+        HULLS => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
         SHAPES | OLD_STARTS | OLD_PAIRS | OLD_ROWS | LARGE_LIST | JOINED => storage(true),
         _ => storage(false),
     };
     (number, kind)
 }
 
+fn world_module(device: &wgpu::Device, hulls: &str) -> wgpu::ShaderModule {
+    let source = format!(
+        "const COLORS: u32 = {COLORS}u;\n{}{}{}{hulls}{}",
+        include_str!("types.wgsl"),
+        include_str!("shapes.wgsl"),
+        include_str!("triangles.wgsl"),
+        include_str!("world.wgsl")
+    );
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Fidgets world"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    layouts: &[Option<&wgpu::BindGroupLayout>],
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: layouts,
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+impl Stage {
+    fn new(
+        device: &wgpu::Device,
+        numbers: &Numbers,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        bindings: &'static [u32],
+        hulls: bool,
+    ) -> Self {
+        let bindings_and_hulls = bindings.iter().copied().chain(hulls.then_some(HULLS));
+        let kinds: Vec<_> = bindings_and_hulls.map(binding).collect();
+        let layout = layout(device, &kinds);
+        let pipeline = pipeline(device, module, entry, &[Some(&layout), Some(&numbers.layout)]);
+        Self { pipeline, layout, bindings }
+    }
+}
+
 impl Pipelines {
+    /// The stages that know hulls. The first call takes a moment.
+    fn with_hulls(&self) -> &[Stage; 2] {
+        self.with_hulls.get_or_init(|| {
+            let module = world_module(&self.device, include_str!("hulls.wgsl"));
+            [("find_contacts", FIND_CONTACTS), ("sweep", SWEEP)].map(|(entry, bindings)| {
+                Stage::new(&self.device, &self.numbers, &module, entry, bindings, true)
+            })
+        })
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let numbers = Numbers::new(device);
-        let source = format!(
-            "const COLORS: u32 = {COLORS}u;\n{}{}{}{}",
-            include_str!("types.wgsl"),
-            include_str!("shapes.wgsl"),
-            include_str!("triangles.wgsl"),
-            include_str!("world.wgsl")
-        );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Fidgets world"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = |module, entry, layouts: &[Option<&wgpu::BindGroupLayout>]| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: layouts,
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let stage = |entry, bindings: &'static [u32]| {
-            let kinds: Vec<_> = bindings.iter().map(|&number| binding(number)).collect();
-            let layout = layout(device, &kinds);
-            let pipeline = pipeline(&module, entry, &[Some(&layout), Some(&numbers.layout)]);
-            Stage { pipeline, layout, bindings }
-        };
+        let module = world_module(device, include_str!("no_hulls.wgsl"));
+        let stage = |entry, bindings| Stage::new(device, &numbers, &module, entry, bindings, false);
         let scan_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Fidgets sums"),
             source: wgpu::ShaderSource::Wgsl(include_str!("scan.wgsl").into()),
         });
         let scan_layout = layout(device, &[(0, storage(false)), (1, storage(false))]);
         Self {
-            place: stage("place", &[PARAMS, SHAPES, STATES, CELLS, BODIES, MOTIONS]),
+            place: stage("place", &[PARAMS, SHAPES, STATES, CELLS, BODIES, MOTIONS, SHARES]),
             fill_cells: stage("fill_cells", &[PARAMS, SHAPES, STATES, CELLS, MEMBERS]),
             find_neighbors: stage(
                 "find_neighbors",
@@ -393,12 +451,9 @@ impl Pipelines {
             ),
             list_pairs: stage(
                 "list_pairs",
-                &[PARAMS, NEIGHBOR_LISTS, STARTS, PAIRS, SIZES, STATUS, JOINED],
+                &[PARAMS, SHAPES, NEIGHBOR_LISTS, STARTS, PAIRS, SIZES, STATUS, JOINED],
             ),
-            find_contacts: stage(
-                "find_contacts",
-                &[PARAMS, SHAPES, STATES, PAIRS, ROWS, OLD_STARTS, OLD_PAIRS, OLD_ROWS, STATUS],
-            ),
+            find_contacts: stage("find_contacts", FIND_CONTACTS),
             keep_colors: stage("keep_colors", &[SHAPES, PAIRS, MARKS, STATUS, COMPANY]),
             find_movers: stage("find_movers", &[PARAMS, SHAPES, STATES, COMPANY]),
             spread_wake: stage("spread_wake", &[SHAPES, PAIRS, STATUS, COMPANY]),
@@ -413,10 +468,7 @@ impl Pipelines {
             count_colors: stage("count_colors", &[PAIRS, TALLY, STATUS, BODIES]),
             place_colors: stage("place_colors", &[TALLY, COLOR_RANGES, SIZES, STATUS]),
             sort_colors: stage("sort_colors", &[PAIRS, TALLY, ORDER, STATUS, BODIES]),
-            sweep: stage(
-                "sweep",
-                &[PARAMS, SHAPES, STATES, CELLS, MEMBERS, MOTIONS, LARGE_LIST, SHARES, JOINED],
-            ),
+            sweep: stage("sweep", SWEEP),
             list_touches: stage(
                 "list_touches",
                 &[PARAMS, SHAPES, STATES, PAIRS, ROWS, STATUS, TOUCHES],
@@ -427,10 +479,12 @@ impl Pipelines {
             report_joints: stage("report_joints", &[PARAMS, TOUCHES, JOINTS]),
             finish: stage("finish", &[PARAMS, SHAPES, STATES, MOTIONS, STATUS, SHARES, COMPANY]),
             scan: ["sum_blocks", "sum_sums", "spread_sums"]
-                .map(|entry| pipeline(&scan_module, entry, &[Some(&scan_layout)])),
+                .map(|entry| pipeline(device, &scan_module, entry, &[Some(&scan_layout)])),
             scan_layout,
             solve: Solve::new(device, &numbers),
             numbers,
+            device: device.clone(),
+            with_hulls: OnceLock::new(),
         }
     }
 }
@@ -466,6 +520,12 @@ struct Groups {
     scan_starts: wgpu::BindGroup,
 }
 
+struct HullGroups {
+    texture: wgpu::Texture,
+    /// `find_contacts` and `sweep`, for both turns.
+    groups: [[wgpu::BindGroup; 2]; 2],
+}
+
 /// What a body is made of, on the CPU.
 struct Entry {
     generation: u32,
@@ -474,10 +534,12 @@ struct Entry {
     /// Where the center of mass is on the body.
     local_center: Vec3,
     present: bool,
-    /// The mesh that a triangle belongs to.
+    /// The body that a triangle or another part belongs to.
     owner: u32,
-    /// The triangles of a mesh.
+    /// The triangles of meshes, and all colliders but the first.
     parts: Vec<u32>,
+    /// Whether there is a mesh among the parts.
+    mesh: bool,
 }
 
 struct JointEntry {
@@ -490,12 +552,13 @@ struct JointEntry {
 
 /// A world of many bodies that is computed on a GPU and stays there.
 ///
-/// Every body has one ball, capsule or cuboid. Half-spaces, meshes and height
-/// fields can be fixed scenery. Each triangle of them counts as a body in the
-/// [`Capacity`]. A body touches up to 32 others or triangles at once, though
-/// flat parts of a mesh need few; what is beyond that shows up as lost in the
-/// [`GpuStatus`]. Convex hulls, compounds, and bodies with several colliders or
-/// locked axes are for a [`World`](crate::World).
+/// Bodies are made of balls, capsules, cuboids and convex hulls of up to 64
+/// corners, one or several of them. Half-spaces, meshes and height fields can
+/// be scenery. Each triangle of a mesh, and each collider of a body after the
+/// first, counts as one more body in the [`Capacity`]. A body touches at least
+/// 128 others or triangles at once; what is beyond that shows up as lost in the
+/// [`GpuStatus`]. Cylinders, cones and locked axes are for a
+/// [`World`](crate::World).
 pub struct GpuWorld {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -525,6 +588,9 @@ pub struct GpuWorld {
     /// Bodies whose shape has to be sent.
     unsent: Vec<u32>,
     large: Vec<u32>,
+    hulls: Hulls,
+    /// Whether any body has several colliders.
+    loose: bool,
     /// Whether the tree has to be made again.
     meshes_changed: bool,
     tree_nodes: u32,
@@ -558,6 +624,10 @@ pub struct GpuWorld {
     touching: Touching,
     events: Vec<(u64, GpuEvent)>,
     groups: [Groups; 2],
+    /// What `find_contacts` and `sweep` read, for both turns.
+    buffers: [Vec<(u32, wgpu::Buffer)>; 2],
+    /// For the stages that know hulls, and how many of them there is room for.
+    hull_groups: Option<HullGroups>,
     scan_cells: wgpu::BindGroup,
 }
 
@@ -635,9 +705,9 @@ impl GpuWorld {
         let joined = on_gpu((bodies + 1 + 2 * most_joints) * 4);
         let sums = on_gpu(256 * 4);
         let p = &**pipelines;
-        let groups = [0, 1].map(|now| {
+        let pick = |now: usize, number: u32| {
             let old = 1 - now;
-            let pick = |number: u32| match number {
+            match number {
                 PARAMS => &params,
                 SHAPES => &shape_buffer,
                 STATES => &state_buffer,
@@ -664,10 +734,12 @@ impl GpuWorld {
                 JOINTS => &joints,
                 JOINED => &joined,
                 _ => &touches,
-            };
+            }
+        };
+        let groups = [0, 1].map(|now| {
             let bind = |stage: &Stage| {
                 let buffers: Vec<_> =
-                    stage.bindings.iter().map(|&number| (number, pick(number))).collect();
+                    stage.bindings.iter().map(|&number| (number, pick(now, number))).collect();
                 group(device, &stage.layout, &buffers)
             };
             Groups {
@@ -710,6 +782,10 @@ impl GpuWorld {
                 scan_starts: group(device, &p.scan_layout, &[(0, &start_buffers[now]), (1, &sums)]),
             }
         });
+        let buffers = [0, 1].map(|now| {
+            let needed = FIND_CONTACTS.iter().chain(SWEEP);
+            needed.map(|&number| (number, pick(now, number).clone())).collect()
+        });
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -731,6 +807,8 @@ impl GpuWorld {
             changed: false,
             unsent: Vec::new(),
             large: Vec::new(),
+            hulls: Hulls::default(),
+            loose: false,
             meshes_changed: false,
             tree_nodes: 0,
             cell: 1.0,
@@ -763,99 +841,146 @@ impl GpuWorld {
             touching: Touching::new(),
             events: Vec::new(),
             groups,
+            buffers,
+            hull_groups: None,
         })
     }
 
-    /// Add a body with a shape. Balls, capsules and cuboids are supported,
-    /// half-spaces unless forces move the body, and meshes and height fields
-    /// if it is fixed.
+    /// Add a body with one collider. See [`GpuWorld`] for the shapes that it
+    /// can have.
     pub fn add(&mut self, body: Body, collider: Collider) -> Result<GpuBody, Error> {
+        self.add_with(body, &[collider])
+    }
+
+    /// Add a body with several colliders. Its sensors go along with it.
+    pub fn add_with(&mut self, body: Body, colliders: &[Collider]) -> Result<GpuBody, Error> {
         body.validate()?;
-        collider.validate()?;
         let unsupported = |what| Err(Error::InvalidInput(what));
         if body.lock_movement != [false; 3] || body.lock_turning != [false; 3] {
             return unsupported("a GPU world has no locked axes");
         }
-        if collider.sensor && body.kind == BodyKind::Dynamic {
+        let dynamic = body.kind == BodyKind::Dynamic;
+        let (mut shapes, mut meshes) = (Vec::new(), Vec::new());
+        for collider in colliders {
+            collider.validate()?;
+            if let Some(mesh) = collider.shape.triangles() {
+                if body.kind != BodyKind::Fixed {
+                    return unsupported("a mesh on the GPU has to stay fixed");
+                }
+                meshes.push((collider, mesh));
+            } else if let Some(compound) = collider.shape.0.as_compound() {
+                for (pose, shape) in compound.shapes() {
+                    let shape = Outline::new(shape, collider.pose * *pose)?;
+                    shapes.push((shape, collider));
+                }
+            } else {
+                shapes.push((Outline::new(&collider.shape.0, collider.pose)?, collider));
+            }
+        }
+        if shapes.is_empty() && meshes.is_empty() {
+            return unsupported("a body on the GPU needs a collider");
+        }
+        if dynamic && shapes.iter().any(|(shape, _)| shape.kind == HALF_SPACE) {
+            return unsupported("a half-space can't move by forces");
+        }
+        // The first one also stands for the body.
+        shapes.sort_by_key(|(_, collider)| collider.sensor);
+        if dynamic && shapes[0].1.sensor {
             return unsupported("a sensor alone has no mass for forces to move");
         }
-        if let Some((vertices, triangles)) = collider.shape.triangles() {
-            return self.add_mesh(body, collider, &vertices, &triangles);
+        let triangles: usize = meshes.iter().map(|(_, (_, triangles))| triangles.len()).sum();
+        let needed = shapes.len().max(1) + triangles;
+        if needed > self.capacity.bodies as usize - self.entries.len() + self.free.len() {
+            return unsupported("the GPU world has too little room for the body");
         }
-        let shape = &collider.shape.0;
-        let mut own = GpuShape::default();
-        // How far the shape is turned from one along Y.
-        let mut part = Pose::IDENTITY;
-        if let Some(ball) = shape.as_ball() {
-            own.radius = ball.radius;
-        } else if let Some(capsule) = shape.as_capsule() {
-            (own.kind, own.radius) = (1, capsule.radius);
-            own.size[1] = capsule.half_height();
-            part = capsule.canonical_transform();
-        } else if let Some(cuboid) = shape.as_cuboid() {
-            (own.kind, own.size) = (2, cuboid.half_extents.to_array());
-        } else if let Some(half_space) = shape.as_halfspace() {
-            if body.kind == BodyKind::Dynamic {
-                return unsupported("a half-space can't move by forces");
-            }
-            (own.kind, own.size) = (3, half_space.normal.to_array());
-        } else {
-            return unsupported(
-                "a GPU world takes balls, capsules, cuboids, half-spaces and meshes",
-            );
-        }
+
         let mut state = RigidBody::new(body);
-        let sensor = collider.sensor;
-        // The size of a sensor counts here as well.
-        let collider = Collider { sensor: false, ..collider };
-        let attached = ColliderState {
-            pose: state.desc.pose * collider.pose,
-            bounds: Aabb::new_invalid(),
-            body: 0,
-            contacts: Vec::new(),
-            desc: collider,
-        };
-        state.weigh(std::iter::once(&attached));
-        let (desc, collider) = (&state.desc, &attached.desc);
-        let place = collider.pose * part;
-        let offset = place.translation - state.local_center;
+        // The size of a sensor counts here as well if it is alone.
+        let alone = shapes.first().is_some_and(|(_, collider)| collider.sensor);
+        let attached: Vec<ColliderState> = colliders
+            .iter()
+            .filter(|collider| collider.shape.triangles().is_none())
+            .map(|collider| ColliderState {
+                pose: state.desc.pose * collider.pose,
+                bounds: Aabb::new_invalid(),
+                body: 0,
+                contacts: Vec::new(),
+                desc: Collider { sensor: collider.sensor && !alone, ..collider.clone() },
+            })
+            .collect();
+        state.weigh(attached.iter());
+        let desc = &state.desc;
         let mass = MassProperties::with_inertia_matrix(Vec3::ZERO, 1.0, state.inertia);
         let moments = mass.principal_inertia();
         let mean = moments.element_sum() / 3.0;
         let round = (moments - mean).abs().max_element() <= 1.0e-4 * mean;
-        let dynamic = state.is_dynamic();
+        let loose = shapes.len() > 1;
         let mut flags = PRESENT;
         for (flag, set) in [
             (DYNAMIC, dynamic),
             (CONTINUOUS, desc.continuous),
             (ROUND, round),
             (CAN_SLEEP, desc.can_sleep),
-            (SENSOR, sensor),
-            (EVENTS, collider.events),
             (KINEMATIC, desc.kind == BodyKind::Kinematic),
-            (CENTERED, offset.length() <= 1.0e-4 * state.inner_radius),
+            (LOOSE, loose),
         ] {
             flags |= if set { flag } else { 0 };
         }
-        own = GpuShape {
-            offset: offset.to_array(),
-            turn: place.rotation.to_array(),
+        let whole = GpuShape {
             own: mass.principal_inertia_local_frame.to_array(),
             inverse_mass: state.inverse_mass,
-            flags,
-            friction: collider.friction,
-            restitution: collider.restitution,
             inverse_moments: moments.to_array().map(|m| if m > 0.0 { m.recip() } else { 0.0 }),
             damping: desc.damping,
             moments: moments.to_array(),
             spin_damping: desc.spin_damping,
             gravity_scale: desc.gravity_scale,
-            outer: if own.kind == 3 { 1.0e6 } else { state.outer_radius },
-            inner: state.inner_radius.min(1.0e6),
-            groups: collider.filter.groups,
-            mask: collider.filter.mask,
-            ..own
+            ..GpuShape::default()
         };
+        // Hulls that find no room leave nothing behind.
+        let mut parts = Vec::with_capacity(shapes.len());
+        for (outline, collider) in &shapes {
+            let hull = match outline.hull.as_ref().map(|hull| self.hulls.add(hull)).transpose() {
+                Ok(hull) => hull.unwrap_or(0),
+                Err(error) => {
+                    self.drop_hulls(&parts);
+                    return Err(error);
+                }
+            };
+            let offset = outline.place.translation - state.local_center;
+            let half_space = outline.kind == HALF_SPACE;
+            let mut flags = flags;
+            for (flag, set) in [
+                (SENSOR, collider.sensor),
+                (EVENTS, collider.events),
+                (CENTERED, offset.length() <= 1.0e-4 * outline.inner),
+                (PART, !parts.is_empty()),
+            ] {
+                flags |= if set { flag } else { 0 };
+            }
+            // A sensor goes along, but no force acts on it.
+            flags &= if dynamic && collider.sensor { !DYNAMIC } else { !0 };
+            parts.push(GpuShape {
+                size: outline.size.to_array(),
+                radius: outline.radius,
+                kind: outline.kind,
+                offset: offset.to_array(),
+                turn: outline.place.rotation.to_array(),
+                flags,
+                friction: collider.friction,
+                restitution: collider.restitution,
+                outer: if half_space { 1.0e6 } else { offset.length() + outline.far },
+                far: if half_space {
+                    1.0e6
+                } else {
+                    outline.far + if loose { 0.0 } else { offset.length() }
+                },
+                inner: outline.inner.min(1.0e6),
+                groups: collider.filter.groups,
+                mask: collider.filter.mask,
+                hull,
+                ..whole
+            });
+        }
         let fixed = desc.kind == BodyKind::Fixed;
         let start = State {
             center: state.center().to_array(),
@@ -864,85 +989,53 @@ impl GpuWorld {
             velocity: if fixed { [0.0; 4] } else { desc.velocity.extend(0.0).to_array() },
             spin: if fixed { [0.0; 4] } else { desc.spin.extend(0.0).to_array() },
         };
-        let entry = Entry {
+        let since = self.steps;
+        let entry = |owner, local_center| Entry {
             generation: 0,
-            since: self.steps,
-            local_center: state.local_center,
-            present: true,
-            owner: 0,
-            parts: Vec::new(),
-        };
-        self.reports |= flags & (SENSOR | EVENTS) != 0;
-        self.sweeps |= flags & CONTINUOUS != 0;
-        let index = self.place(entry, own, &start)?;
-        Ok(GpuBody { index, generation: self.entries[index as usize].generation })
-    }
-
-    fn add_mesh(
-        &mut self,
-        body: Body,
-        collider: Collider,
-        vertices: &[Vec3],
-        triangles: &[[u32; 3]],
-    ) -> Result<GpuBody, Error> {
-        if body.kind != BodyKind::Fixed {
-            return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
-        }
-        let room = self.capacity.bodies as usize - self.entries.len() + self.free.len();
-        if triangles.len() >= room {
-            return Err(Error::InvalidInput("the GPU world has too little room for the mesh"));
-        }
-        let pose = body.pose * collider.pose;
-        let vertices: Vec<Vec3> = vertices.iter().map(|&vertex| pose * vertex).collect();
-        let still = State { rotation: Quat::IDENTITY.to_array(), ..State::default() };
-        let entry = |owner| Entry {
-            generation: 0,
-            since: self.steps,
-            local_center: Vec3::ZERO,
+            since,
+            local_center,
             present: true,
             owner,
             parts: Vec::new(),
+            mesh: false,
         };
-        let mut flags = PRESENT | LARGE;
-        flags |= if collider.sensor { SENSOR } else { 0 };
-        flags |= if collider.events { EVENTS } else { 0 };
-        let own = State {
-            center: body.pose.translation.to_array(),
-            rotation: body.pose.rotation.normalize().to_array(),
-            ..still
-        };
-        // The mesh itself has no shape.
-        let (whole, part) = (entry(0), entry(0));
-        let index = self.place(whole, GpuShape::default(), &own)?;
-        let mut parts = Vec::with_capacity(triangles.len());
-        for (triangle, (bends, [x, y, z])) in
-            triangles.iter().zip(crate::seams::bends(&vertices, triangles))
-        {
-            let corners = triangle.map(|at| vertices[at as usize]);
-            let center = (corners[0] + corners[1] + corners[2]) / 3.0;
-            let [a, b, c] = corners.map(|corner| corner - center);
-            let shape = GpuShape {
-                kind: 4,
-                size: bends,
-                offset: a.to_array(),
-                own: b.extend(0.0).to_array(),
-                moments: c.to_array(),
-                turn: [x, y, z, 0.0],
-                flags,
-                friction: collider.friction,
-                restitution: collider.restitution,
-                outer: a.length().max(b.length()).max(c.length()),
-                groups: collider.filter.groups,
-                mask: collider.filter.mask,
-                ..GpuShape::default()
-            };
-            let part = Entry { owner: index, parts: Vec::new(), local_center: center, ..part };
-            parts.push(self.place(part, shape, &State { center: center.to_array(), ..still })?);
+        let (pose, local_center) = (desc.pose, state.local_center);
+        for shape in &parts {
+            self.reports |= shape.flags & (SENSOR | EVENTS) != 0;
+            self.sweeps |= shape.flags & CONTINUOUS != 0;
         }
-        self.entries[index as usize].parts = parts;
-        self.meshes_changed = true;
-        self.reports |= flags & (SENSOR | EVENTS) != 0;
+        // A body of meshes alone has no shape itself.
+        let first = parts.first().copied().unwrap_or_default();
+        let index = self.place(entry(0, local_center), first, &start)?;
+        let mut added = Vec::with_capacity(needed - 1);
+        for &shape in parts.iter().skip(1) {
+            let still = State { velocity: [0.0; 4], spin: [0.0; 4], ..start };
+            let shape = GpuShape { body: index, ..shape };
+            added.push(self.place(entry(index, local_center), shape, &still)?);
+        }
+        for (collider, (vertices, triangles)) in &meshes {
+            self.reports |= collider.sensor || collider.events;
+            for (shape, center) in triangles_of(pose, collider, vertices, triangles) {
+                let state = State {
+                    center: center.to_array(),
+                    rotation: Quat::IDENTITY.to_array(),
+                    ..State::default()
+                };
+                added.push(self.place(entry(index, center), shape, &state)?);
+            }
+        }
+        let mesh = !meshes.is_empty();
+        self.entries[index as usize].mesh = mesh;
+        self.entries[index as usize].parts = added;
+        self.meshes_changed |= mesh;
+        self.loose |= loose;
         Ok(GpuBody { index, generation: self.entries[index as usize].generation })
+    }
+
+    fn drop_hulls(&mut self, shapes: &[GpuShape]) {
+        for shape in shapes.iter().filter(|shape| shape.kind == HULL) {
+            self.hulls.remove(shape.hull);
+        }
     }
 
     /// Give a body, or a triangle of one, a place in the buffers.
@@ -959,8 +1052,13 @@ impl GpuWorld {
         } else {
             return Err(Error::InvalidInput("the GPU world is full"));
         };
-        if self.entries[index as usize].parts.is_empty() && self.shapes[index as usize].kind != 4 {
+        let shape = &mut self.shapes[index as usize];
+        if shape.flags & PART == 0 && shape.kind != TRIANGLE {
             self.entries[index as usize].owner = index;
+        }
+        // Triangles move on their own, which is not at all.
+        if shape.flags & PART == 0 {
+            shape.body = index;
         }
         self.unsent.push(index);
         self.changed = true;
@@ -974,8 +1072,9 @@ impl GpuWorld {
             self.take_joint(joint);
         }
         let parts = std::mem::take(&mut self.entries[index as usize].parts);
-        self.meshes_changed |= !parts.is_empty();
+        self.meshes_changed |= self.entries[index as usize].mesh;
         for index in parts.into_iter().chain([index]) {
+            self.drop_hulls(&[self.shapes[index as usize]]);
             self.entries[index as usize].present = false;
             self.shapes[index as usize].flags = 0;
             self.unsent.push(index);
@@ -1151,7 +1250,7 @@ impl GpuWorld {
     /// Set how fast a body moves and turns. Kinematic bodies keep to it.
     pub fn set_velocity(&mut self, body: GpuBody, velocity: Vec3, spin: Vec3) -> Result<(), Error> {
         let index = self.check(body)?;
-        if !self.entries[index as usize].parts.is_empty() {
+        if self.entries[index as usize].mesh {
             return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
         }
         if !velocity.is_finite() || !spin.is_finite() {
@@ -1165,7 +1264,7 @@ impl GpuWorld {
     /// Put a body somewhere else, without touching what is in between.
     pub fn set_pose(&mut self, body: GpuBody, pose: Pose) -> Result<(), Error> {
         let index = self.check(body)?;
-        if !self.entries[index as usize].parts.is_empty() {
+        if self.entries[index as usize].mesh {
             return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
         }
         if !pose.is_finite() {
@@ -1183,12 +1282,15 @@ impl GpuWorld {
             return;
         }
         self.changed = false;
-        let small = |shape: &GpuShape| shape.flags & PRESENT != 0 && shape.kind < 3;
+        self.send_hulls();
+        let small = |shape: &GpuShape| {
+            shape.flags & PRESENT != 0 && !matches!(shape.kind, HALF_SPACE | TRIANGLE)
+        };
         let mut sizes: Vec<f32> = self
             .shapes
             .iter()
             .filter(|shape| small(shape) && shape.flags & DYNAMIC != 0)
-            .map(|shape| shape.outer)
+            .map(|shape| shape.far)
             .collect();
         sizes.sort_by(f32::total_cmp);
         let middle = sizes.get(sizes.len() / 2).copied().unwrap_or(0.5);
@@ -1197,7 +1299,7 @@ impl GpuWorld {
         let thickest = self
             .shapes
             .iter()
-            .filter(|shape| small(shape) && shape.outer <= largest)
+            .filter(|shape| small(shape) && shape.far <= largest)
             .map(|shape| shape.inner)
             .fold(0.0, f32::max);
         // Two bodies that may touch are in the same or in adjacent cells.
@@ -1205,10 +1307,11 @@ impl GpuWorld {
         self.cell = 2.0 * (largest.max(1.0e-3) + reach);
         self.large.clear();
         for (index, shape) in self.shapes.iter_mut().enumerate() {
-            if shape.kind == 4 {
+            if shape.kind == TRIANGLE {
                 continue;
             }
-            let large = shape.flags & PRESENT != 0 && (shape.kind == 3 || shape.outer > largest);
+            let large =
+                shape.flags & PRESENT != 0 && (shape.kind == HALF_SPACE || shape.far > largest);
             if large {
                 self.large.push(index as u32);
             }
@@ -1235,6 +1338,73 @@ impl GpuWorld {
             self.queue.write_buffer(&self.shape_buffer, at, bytes);
         }
         self.unsent.clear();
+    }
+
+    fn send_hulls(&mut self) {
+        if !self.hulls.changed {
+            return;
+        }
+        let moved = self.hulls.tidy();
+        self.hulls.changed = false;
+        for (index, shape) in (0..).zip(&mut self.shapes) {
+            if shape.kind == HULL && shape.flags & PRESENT != 0 && !moved.is_empty() {
+                shape.hull = moved[&shape.hull];
+                self.unsent.push(index);
+            }
+        }
+        let rows = (self.hulls.texels.len() as u32).div_ceil(hull::ROW).next_power_of_two();
+        if self.hull_groups.as_ref().is_none_or(|hulls| hulls.texture.height() < rows) {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Fidgets hulls"),
+                size: wgpu::Extent3d { width: hull::ROW, height: rows, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let stages = self.pipelines.with_hulls();
+            let groups = [0, 1].map(|now| {
+                [0, 1].map(|stage| {
+                    let stage = &stages[stage];
+                    let buffers = &self.buffers[now];
+                    let mut entries: Vec<_> = buffers
+                        .iter()
+                        .filter(|(number, _)| stage.bindings.contains(number))
+                        .map(|(number, buffer)| (*number, buffer.as_entire_binding()))
+                        .collect();
+                    entries.sort_by_key(|(number, _)| *number);
+                    entries.dedup_by_key(|(number, _)| *number);
+                    entries.push((HULLS, wgpu::BindingResource::TextureView(&view)));
+                    let entries: Vec<_> = entries
+                        .into_iter()
+                        .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+                        .collect();
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Fidgets hulls"),
+                        layout: &stage.layout,
+                        entries: &entries,
+                    })
+                })
+            });
+            self.hull_groups = Some(HullGroups { texture, groups });
+        }
+        let Some(hulls) = &self.hull_groups else { return };
+        let mut texels = self.hulls.texels.clone();
+        let rows = (texels.len() as u32).div_ceil(hull::ROW);
+        texels.resize((rows * hull::ROW) as usize, [0.0; 4]);
+        self.queue.write_texture(
+            hulls.texture.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(hull::ROW * size_of::<hull::Texel>() as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d { width: hull::ROW, height: rows, depth_or_array_layers: 1 },
+        );
     }
 
     /// Move the world on by `dt` seconds. Returns once the work is submitted.
@@ -1293,6 +1463,8 @@ impl GpuWorld {
             tree_nodes: self.tree_nodes,
             joints: self.joints.len() as u32,
             joined: if self.parted { self.capacity.bodies + 1 } else { 0 },
+            parts: u32::from(self.loose),
+            padding: [0; 3],
         };
         self.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let solver = GpuSettings::new(&settings, bodies as usize);
@@ -1359,7 +1531,13 @@ impl GpuWorld {
         each(pass, &p.find_neighbors, &groups.find_neighbors, bodies + 1);
         scan(pass, &groups.scan_starts, bodies + 1);
         each(pass, &p.list_pairs, &groups.list_pairs, bodies + 1);
-        each_pair(pass, &p.find_contacts, &groups.find_contacts);
+        let now = (self.steps % 2) as usize;
+        let hulls = self.hull_groups.as_ref().map(|hulls| (p.with_hulls(), &hulls.groups[now]));
+        let (find_contacts, sweep) = match hulls {
+            Some((stages, groups)) => ((&stages[0], &groups[0]), (&stages[1], &groups[1])),
+            None => ((&p.find_contacts, &groups.find_contacts), (&p.sweep, &groups.sweep)),
+        };
+        each_pair(pass, find_contacts.0, find_contacts.1);
         each_pair(pass, &p.keep_colors, &groups.keep_colors);
         let joints = if self.joint_colors.is_empty() { 0 } else { self.joints.len() as u32 };
         if joints > 0 {
@@ -1393,7 +1571,7 @@ impl GpuWorld {
         let counts = [bodies, self.settings.substeps, wide];
         let sizes = (&self.size_buffer, 12);
         p.solve.run(pass, &p.numbers, &groups.solve, counts, sizes, &self.joint_colors);
-        each(pass, &p.sweep, &groups.sweep, bodies);
+        each(pass, sweep.0, sweep.1, bodies);
         if joints > 0 && self.sweeps {
             for _ in 0..SPREAD {
                 each(pass, &p.stop_joined, &groups.stop_joined, joints);
@@ -1533,6 +1711,91 @@ impl GpuWorld {
     }
 }
 
+/// A shape as the GPU knows it.
+struct Outline {
+    kind: u32,
+    size: Vec3,
+    radius: f32,
+    /// Where it is on its body.
+    place: Pose,
+    /// Radius of a ball around its place that holds it.
+    far: f32,
+    /// How thin it is.
+    inner: f32,
+    hull: Option<Hull>,
+}
+
+impl Outline {
+    fn new(shape: &SharedShape, pose: Pose) -> Result<Self, Error> {
+        let inner = shape.ccd_thickness();
+        let plain = |kind, size: Vec3, radius: f32, far: f32| Self {
+            kind,
+            size,
+            radius,
+            place: pose,
+            far,
+            inner,
+            hull: None,
+        };
+        if let Some(ball) = shape.as_ball() {
+            Ok(plain(0, Vec3::ZERO, ball.radius, ball.radius))
+        } else if let Some(capsule) = shape.as_capsule() {
+            let half = capsule.half_height();
+            // How far it is turned from one along Y.
+            let place = pose * capsule.canonical_transform();
+            Ok(Self { place, ..plain(1, Vec3::Y * half, capsule.radius, half + capsule.radius) })
+        } else if let Some(cuboid) = shape.as_cuboid() {
+            Ok(plain(2, cuboid.half_extents, 0.0, cuboid.half_extents.length()))
+        } else if let Some(half_space) = shape.as_halfspace() {
+            Ok(plain(HALF_SPACE, half_space.normal, 0.0, 0.0))
+        } else if let Some(polyhedron) = shape.as_convex_polyhedron() {
+            let hull = Hull::new(polyhedron)?;
+            let place = pose * Pose::from_translation(hull.middle);
+            let outline = plain(HULL, hull.size, 0.0, hull.radius);
+            Ok(Self { place, hull: Some(hull), ..outline })
+        } else {
+            Err(Error::InvalidInput("a GPU world has no cylinders, cones and custom shapes"))
+        }
+    }
+}
+
+/// The triangles of a mesh and the center of each.
+fn triangles_of(
+    body: Pose,
+    collider: &Collider,
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> Vec<(GpuShape, Vec3)> {
+    let pose = body * collider.pose;
+    let vertices: Vec<Vec3> = vertices.iter().map(|&vertex| pose * vertex).collect();
+    let mut flags = PRESENT | LARGE;
+    flags |= if collider.sensor { SENSOR } else { 0 };
+    flags |= if collider.events { EVENTS } else { 0 };
+    let seams = crate::seams::bends(&vertices, triangles);
+    let shape = |(triangle, (bends, [x, y, z])): (&[u32; 3], ([f32; 3], [f32; 3]))| {
+        let corners = triangle.map(|at| vertices[at as usize]);
+        let center = (corners[0] + corners[1] + corners[2]) / 3.0;
+        let [a, b, c] = corners.map(|corner| corner - center);
+        let shape = GpuShape {
+            kind: TRIANGLE,
+            size: bends,
+            offset: a.to_array(),
+            own: b.extend(0.0).to_array(),
+            moments: c.to_array(),
+            turn: [x, y, z, 0.0],
+            flags,
+            friction: collider.friction,
+            restitution: collider.restitution,
+            outer: a.length().max(b.length()).max(c.length()),
+            groups: collider.filter.groups,
+            mask: collider.filter.mask,
+            ..GpuShape::default()
+        };
+        (shape, center)
+    };
+    triangles.iter().zip(seams).map(shape).collect()
+}
+
 /// A node of the tree of triangles, in the order of a walk through it.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -1550,6 +1813,9 @@ fn tree(shapes: &[GpuShape], entries: &[Entry]) -> Vec<Node> {
     for entry in entries.iter().filter(|entry| entry.present) {
         for &part in &entry.parts {
             let shape = &shapes[part as usize];
+            if shape.kind != TRIANGLE {
+                continue;
+            }
             let center = entries[part as usize].local_center;
             let [x, y, z, _] = shape.own;
             let corners = [shape.offset, [x, y, z], shape.moments];
@@ -1594,10 +1860,14 @@ fn compare(
     list: &[Touch],
 ) {
     let mut now = Touching::new();
-    // A body can touch several triangles of a mesh.
-    let mut contacts: BTreeMap<[GpuBody; 2], (bool, GpuContact)> = BTreeMap::new();
+    // Two bodies can touch with several of their parts.
+    let mut contacts: BTreeMap<([GpuBody; 2], bool), GpuContact> = BTreeMap::new();
     let mut list: Vec<&Touch> = list.iter().filter(|touch| touch.sensed != BROKEN).collect();
     list.sort_unstable_by_key(|touch| (touch.a, touch.b));
+    let several = |body: GpuBody| {
+        let entry = &entries[body.index as usize];
+        !entry.parts.is_empty() && !entry.mesh
+    };
     for touch in list {
         let name = |index: u32| {
             // The place may belong to a newer body by now.
@@ -1606,13 +1876,17 @@ fn compare(
             known(index).map(|entry| GpuBody { index, generation: entry.generation })
         };
         let (Some(a), Some(b)) = (name(touch.a), name(touch.b)) else { continue };
-        let bodies = [a, b];
-        let (point, normal) = (Vec3::from(touch.point), Vec3::from(touch.normal));
+        let (mut bodies, sensed) = ([a, b], touch.sensed != 0);
+        let (point, mut normal) = (Vec3::from(touch.point), Vec3::from(touch.normal));
+        // Which body comes first is up to the parts that touch.
+        if !sensed && b < a && (several(a) || several(b)) {
+            (bodies, normal) = ([b, a], -normal);
+        }
         let impulse = touch.impulse;
         let contact = GpuContact { bodies, point, normal, impulse };
         contacts
-            .entry(bodies)
-            .and_modify(|(_, all)| {
+            .entry((bodies, sensed))
+            .and_modify(|all| {
                 let total = all.impulse + impulse;
                 if total > 0.0 {
                     all.point = (all.impulse * all.point + impulse * point) / total;
@@ -1621,11 +1895,12 @@ fn compare(
                     all.impulse = total;
                 }
             })
-            .or_insert((touch.sensed != 0, contact));
+            .or_insert(contact);
     }
-    for (bodies, (sensed, contact)) in contacts {
-        now.insert(bodies, sensed);
-        let known = touching.remove(&bodies).is_some();
+    for (key, contact) in contacts {
+        let (bodies, sensed) = key;
+        now.insert(key);
+        let known = touching.remove(&key);
         let event = match (sensed, known) {
             (true, true) => continue,
             (true, false) => GpuEvent::SensorEntered { sensor: bodies[1], other: bodies[0] },

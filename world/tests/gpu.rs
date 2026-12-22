@@ -294,19 +294,63 @@ fn a_heap_settles_without_overlap_and_the_same_every_time() {
     for (at, (pose, shape)) in bodies.iter().enumerate() {
         assert!(pose.translation.y > 0.1, "it fell through the floor: {pose:?}");
         for (other_pose, other) in &bodies[at + 1..] {
-            let found = parry3d::query::contact(
-                pose,
-                &**shape.as_parry(),
-                other_pose,
-                &**other.as_parry(),
-                0.0,
-            );
-            deepest = deepest.min(found.unwrap().map_or(0.0, |found| found.dist));
+            deepest = deepest.min(-overlap(pose, shape, other_pose, other));
         }
     }
     assert!(deepest > -0.02, "two bodies overlap by {}", -deepest);
     let moving = states[5..].iter().filter(|state| speed(state).length() > 0.1).count();
     assert!(moving < 12, "{moving} bodies still move");
+}
+
+/// A board on a floor under this many small boxes.
+fn loaded_board(count: u32) -> (GpuWorld, GpuBody) {
+    let settings = Settings { sleep: None, ..Settings::default() };
+    let mut world = with(settings, count + 2);
+    floor(&mut world);
+    let body = Body::dynamic().position(Vec3::Y * 0.1);
+    let board = world.add(body, cuboid(3.0, 0.1, 3.0)).unwrap();
+    for k in 0..count {
+        let place =
+            Vec3::new((k % 14) as f32 - 6.5, 0.0, (k / 14) as f32 - (count / 28) as f32 + 0.5);
+        let place = 0.42 * place;
+        let body = Body::dynamic().position(place + Vec3::Y * 0.35);
+        world.add(body, cuboid(0.15, 0.15, 0.15).density(3000.0)).unwrap();
+    }
+    (world, board)
+}
+
+#[test]
+fn a_board_holds_far_more_than_32_boxes() {
+    // Colors remember 32 contacts of a body. The others get one all the same.
+    let (mut world, board) = loaded_board(140);
+    let states = go(&mut world, 3.0);
+    assert!(world.status().0.colors > 100);
+    for state in &states[2..] {
+        let high = place(state).y;
+        assert!((high - 0.35).abs() < 0.006, "a box is at {high}");
+        assert!(speed(state).length() < 0.02);
+    }
+    // Lifted, it takes all of them along, and feels the weight of all.
+    world.set_velocity(board, Vec3::Y * 4.0, Vec3::ZERO).unwrap();
+    let states = go(&mut world, 0.05);
+    let slowest = states[2..].iter().map(|state| speed(state).y).fold(f32::MAX, f32::min);
+    assert!(slowest > 0.4, "a box is left behind at {slowest}");
+    let [plate, each] = [7.2f32 * 1000.0, 0.027 * 3000.0];
+    let boxes = states[2..].iter().map(|state| each * speed(state).y).sum::<f32>();
+    let push = plate * speed(&states[1]).y + boxes;
+    let wanted = plate * 4.0 - (plate + 140.0 * each) * 9.81 * 0.05;
+    assert!((push / wanted - 1.0).abs() < 0.01, "{push} N·s and not {wanted}");
+}
+
+#[test]
+fn what_has_no_room_is_told() {
+    let (mut world, _) = loaded_board(196);
+    for _ in 0..4 {
+        world.step(STEP).unwrap();
+    }
+    world.read_states();
+    let lost = world.status().0.lost_contacts;
+    assert!((1..=40).contains(&lost), "{lost} contacts are lost");
 }
 
 #[test]
@@ -1244,4 +1288,580 @@ fn joined_bodies_pass_each_other_at_any_speed() {
     world.add_joint(Joint::new(rope, [still, thrown], [Pose::IDENTITY; 2])).unwrap();
     let states = go(&mut world, 2.0 * STEP);
     close(place(&states[thrown.index as usize]).x, 3.0, 1.0e-3);
+}
+
+fn hull(points: &[Vec3]) -> Collider {
+    Collider::new(Shape::convex_hull(points).unwrap())
+}
+
+fn corners_of(half: Vec3) -> Vec<Vec3> {
+    let sign = |k: usize, bit: usize| if k >> bit & 1 == 0 { -1.0 } else { 1.0 };
+    (0..8).map(|k| half * Vec3::new(sign(k, 0), sign(k, 1), sign(k, 2))).collect()
+}
+
+/// A prism along Y with this many sides.
+fn prism(sides: usize, radius: f32, half: f32) -> Vec<Vec3> {
+    let turn = std::f32::consts::TAU / sides as f32;
+    let place = |k: usize, y: f32| {
+        Vec3::new(radius * (turn * k as f32).cos(), y, radius * (turn * k as f32).sin())
+    };
+    (0..sides).flat_map(|k| [place(k, -half), place(k, half)]).collect()
+}
+
+/// Points like from dice, always the same for a number.
+fn rubble(seed: u32, corners: usize, size: f32) -> Vec<Vec3> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    (0..corners)
+        .map(|_| {
+            let place = Vec3::new(next(), next(), next());
+            size * place.normalize_or(Vec3::X) * (0.8 + 0.2 * next().abs())
+        })
+        .collect()
+}
+
+#[test]
+fn a_box_as_a_hull_does_what_a_box_does() {
+    // The same fall onto the same things, once as boxes and once as hulls.
+    let half = Vec3::new(0.3, 0.2, 0.25);
+    let run = |as_hull: bool| {
+        let mut world = gpu(64);
+        floor(&mut world);
+        let shape = || if as_hull { hull(&corners_of(half)) } else { cuboid(0.3, 0.2, 0.25) };
+        world.add(Body::fixed().position(Vec3::new(3.0, 0.3, 0.0)), ball(0.3)).unwrap();
+        let lying = Collider::new(Shape::capsule(0.5, 0.2).unwrap());
+        let turn = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let post = Body::fixed().position(Vec3::new(6.0, 0.2, 0.0)).rotation(turn);
+        world.add(post, lying).unwrap();
+        for k in 0..4 {
+            let turn = Quat::from_scaled_axis(Vec3::new(0.3, 0.1 * k as f32, 0.2));
+            let place = Vec3::new(3.0 * k as f32 + 0.05, 1.2, 0.03);
+            world.add(Body::dynamic().position(place).rotation(turn), shape()).unwrap();
+        }
+        for k in 0..6 {
+            let place = Vec3::new(-4.0, 0.2 + 0.4 * k as f32, 0.0);
+            world.add(Body::dynamic().position(place), shape()).unwrap();
+        }
+        [0.45, 4.0].map(|seconds| go(&mut world, seconds)[3..].to_vec())
+    };
+    let (boxes, hulls) = (run(false), run(true));
+    // Shortly after the first hit they are still the same.
+    for (one, two) in boxes[0].iter().zip(&hulls[0]) {
+        assert!(place(one).distance(place(two)) < 2.0e-3, "{one:?} {two:?}");
+        assert!(spin(one).distance(spin(two)) < 0.1, "{one:?} {two:?}");
+    }
+    for (k, state) in hulls[1].iter().enumerate() {
+        assert!(speed(state).length() < 0.01, "hull {k} still moves: {state:?}");
+        if k >= 4 {
+            let wanted = Vec3::new(-4.0, 0.2 + 0.4 * (k - 4) as f32, 0.0);
+            assert!(place(state).distance(wanted) < 0.01, "hull {k} is at {}", place(state));
+        }
+    }
+}
+
+#[test]
+fn hulls_rest_on_every_ground_and_carry_every_shape() {
+    let shape = || hull(&prism(6, 0.4, 0.25));
+    let mesh = surface(10, 0.8, |_, _| 0.0);
+    let grounds = [
+        Collider::new(Shape::half_space(Vec3::Y).unwrap()),
+        cuboid(4.0, 0.5, 4.0).pose(Pose::from_translation(Vec3::Y * -0.5)),
+        hull(&prism(8, 4.0, 0.5)).pose(Pose::from_translation(Vec3::Y * -0.5)),
+        Collider::new(mesh),
+    ];
+    for (which, ground) in grounds.into_iter().enumerate() {
+        let mut world = gpu(400);
+        world.add(Body::fixed(), ground).unwrap();
+        let mut wanted = Vec::new();
+        let mut add = |place: Vec3, turn: Quat, collider: Collider| {
+            let body = Body::dynamic().position(place + Vec3::Y * 0.01).rotation(turn);
+            wanted.push((world.add(body, collider).unwrap(), place));
+        };
+        let flat = Quat::IDENTITY;
+        add(Vec3::new(-1.5, 0.25, 0.1), flat, shape());
+        // Lying on one of its sides.
+        let side = 0.4 * (std::f32::consts::PI / 6.0).cos();
+        let lying = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        add(Vec3::new(0.0, side, 1.5), lying, shape());
+        // Each of these has another shape on top.
+        let on = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let tops = [
+            (cuboid(0.2, 0.1, 0.2), flat, 0.1),
+            (ball(0.15), flat, 0.15),
+            (Collider::new(Shape::capsule(0.15, 0.1).unwrap()), on, 0.1),
+            (shape(), flat, 0.25),
+        ];
+        for (k, (top, turn, height)) in tops.into_iter().enumerate() {
+            let place = Vec3::new(k as f32 - 1.5, 0.25, -1.3);
+            add(place, flat, shape());
+            add(place + Vec3::Y * (0.25 + height), turn, top);
+        }
+        let states = go(&mut world, 3.0);
+        for (k, (body, wanted)) in wanted.iter().enumerate() {
+            let state = &states[body.index as usize];
+            let off = place(state).distance(*wanted);
+            assert!(off < 0.012, "ground {which}: body {k} is {off} m off: {state:?}");
+            assert!(speed(state).length() < 5.0e-3, "ground {which}: body {k}: {state:?}");
+        }
+    }
+}
+
+/// How deep the deepest two of these overlap.
+fn deepest(bodies: &[(Pose, Shape)]) -> f32 {
+    let mut deepest = 0.0f32;
+    for (at, (pose, shape)) in bodies.iter().enumerate() {
+        for (other_pose, other) in &bodies[at + 1..] {
+            deepest = deepest.max(overlap(pose, shape, other_pose, other));
+        }
+    }
+    deepest
+}
+
+#[test]
+fn a_heap_of_rubble_settles_like_on_the_cpu() {
+    let mut bodies = vec![(Body::fixed().position(Vec3::Y * -0.5), cuboid(20.0, 0.5, 20.0))];
+    for (x, z, long, wide) in
+        [(-2.2, 0.0, 0.2, 2.4), (2.2, 0.0, 0.2, 2.4), (0.0, -2.2, 2.4, 0.2), (0.0, 2.2, 2.4, 0.2)]
+    {
+        let wall = Body::fixed().position(Vec3::new(x, 2.0, z));
+        bodies.push((wall, cuboid(long, 2.0, wide)));
+    }
+    for k in 0..320u32 {
+        let place = Vec3::new((k % 5) as f32 - 2.0, 0.0, (k / 5 % 5) as f32 - 2.0) * 0.78;
+        let place = place + Vec3::Y * (0.5 + 0.75 * (k / 25) as f32);
+        let shape = match k % 4 {
+            0 => cuboid(0.2, 0.25, 0.15),
+            1 => ball(0.22),
+            _ => hull(&rubble(k, 8 + k as usize % 24, 0.34)),
+        };
+        bodies.push((Body::dynamic().position(place).spin(Vec3::new(1.0, 0.3, 0.7)), shape));
+    }
+    let mut twins = twins(Settings::default(), &bodies, &[]);
+    twins.go(8.0);
+    let states = twins.gpu.read_states();
+    let end = |poses: Vec<Pose>| {
+        let solids: Vec<_> =
+            poses.iter().zip(&bodies).map(|(pose, (_, own))| (*pose, own.shape.clone())).collect();
+        let heights = poses[5..].iter().map(|pose| pose.translation.y);
+        (deepest(&solids[5..]), heights.sum::<f32>() / 320.0, solids)
+    };
+    let pose = |body: &GpuBody| twins.gpu.pose(*body, &states[body.index as usize]).unwrap();
+    let (deep, high, solids) = end(twins.gpu_bodies.iter().map(pose).collect());
+    let pose = |body: &BodyHandle| twins.cpu.body(*body).unwrap().pose();
+    let (cpu_deep, cpu_high, _) = end(twins.cpu_bodies.iter().map(pose).collect());
+    println!("overlap {deep} m, on the CPU {cpu_deep} m; mean height {high} m and {cpu_high} m");
+    assert!(deep < 0.02 && deep < 2.0 * cpu_deep + 0.01, "two overlap by {deep} m");
+    assert!((high / cpu_high - 1.0).abs() < 0.05, "the heap is {high} m high, not {cpu_high} m");
+    for (k, (pose, _)) in solids[5..].iter().enumerate() {
+        let far = pose.translation.x.abs().max(pose.translation.z.abs());
+        assert!(pose.translation.y > 0.08 && far < 2.0, "body {k} left: {pose:?}");
+    }
+    let moving = states[5..].iter().filter(|state| speed(state).length() > 0.1).count();
+    assert!(moving < 8, "{moving} bodies still move");
+}
+
+#[test]
+fn fast_hulls_dont_pass_thin_walls() {
+    for speed in [30.0, 120.0, 400.0] {
+        let mut world = weightless(16);
+        world.add(Body::fixed(), cuboid(0.005, 3.0, 3.0)).unwrap();
+        // And a wall that is a hull itself.
+        let wall = hull(&corners_of(Vec3::new(0.005, 3.0, 3.0)));
+        world.add(Body::fixed().position(Vec3::new(20.0, 0.0, 0.0)), wall).unwrap();
+        let shapes = [hull(&prism(5, 0.1, 0.06)), hull(&rubble(7, 12, 0.12)), ball(0.1)];
+        let mut bodies = Vec::new();
+        for (x, limit) in [(-1.37, 0.0), (18.63, 20.0)] {
+            for (k, shape) in shapes.iter().enumerate() {
+                let body = at(x, 1.2 * k as f32 - 1.2, 0.1)
+                    .velocity(Vec3::X * speed)
+                    .spin(Vec3::new(3.0, 5.0, 40.0));
+                bodies.push((world.add(body, shape.clone()).unwrap(), limit));
+            }
+        }
+        let states = go(&mut world, 0.2);
+        for (body, limit) in bodies {
+            let state = &states[body.index as usize];
+            assert!(place(state).x < limit, "{speed} m/s: {body:?} is at {}", place(state));
+        }
+    }
+}
+
+/// A table: a top on four legs, as one body.
+fn table() -> Vec<Collider> {
+    let shift = |x: f32, y: f32, z: f32| Pose::from_translation(Vec3::new(x, y, z));
+    let mut parts = vec![cuboid(0.6, 0.05, 0.4).pose(shift(0.0, 0.75, 0.0))];
+    for (x, z) in [(-0.5, -0.3), (0.5, -0.3), (-0.5, 0.3), (0.5, 0.3)] {
+        parts.push(cuboid(0.05, 0.35, 0.05).pose(shift(x, 0.35, z)));
+    }
+    parts
+}
+
+#[test]
+fn bodies_of_several_colliders_move_like_on_the_cpu() {
+    // The table flies and turns freely, then lands. A stool is a hull with
+    // legs of capsules, and a dumbbell has one collider of three shapes.
+    let shift = |x: f32, y: f32| Pose::from_translation(Vec3::new(x, y, 0.0));
+    let bar = Shape::compound(&[
+        (shift(-0.4, 0.0), Shape::ball(0.2).unwrap()),
+        (shift(0.0, 0.0), Shape::cuboid(Vec3::new(0.4, 0.05, 0.05)).unwrap()),
+        (shift(0.4, 0.0), Shape::ball(0.15).unwrap()),
+    ])
+    .unwrap();
+    let leg = |x: f32| Collider::new(Shape::capsule(0.2, 0.06).unwrap()).pose(shift(x, 0.26));
+    let stool = vec![hull(&prism(7, 0.35, 0.05)).pose(shift(0.0, 0.55)), leg(-0.2), leg(0.2)];
+    let bodies = [(table(), 0.0), (stool, 3.0), (vec![Collider::new(bar)], 6.0)];
+    let (mut cpu, mut gpu) = (common::world(), gpu(64));
+    let ground = || cuboid(50.0, 0.5, 50.0);
+    add(&mut cpu, Body::fixed().position(Vec3::Y * -0.5), ground());
+    floor(&mut gpu);
+    let mut pairs = Vec::new();
+    for (parts, x) in &bodies {
+        let body = Body::dynamic()
+            .position(Vec3::new(*x, 1.5, 0.0))
+            .rotation(Quat::from_scaled_axis(Vec3::new(0.2, 0.1, 0.1)))
+            .spin(Vec3::new(0.4, 1.0, -0.3));
+        let same = cpu.add_body(body.clone()).unwrap();
+        for part in parts {
+            cpu.add_collider(same, part.clone()).unwrap();
+        }
+        pairs.push((same, gpu.add_with(body, parts).unwrap()));
+    }
+    let apart = |cpu: &World, gpu: &mut GpuWorld| {
+        let states = gpu.read_states();
+        let worst = |(one, two): &(BodyHandle, GpuBody)| {
+            let one = cpu.body(*one).unwrap().pose();
+            let two = gpu.pose(*two, &states[two.index as usize]).unwrap();
+            let far = one.translation.distance(two.translation);
+            far + one.rotation.angle_between(two.rotation)
+        };
+        pairs.iter().map(worst).fold(0.0, f32::max)
+    };
+    // Nothing touches the ground yet, then two have hit it. What follows
+    // depends too much on the smallest differences.
+    for (seconds, limit) in [(0.4, 2.0e-3), (0.1, 2.0e-3)] {
+        run(&mut cpu, seconds);
+        go(&mut gpu, seconds);
+        let found = apart(&cpu, &mut gpu);
+        assert!(found < limit, "CPU and GPU are {found} apart");
+    }
+    // A table that falls a little askew ends up on its legs.
+    let turn = Quat::from_scaled_axis(Vec3::new(0.1, 0.4, 0.05));
+    let place = Vec3::new(-5.0, 0.2, 0.0);
+    let table = gpu.add_with(Body::dynamic().position(place).rotation(turn), &table()).unwrap();
+    let states = go(&mut gpu, 4.0);
+    let still = |state: &State| speed(state).length() < 0.01;
+    assert!(still(&states[table.index as usize]) && still(&states[pairs[0].1.index as usize]));
+    let pose = gpu.pose(table, &states[table.index as usize]).unwrap();
+    assert!(pose.translation.y.abs() < 3.0e-3, "the table doesn't stand: {pose:?}");
+    assert!((pose.rotation * Vec3::Y).y > 0.99999, "the table leans: {pose:?}");
+}
+
+#[test]
+fn a_table_carries_things_between_and_on_its_legs() {
+    let mut world = gpu(128);
+    floor(&mut world);
+    // More things than colors for one body, with the parts all over the list.
+    let ball_below = world.add(at(0.0, 0.15, 0.3), ball(0.15)).unwrap();
+    let table = world.add_with(at(0.0, 0.0, 0.0).mass(20.0), &table()).unwrap();
+    let mut on = Vec::new();
+    for k in 0..40u32 {
+        let (x, z) = ((k % 8) as f32 - 3.5, (k / 8) as f32 - 2.0);
+        let place = Vec3::new(0.14 * x, 0.85, 0.14 * z);
+        let body = Body::dynamic().position(place).mass(0.5);
+        on.push(world.add(body, cuboid(0.05, 0.05, 0.05)).unwrap());
+    }
+    let states = go(&mut world, 3.0);
+    for body in &on {
+        close(place(&states[body.index as usize]).y, 0.85, 5.0e-3);
+    }
+    // The ball is under the table and not inside of anything.
+    assert!(place(&states[ball_below.index as usize]).distance(Vec3::new(0.0, 0.15, 0.3)) < 5.0e-3);
+    // The table takes the ball along with a leg.
+    world.set_velocity(table, Vec3::X * 5.0, Vec3::ZERO).unwrap();
+    let states = go(&mut world, 0.4);
+    assert!(place(&states[ball_below.index as usize]).x > 0.02, "a leg went through the ball");
+    // All parts go together.
+    world.remove(table).unwrap();
+    let states = go(&mut world, 1.5);
+    for body in &on {
+        assert!(place(&states[body.index as usize]).y < 0.3, "something still holds a box");
+    }
+}
+
+#[test]
+fn fast_bodies_of_several_colliders_stop_at_walls() {
+    for speed in [40.0, 200.0] {
+        let mut world = weightless(32);
+        world.add(Body::fixed(), cuboid(0.005, 3.0, 3.0)).unwrap();
+        // The far end of the bar comes first, and the middle later.
+        let end = |x: f32| ball(0.08).pose(Pose::from_translation(Vec3::new(x, 0.0, 0.0)));
+        let body = at(-2.2, 0.0, 0.0).velocity(Vec3::X * speed);
+        let bar = world.add_with(body, &[end(-0.7), end(0.7)]).unwrap();
+        let state = go(&mut world, 0.2)[bar.index as usize];
+        assert!(place(&state).x < -0.7 - 0.05, "{speed} m/s: it is at {}", place(&state));
+    }
+}
+
+#[test]
+fn a_sensor_goes_along_with_its_body_and_events_name_whole_bodies() {
+    let mut world = weightless(32);
+    let shift = |x: f32| Pose::from_translation(Vec3::new(x, 0.0, 0.0));
+    let first = [ball(0.2).pose(shift(0.0)).events(true), ball(0.2).pose(shift(0.3)).events(true)];
+    let mut eye = ball(0.5).pose(shift(1.0));
+    eye.sensor = true;
+    let hunter = [eye, ball(0.2).events(true), ball(0.2).pose(shift(-0.3)).events(true)];
+    let body = at(0.0, 0.0, 0.0).velocity(Vec3::X * 2.0);
+    let hunter = world.add_with(body, &hunter).unwrap();
+    let prey = world.add_with(at(3.0, 0.0, 0.0), &first).unwrap();
+    let (mut seen, mut hits, mut ends) = (Vec::new(), Vec::new(), 0);
+    watch(&mut world, 150, |step, event| match event {
+        GpuEvent::SensorEntered { sensor, other } => seen.push((step, sensor, other)),
+        GpuEvent::ContactBegan(contact) => hits.push((step, contact)),
+        GpuEvent::ContactEnded { .. } => ends += 1,
+        _ => {}
+    });
+    // Its eye reaches 1.5 m ahead, and the prey begins at 2.8 m.
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let (step, sensor, other) = seen[0];
+    assert_eq!((sensor, other), (hunter, prey));
+    close(step as f32 * STEP, 1.3 / 2.0, 0.04);
+    assert_eq!((hits.len(), ends), (1, 0), "{hits:?}");
+    let (step, contact) = hits[0];
+    assert_eq!(contact.bodies, [hunter, prey]);
+    close(step as f32 * STEP, 2.6 / 2.0, 0.04);
+    assert!(contact.normal.x > 0.99, "{contact:?}");
+}
+
+#[test]
+fn contacts_name_bodies_in_the_same_order_whichever_part_touches() {
+    let mut world = weightless(16);
+    let shift = |x: f32| Pose::from_translation(Vec3::new(x, 0.0, 0.0));
+    // The second collider of the pair gets a place behind the other body, and
+    // the first one a place before it.
+    let first = world.add(at(-9.0, 0.0, 0.0), ball(0.1)).unwrap();
+    let lone = world.add(at(1.0, 0.0, 0.0), ball(0.2).events(true)).unwrap();
+    let last = world.add(at(9.0, 0.0, 0.0), ball(0.1)).unwrap();
+    world.remove(last).unwrap();
+    world.remove(first).unwrap();
+    world.step(STEP).unwrap();
+    let parts = [ball(0.2).pose(shift(-0.3)), ball(0.2).pose(shift(0.3))];
+    let body = at(0.0, 0.0, 0.0).velocity(Vec3::X);
+    let pair = world.add_with(body, &parts).unwrap();
+    assert!(pair.index < lone.index);
+    let mut hits = Vec::new();
+    watch(&mut world, 60, |_, event| {
+        if let GpuEvent::ContactBegan(contact) = event {
+            hits.push(contact);
+        }
+    });
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].bodies, [pair, lone]);
+    assert!(hits[0].normal.x > 0.99, "{:?}", hits[0]);
+}
+
+#[test]
+fn hulls_lie_on_hills_like_on_the_cpu() {
+    // Ridges and tips meet the edges of the hulls, not only their faces.
+    let hills = surface(24, 0.5, |x, z| 0.35 * ((2.1 * x).sin() * (1.7 * z).cos()).abs());
+    let mut bodies = vec![(Body::fixed(), Collider::new(hills).friction(1.0))];
+    for k in 0..64u32 {
+        let place = Vec3::new((k % 8) as f32 - 3.5, 0.9, (k / 8) as f32 - 3.5) * Vec3::splat(1.1);
+        let shape = hull(&rubble(k + 50, 10, 0.4)).friction(1.0);
+        bodies.push((Body::dynamic().position(place), shape));
+    }
+    let mut twins = twins(Settings::default(), &bodies, &[]);
+    twins.go(5.0);
+    let states = twins.gpu.read_states();
+    let ground = &**bodies[0].1.shape.as_parry();
+    let deep = |pose: &Pose, shape: &Shape| {
+        let found =
+            parry3d::query::contact(&Pose::IDENTITY, ground, pose, &**shape.as_parry(), 0.0);
+        found.unwrap().map_or(0.0, |found| -found.dist)
+    };
+    let (mut worst, mut sums) = ([0.0f32; 2], [0.0f32; 2]);
+    for (k, (_, collider)) in bodies.iter().enumerate().skip(1) {
+        let state = &states[twins.gpu_bodies[k].index as usize];
+        let on_gpu = twins.gpu.pose(twins.gpu_bodies[k], state).unwrap();
+        let on_cpu = twins.cpu.body(twins.cpu_bodies[k]).unwrap().pose();
+        for (at, pose) in [on_gpu, on_cpu].iter().enumerate() {
+            worst[at] = worst[at].max(deep(pose, &collider.shape));
+            sums[at] += pose.translation.y / 64.0;
+        }
+        assert!(speed(state).length() < 0.05, "hull {k} moves: {state:?}");
+    }
+    println!("depth {worst:?}, mean height {sums:?}");
+    assert!(worst[0] < 1.5 * worst[1].max(0.01), "a hull is {} m in the hills", worst[0]);
+    assert!((sums[0] - sums[1]).abs() < 0.02, "mean heights {sums:?}");
+}
+
+#[test]
+fn hulls_come_and_go() {
+    let mut world = gpu(300);
+    floor(&mut world);
+    // Many shapes over time, so that places in the list are used again.
+    let mut held: Vec<GpuBody> = Vec::new();
+    // Some stay all the time, behind others in the list that go.
+    let first = world.add(at(-3.0, 1.0, 0.0), hull(&rubble(1000, 30, 0.3))).unwrap();
+    let mut kept = Vec::new();
+    for k in 0..6u32 {
+        let place = Vec3::new(-6.0, 0.3 + 0.41 * k as f32, 0.0);
+        let body = Body::dynamic().position(place).can_sleep(false);
+        kept.push(world.add(body, hull(&prism(3 + k as usize, 0.3, 0.2))).unwrap());
+    }
+    world.step(STEP).unwrap();
+    world.remove(first).unwrap();
+    for round in 0..40u32 {
+        for body in held.drain(..) {
+            world.remove(body).unwrap();
+        }
+        for k in 0..20u32 {
+            let place = Vec3::new((k % 5) as f32, 0.6, (k / 5) as f32);
+            let shape = hull(&rubble(round * 20 + k + 1, 20, 0.3));
+            held.push(world.add(Body::dynamic().position(place), shape).unwrap());
+        }
+        world.step(STEP).unwrap();
+    }
+    let states = go(&mut world, 3.0);
+    for body in held {
+        let state = &states[body.index as usize];
+        assert!((0.1..0.32).contains(&place(state).y), "{state:?}");
+    }
+    for (k, body) in kept.iter().enumerate() {
+        close(place(&states[body.index as usize]).y, 0.2 + 0.4 * k as f32, 0.01);
+    }
+}
+
+#[test]
+fn what_the_gpu_can_t_do_is_refused() {
+    let mut world = gpu(16);
+    let refused = [
+        (Body::dynamic(), vec![Collider::new(Shape::cylinder(0.5, 0.2).unwrap())]),
+        (Body::dynamic(), vec![Collider::new(Shape::cone(0.5, 0.2).unwrap())]),
+        (Body::dynamic(), vec![hull(&prism(40, 0.5, 0.2))]),
+        (Body::dynamic(), vec![hull(&rubble(3, 200, 0.5))]),
+        (Body::dynamic(), vec![Collider::new(Shape::half_space(Vec3::Y).unwrap())]),
+        (Body::dynamic(), vec![Collider::new(surface(2, 1.0, |_, _| 0.0))]),
+        (Body::dynamic(), vec![]),
+        (Body::dynamic().lock_turning([true; 3]), vec![ball(0.2)]),
+        (Body::dynamic(), vec![ball(0.1); 17]),
+    ];
+    for (k, (body, parts)) in refused.into_iter().enumerate() {
+        assert!(world.add_with(body, &parts).is_err(), "case {k} was taken");
+    }
+    // Nothing of them stays behind.
+    for _ in 0..16 {
+        world.add(Body::dynamic(), hull(&prism(4, 0.1, 0.1))).unwrap();
+    }
+    assert!(world.add(Body::dynamic(), ball(0.1)).is_err());
+}
+
+#[test]
+fn spinning_bodies_keep_their_energy_and_momentum() {
+    let shapes = [
+        cuboid(0.02, 0.5, 0.03),
+        cuboid(0.5, 0.3, 0.1),
+        Collider::new(Shape::capsule(0.2, 0.15).unwrap()),
+    ];
+    let mut bodies = Vec::new();
+    for shape in &shapes {
+        for k in 0..8 {
+            let spin = Vec3::new((k % 3) as f32 - 1.0, 5.0, (k % 5) as f32 - 2.0) * 1.7;
+            let place = Vec3::new(3.0 * bodies.len() as f32, 0.0, 0.0);
+            bodies.push((Body::dynamic().position(place).spin(spin), shape.clone()));
+        }
+    }
+    let settings = Settings { gravity: Vec3::ZERO, sleep: None, ..Settings::default() };
+    let mut twins = twins(settings, &bodies, &[]);
+    // Energy and angular momentum of a body with this turn and spin.
+    let measure = |shape: &Collider, turn: Quat, spin: Vec3| {
+        let mass = shape.shape.as_parry().mass_properties(1000.0);
+        let turn = turn * mass.principal_inertia_local_frame;
+        let local = turn.inverse() * spin;
+        let momentum = mass.principal_inertia() * local;
+        (0.5 * momentum.dot(local), turn * momentum)
+    };
+    let before: Vec<_> = bodies.iter().map(|(b, s)| measure(s, Quat::IDENTITY, b.spin)).collect();
+    twins.go(30.0);
+    let states = twins.gpu.read_states();
+    for (k, (body, shape)) in bodies.iter().enumerate() {
+        let state = &states[twins.gpu_bodies[k].index as usize];
+        let on_gpu = measure(shape, Quat::from_array(state.rotation), spin(state));
+        let same = twins.cpu.body(twins.cpu_bodies[k]).unwrap();
+        let on_cpu = measure(shape, same.pose().rotation, same.spin());
+        // The GPU has only single precision. A needle that spins about its
+        // length feels that most, as it resists other turns so much more.
+        let needle = k < 8 && body.spin.x == 0.0 && body.spin.z == 0.0;
+        let limits = [(0.03, if needle { 0.3 } else { 0.015 }), (0.003, 1.0e-4)];
+        for ((energy, momentum), limit) in [on_gpu, on_cpu].into_iter().zip(limits) {
+            let lost = (energy / before[k].0 - 1.0).abs();
+            let off = momentum.distance(before[k].1) / before[k].1.length();
+            assert!(lost < limit.0 && off < limit.1, "body {k}: {lost} and {off}, not {limit:?}");
+        }
+    }
+}
+
+#[test]
+fn overlapping_pairs_of_every_kind_come_apart() {
+    // Each pair is alone. Whatever way they lie in each other, they have to
+    // leave, by about the way out that is the shortest. Boxes that start with
+    // 0.3 m of overlap leave a bit faster, on the CPU too.
+    let shape = |k: u32| match k % 6 {
+        0 => cuboid(0.2, 0.3, 0.25),
+        1 => ball(0.25),
+        2 => Collider::new(Shape::capsule(0.2, 0.15).unwrap()),
+        _ => hull(&rubble(k, 6 + k as usize % 26, 0.34)),
+    };
+    let count = 4000u32;
+    let settings = Settings { gravity: Vec3::ZERO, sleep: None, ..Settings::default() };
+    let mut world = with(settings, 2 * count);
+    let mut pairs = Vec::new();
+    for k in 0..count {
+        // Boxes, balls and capsules also meet each other.
+        let one = if k % 4 == 0 { shape(k / 4 % 3) } else { shape(3 + 6 * k) };
+        let shapes = [one, shape(k)];
+        let middle = Vec3::new((k % 16) as f32, (k / 16 % 16) as f32, (k / 256) as f32) * 4.0;
+        let dice = rubble(k + 70_000, 6, 1.0);
+        let turns = [dice[0] + dice[1], dice[2] + dice[3]].map(|v| Quat::from_scaled_axis(2.0 * v));
+        let away = dice[4].normalize_or(Vec3::X) * (0.25 + 0.3 * dice[5].x.abs());
+        let poses = [middle, middle + away];
+        let poses = [0, 1].map(|at| Pose::from_parts(poses[at], turns[at]));
+        let bodies = [0, 1].map(|at| {
+            let body = Body::dynamic().position(poses[at].translation).rotation(turns[at]);
+            world.add(body.mass(10.0), shapes[at].clone()).unwrap()
+        });
+        pairs.push((shapes, bodies, poses));
+    }
+    let depth = |shapes: &[Collider; 2], poses: &[Pose; 2]| {
+        overlap(&poses[0], &shapes[0].shape, &poses[1], &shapes[1].shape)
+    };
+    let states = go(&mut world, 1.0);
+    let (mut deep, mut stuck, mut far) = (0, Vec::new(), Vec::new());
+    for (k, (shapes, bodies, poses)) in pairs.iter().enumerate() {
+        let before = depth(shapes, poses);
+        let now = bodies.map(|body| world.pose(body, &states[body.index as usize]).unwrap());
+        let after = depth(shapes, &now);
+        deep += u32::from(before > 0.02);
+        if after > 0.012 {
+            stuck.push((k, k % 4 == 0, k % 6, before, after));
+        }
+        let moved =
+            (0..2).map(|at| now[at].translation.distance(poses[at].translation)).sum::<f32>();
+        if before == 0.0 && moved > 0.05 || moved > 2.5 * before + 0.1 {
+            far.push((k, k % 4 == 0, k % 6, before, moved));
+        }
+    }
+    println!(
+        "{deep} deep, {} stuck {:?}, {} far {:?}",
+        stuck.len(),
+        &stuck[..stuck.len().min(9)],
+        far.len(),
+        &far[..far.len().min(9)]
+    );
+    assert!(deep > 1000);
+    assert!(stuck.is_empty() && far.is_empty());
 }

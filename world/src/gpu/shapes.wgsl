@@ -5,6 +5,7 @@ const BALL: u32 = 0u;
 const CAPSULE: u32 = 1u;
 const CUBOID: u32 = 2u;
 const HALF_SPACE: u32 = 3u;
+const HULL: u32 = 5u;
 
 struct Solid {
     kind: u32,
@@ -14,7 +15,7 @@ struct Solid {
     // direction of a half-space.
     size: vec3<f32>,
     radius: f32,
-    // For the corners of triangles.
+    // For the corners of triangles, or where a hull starts in its texture.
     tips: vec3<f32>,
 }
 
@@ -195,6 +196,9 @@ fn touch_beside(round: Solid, cuboid: Solid, reach: f32) -> Manifold {
                 high = min(high, max(ends.x, ends.y));
             }
             if (high - low <= 1.0e-3) { break; }
+            // The nearest point can be a little beside the face.
+            low = min(low, b.share);
+            high = max(high, b.share);
             m.normal = -side * cuboid.axes[axis];
             for (var at = 0u; at < 2u; at += 1u) {
                 let share = select(low, high, at == 1u);

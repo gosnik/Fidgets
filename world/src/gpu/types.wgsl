@@ -67,7 +67,13 @@ fn back(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
 
 fn turn_by(axis: vec3<f32>) -> vec4<f32> {
     let angle = length(axis);
-    if (angle < 1.0e-3) { return normalize(vec4<f32>(0.5 * axis, 1.0)); }
+    if (angle < 1.0) {
+        // The sine of a GPU can be off by a fixed amount, which is a lot for
+        // the small turns of a substep.
+        let h = 0.25 * angle * angle;
+        return vec4<f32>(axis * (0.5 - h * (1.0 / 12.0 - h * (1.0 / 240.0 - h / 10080.0))),
+            1.0 - h * (0.5 - h * (1.0 / 24.0 - h * (1.0 / 720.0 - h / 40320.0))));
+    }
     return vec4<f32>(axis * (sin(0.5 * angle) / angle), cos(0.5 * angle));
 }
 

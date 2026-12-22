@@ -6,8 +6,9 @@ use bytemuck::{Pod, Zeroable};
 use parry3d::mass_properties::MassProperties;
 use wgpu::BufferUsages as Usage;
 
-/// Colors that get a dispatch. Contacts that find none wait for the next step.
-pub(crate) const COLORS: usize = 32;
+/// Colors of contacts. The first 32 are kept from step to step. The others are
+/// for bodies with more contacts than that, and found anew in every step.
+pub(crate) const COLORS: usize = 160;
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -319,6 +320,7 @@ impl Solve {
         (sizes, offset): (&wgpu::Buffer, u64),
         joint_colors: &[u32],
     ) {
+        let wide = wide.min(Numbers::COUNT as u32 - 1);
         pass.set_bind_group(0, main, &[]);
         numbers.set(pass, 0);
         let each_body = |pass: &mut wgpu::ComputePass<'_>, pipeline| {
@@ -372,6 +374,7 @@ impl Solve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contact::EDGE;
     use crate::gpu::joint::JOINT;
     use crate::{Body, Collider, Settings, Shape, Vec3, World};
 
@@ -482,28 +485,58 @@ mod tests {
             }
             queue.submit([encoder.finish()]);
             let found: Vec<GpuMotion> = read(&device, &queue, &motion_buffer);
+            // Contacts push in another way as soon as their gap is zero. Where
+            // it is a millionth of a meter, rounding decides. So the CPU also
+            // solves the step with that edge moved a little to either side,
+            // and each body has to do what it does in one of the three.
+            let mut others: Vec<Vec<GpuMotion>> = Vec::new();
+            for edge in [3.0e-6, -3.0e-6] {
+                let before = {
+                    let solver = world.solver();
+                    (solver.motions.clone(), solver.blocks.clone())
+                };
+                EDGE.set(edge);
+                let moved = world.solve_ready(&settings);
+                others.push(moved.motions.iter().map(GpuMotion::from).collect());
+                EDGE.set(0.0);
+                (world.solver().motions, world.solver().blocks) = before;
+            }
             let wanted = world.solve_ready(&settings);
             let mut worst = [0.0f32; 4];
             let mut total = 0.0;
-            for (found, wanted) in found.iter().zip(&wanted.motions).skip(1) {
-                let wanted = GpuMotion::from(wanted);
+            let mut undecided = 0;
+            for (at, found) in found.iter().enumerate().skip(1) {
+                let wanted = GpuMotion::from(&wanted.motions[at]);
                 total +=
                     (0..3).map(|at| (found.velocity[at] - wanted.velocity[at]).abs()).sum::<f32>();
-                let apart = |a: [f32; 4], b: [f32; 4]| {
-                    (0..4).map(|at| (a[at] - b[at]).abs()).fold(0.0, f32::max)
+                let off = |wanted: &GpuMotion| {
+                    let apart = |a: [f32; 4], b: [f32; 4]| {
+                        (0..4).map(|at| (a[at] - b[at]).abs()).fold(0.0, f32::max)
+                    };
+                    [
+                        apart(found.velocity, wanted.velocity),
+                        apart(found.spin, wanted.spin),
+                        apart(found.shift, wanted.shift),
+                        apart(found.turn, wanted.turn),
+                    ]
                 };
-                for (worst, found) in worst.iter_mut().zip([
-                    apart(found.velocity, wanted.velocity),
-                    apart(found.spin, wanted.spin),
-                    apart(found.shift, wanted.shift),
-                    apart(found.turn, wanted.turn),
-                ]) {
-                    *worst = worst.max(found);
+                let mut own = off(&wanted);
+                if own[2] >= 1.0e-4 {
+                    let nearest = others.iter().map(|other| off(&other[at]));
+                    let nearest = nearest.min_by(|a, b| a[2].total_cmp(&b[2])).unwrap();
+                    if nearest[2] < own[2] {
+                        own = nearest;
+                        undecided += 1;
+                    }
+                }
+                for (worst, own) in worst.iter_mut().zip(own) {
+                    *worst = worst.max(own);
                 }
             }
+            assert!(undecided <= 3, "step {step}: {undecided} bodies differ");
             // The CPU keeps an inertia until a body turned a little.
             let [velocity, spin, shift, turn] = worst;
-            assert!(shift < 3.0e-4 && turn < 3.0e-3, "step {step}: {worst:?}");
+            assert!(shift < 1.0e-4 && turn < 3.0e-3, "step {step}: {worst:?}");
             assert!(velocity < 0.15 && spin < 0.8, "step {step}: {worst:?}");
             let mean = total / (found.len() - 1) as f32;
             assert!(mean < 2.0e-3, "step {step}: velocities differ by {mean} on average");

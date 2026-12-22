@@ -33,3 +33,7 @@ debug = 1
 [[example]]
 name = "gpu_scale"
 required-features = ["gpu"]
+
+[[example]]
+name = "gpu_pile"
+required-features = ["gpu"]

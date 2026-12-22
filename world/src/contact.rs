@@ -346,6 +346,13 @@ struct Point {
     approach: f32x4,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// From which gap on contacts count as open. Tests move it a little to
+    /// see what rounding can do to a contact that is just closed.
+    pub(crate) static EDGE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
 /// Up to four manifolds of a color.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
@@ -744,7 +751,11 @@ impl Block {
                 (once.scale(turn[3]) + axis.cross(once)).scale(self.turns[side])
             };
             let gap = point.gap + (shift + swing(1) - swing(0)).dot(self.normal);
-            let apart = gap.simd_gt(zero);
+            #[cfg(not(test))]
+            let edge = zero;
+            #[cfg(test)]
+            let edge = f32x4::splat(EDGE.get());
+            let apart = gap.simd_gt(edge);
             let target = apart.select(gap * per_substep, (rate * gap).fast_max(fastest));
             let mass_scale = apart.select(one, mass_scale);
             let impulse_scale = apart.select(zero, impulse_scale);

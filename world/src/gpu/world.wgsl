@@ -28,6 +28,8 @@ struct World {
     joints: u32,
     // Where the lists of joined bodies start in `joined`, or 0 without any.
     joined: u32,
+    // Whether some bodies have several colliders.
+    parts: u32,
 }
 
 const DYNAMIC: u32 = 1u;
@@ -44,6 +46,10 @@ const SENSOR: u32 = 128u;
 // Tells about its contacts.
 const EVENTS: u32 = 256u;
 const KINEMATIC: u32 = 512u;
+// One more collider of the body that `body` names.
+const PART: u32 = 1024u;
+// Belongs to a body with several colliders.
+const LOOSE: u32 = 2048u;
 
 struct Shape {
     size: vec3<f32>,
@@ -67,10 +73,14 @@ struct Shape {
     outer: f32,
     // How thin it is.
     inner: f32,
-    unused: u32,
+    // The body it belongs to.
+    body: u32,
     groups: u32,
     mask: u32,
-    padding: vec2<u32>,
+    // Where a hull starts in its texture.
+    hull: u32,
+    // Radius around `middle` that holds the shape.
+    far: f32,
 }
 
 struct State {
@@ -84,7 +94,8 @@ struct State {
     spin: vec4<f32>,
 }
 
-// `row` is NONE for bodies that are near each other without a contact.
+// `row` is NONE for bodies that are near each other without a contact. The
+// lower half of `a` and `b` is the body, and the upper half its shape.
 struct Pair { a: u32, b: u32, color: u32, row: u32, }
 struct Color { first: u32, count: u32, }
 
@@ -162,6 +173,8 @@ struct Status {
 
 const NEIGHBORS: u32 = 96u;
 const NO_COLOR: u32 = 255u;
+// Colors that bodies remember to be in use.
+const MARKED: u32 = 32u;
 // The color of a body in a sensor. Such a pair has no row.
 const SENSED: u32 = 254u;
 // Joined, so that they don't touch.
@@ -169,6 +182,9 @@ const JOINED: u32 = 253u;
 const NONE: u32 = 0xffffffffu;
 const REACH: f32 = 0.02;
 const SLOP: f32 = 0.005;
+
+fn body_in(name: u32) -> u32 { return name & 0xffffu; }
+fn shape_in(name: u32) -> u32 { return name >> 16u; }
 
 fn has(id: u32, flag: u32) -> bool { return (shapes[id].flags & flag) != 0u; }
 fn sleeps(state: State) -> bool { return state.velocity.w != 0.0 && state.idle >= world.sleep_delay; }
@@ -178,6 +194,8 @@ fn rests(id: u32, state: State) -> bool {
     if (has(id, DYNAMIC)) { return sleeps(state); }
     return state.idle >= world.sleep_delay && !moves(state);
 }
+
+fn is_body(id: u32) -> bool { return (shapes[id].flags & (PRESENT | PART)) == PRESENT; }
 
 fn moves(state: State) -> bool {
     return length(state.velocity.xyz) > world.sleep_speed || length(state.spin.xyz) > world.sleep_spin;
@@ -189,10 +207,20 @@ fn solid_at(id: u32, center: vec3<f32>, rotation: vec4<f32>) -> Solid {
         return Solid(TRIANGLE, center, mat3x3<f32>(shape.offset, shape.own.xyz, shape.moments), shape.size, 0.0, shape.turn.xyz);
     }
     return Solid(shape.kind, center + rotate(rotation, shape.offset),
-        matrix(times(rotation, shape.turn)), shape.size, shape.radius, vec3<f32>(0.0));
+        matrix(times(rotation, shape.turn)), shape.size, shape.radius, vec3<f32>(f32(shape.hull)));
 }
 
-fn solid(id: u32) -> Solid { return solid_at(id, states[id].center, states[id].rotation); }
+fn solid(id: u32) -> Solid {
+    let body = shapes[id].body;
+    return solid_at(id, states[body].center, states[body].rotation);
+}
+
+// Where a shape is looked for: at its body, unless that has several.
+fn middle(id: u32) -> vec3<f32> {
+    let state = states[shapes[id].body];
+    if (!has(id, LOOSE)) { return state.center; }
+    return state.center + rotate(state.rotation, shapes[id].offset);
+}
 
 struct Bounds { center: vec3<f32>, half: vec3<f32>, }
 
@@ -206,7 +234,7 @@ fn bounds(id: u32) -> Bounds {
         return Bounds(s.center + 0.5 * (low + high), 0.5 * (high - low));
     }
     var half = vec3<f32>(s.radius);
-    if (s.kind == CUBOID) {
+    if (s.kind == CUBOID || s.kind == HULL) {
         half += abs(m[0]) * s.size.x + abs(m[1]) * s.size.y + abs(m[2]) * s.size.z;
     } else if (s.kind == CAPSULE) {
         half += abs(m[1]) * s.size.y;
@@ -230,7 +258,15 @@ fn bucket(cell: vec3<i32>) -> u32 {
 fn place(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= world.bodies) { return; }
+    atomicStore(&shares[i], bitcast<u32>(1.0));
     let shape = shapes[i];
+    if ((shape.flags & (PRESENT | LARGE)) == PRESENT) {
+        atomicAdd(&cells[bucket(cell_of(middle(i)))], 1u);
+    }
+    if ((shape.flags & PART) != 0u) {
+        bodies[i].dynamic = 0u;
+        return;
+    }
     let state = states[i];
     let dynamic = shape.flags & DYNAMIC;
     var body: SimBody;
@@ -246,16 +282,13 @@ fn place(@builtin(global_invocation_id) id: vec3<u32>) {
     bodies[i] = body;
     motions[i] = Motion(vec4<f32>(state.velocity.xyz, 0.0), vec4<f32>(state.spin.xyz, 0.0),
         vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    if ((shape.flags & (PRESENT | LARGE)) == PRESENT) {
-        atomicAdd(&cells[bucket(cell_of(state.center))], 1u);
-    }
 }
 
 @compute @workgroup_size(64)
 fn fill_cells(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= world.bodies || (shapes[i].flags & (PRESENT | LARGE)) != PRESENT) { return; }
-    let center = states[i].center;
+    let center = middle(i);
     members[atomicAdd(&cells[bucket(cell_of(center))], 1u)] = vec4<f32>(center, bitcast<f32>(i));
 }
 
@@ -268,7 +301,7 @@ fn may_touch(i: u32, j: u32) -> bool {
     let a = shapes[i];
     let b = shapes[j];
     // Of the bodies that no force moves, only sensors take notice.
-    if ((a.flags & DYNAMIC) == 0u && (b.flags & SENSOR) == 0u) { return false; }
+    if (((a.flags & DYNAMIC) == 0u && (b.flags & SENSOR) == 0u) || a.body == b.body) { return false; }
     return (b.flags & PRESENT) != 0u && (a.groups & b.mask) != 0u && (b.groups & a.mask) != 0u;
 }
 
@@ -311,8 +344,8 @@ fn size_if_dynamic(id: u32) -> f32 {
 // How much closer two bodies can come within the step, and how far apart
 // their contacts may start.
 fn reach_of(i: u32, j: u32) -> vec2<f32> {
-    let a = states[i];
-    let b = states[j];
+    let a = states[shapes[i].body];
+    let b = states[shapes[j].body];
     let size = min(size_if_dynamic(i), size_if_dynamic(j));
     let closing = world.dt * (distance(a.velocity.xyz, b.velocity.xyz) +
         length(a.spin.xyz) * shapes[i].outer + length(b.spin.xyz) * shapes[j].outer);
@@ -322,7 +355,7 @@ fn reach_of(i: u32, j: u32) -> vec2<f32> {
 // The most that `reach_of` gives for something that doesn't move.
 fn reach_alone(i: u32) -> f32 {
     let size = size_if_dynamic(i);
-    let state = states[i];
+    let state = states[shapes[i].body];
     let closing = world.dt * (length(state.velocity.xyz) + length(state.spin.xyz) * shapes[i].outer);
     return min(REACH, 0.5 * size) + min(closing, 0.25 * size);
 }
@@ -377,10 +410,10 @@ fn find_neighbors(@builtin(global_invocation_id) id: vec3<u32>) {
             insert(i, &count, j);
         }
         if (!has(i, LARGE)) {
-            let center = states[i].center;
+            let center = middle(i);
             let home = cell_of(center);
             // No other small body reaches farther than half a cell.
-            let near = shapes[i].outer + 0.5 * world.cell;
+            let near = shapes[i].far + 0.5 * world.cell;
             for (var at = 0; at < 27; at += 1) {
                 let cell = home + vec3<i32>(at % 3, at / 3 % 3, at / 9) - 1;
                 let bin = bucket(cell);
@@ -415,7 +448,14 @@ fn list_pairs(@builtin(global_invocation_id) id: vec3<u32>) {
     let end = min(starts[i + 1u], world.pair_capacity);
     for (var at = start; at < end; at += 1u) {
         let j = neighbors[i * NEIGHBORS + at - start];
-        pairs[at] = Pair(i, j, select(NO_COLOR, JOINED, are_joined(i, j)), NONE);
+        var a = i;
+        var b = j;
+        if (world.parts != 0u) {
+            a = shapes[i].body;
+            b = shapes[j].body;
+        }
+        let color = select(NO_COLOR, JOINED, are_joined(a, b));
+        pairs[at] = Pair(a | (i << 16u), b | (j << 16u), color, NONE);
     }
 }
 
@@ -433,16 +473,20 @@ fn find_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p >= pair_count()) { return; }
     let pair = pairs[p];
     if (pair.color == JOINED) { return; }
-    let one = states[pair.a];
-    let two = states[pair.b];
+    let body_a = body_in(pair.a);
+    let body_b = body_in(pair.b);
+    let shape_a = shape_in(pair.a);
+    let shape_b = shape_in(pair.b);
+    let one = states[body_a];
+    let two = states[body_b];
     var old_pair = Pair(0u, 0u, NO_COLOR, NONE);
-    for (var at = old_starts[pair.a]; at < min(old_starts[pair.a + 1u], world.pair_capacity); at += 1u) {
+    for (var at = old_starts[shape_a]; at < min(old_starts[shape_a + 1u], world.pair_capacity); at += 1u) {
         if (old_pairs[at].b == pair.b) { old_pair = old_pairs[at]; }
     }
     var color = old_pair.color;
     // Those in late colors look for an earlier one now and then.
-    if (color > 7u && ((p ^ world.step) & 7u) == 0u) { color = NO_COLOR; }
-    if (old_pair.row != NONE && rests(pair.a, one) && rests(pair.b, two)) {
+    if ((color > 7u && ((p ^ world.step) & 7u) == 0u) || color >= MARKED) { color = NO_COLOR; }
+    if (old_pair.row != NONE && rests(body_a, one) && rests(body_b, two)) {
         // Nothing changes, but the impulses are needed when they wake up.
         let row = atomicAdd(&status.contacts, 1u);
         if (row >= world.row_capacity) {
@@ -458,15 +502,15 @@ fn find_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
         pairs[p].color = color;
         return;
     }
-    let first = solid(pair.a);
-    let second = solid(pair.b);
-    if (has(pair.b, SENSOR)) {
-        if (apart(first, second).gap <= 0.0) { pairs[p].color = SENSED; }
+    let first = solid(shape_a);
+    let second = solid(shape_b);
+    if (has(shape_b, SENSOR)) {
+        if (apart_any(first, second).gap <= 0.0) { pairs[p].color = SENSED; }
         return;
     }
-    let size = min(size_if_dynamic(pair.a), size_if_dynamic(pair.b));
-    let reach = reach_of(pair.a, pair.b);
-    var m = touch(first, second, reach.y, reach.x);
+    let size = min(size_if_dynamic(shape_a), size_if_dynamic(shape_b));
+    let reach = reach_of(shape_a, shape_b);
+    var m = touch_any(first, second, reach.y, reach.x);
     if (m.count == 0u) { return; }
     let kept = keep(&m, 2.0 * min(SLOP, 0.1 * size));
     let place_in_rows = atomicAdd(&status.contacts, 1u);
@@ -476,18 +520,18 @@ fn find_contacts(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     var row: Row;
-    row.a = pair.a;
-    row.b = pair.b;
+    row.a = body_a;
+    row.b = body_b;
     row.count = kept.count;
     row.normal = m.normal;
-    row.friction = sqrt(shapes[pair.a].friction * shapes[pair.b].friction);
-    row.restitution = max(shapes[pair.a].restitution, shapes[pair.b].restitution);
-    let roll_a = rolls(pair.a, first);
-    let roll_b = rolls(pair.b, second);
+    row.friction = sqrt(shapes[shape_a].friction * shapes[shape_b].friction);
+    row.restitution = max(shapes[shape_a].restitution, shapes[shape_b].restitution);
+    let roll_a = rolls(shape_a, first);
+    let roll_b = rolls(shape_b, second);
     row.around_a = roll_a.xyz;
     row.around_b = roll_b.xyz;
     row.turns = u32(roll_a.w != 0.0) | (u32(roll_b.w != 0.0) << 1u);
-    row.both = shapes[pair.a].flags & shapes[pair.b].flags & DYNAMIC;
+    row.both = shapes[shape_a].flags & shapes[shape_b].flags & DYNAMIC;
     for (var at = 0u; at < kept.count; at += 1u) {
         let place = m.places[kept.points[at]];
         let arm_a = place - one.center;
@@ -536,13 +580,15 @@ fn keep_colors(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pair_count()) { return; }
     let pair = pairs[id.x];
     if (pair.row == NONE) { return; }
-    atomicAdd(&company[2u * pair.a], 1u);
-    atomicAdd(&company[2u * pair.b], 1u);
+    let a = body_in(pair.a);
+    let b = body_in(pair.b);
+    atomicAdd(&company[2u * a], 1u);
+    atomicAdd(&company[2u * b], 1u);
     let color = pair.color;
     if (color == NO_COLOR) { return; }
     let bit = 1u << color;
-    if (has(pair.a, DYNAMIC)) { atomicOr(&marks[2u * pair.a], bit); }
-    if (has(pair.b, DYNAMIC)) { atomicOr(&marks[2u * pair.b], bit); }
+    if (has(a, DYNAMIC)) { atomicOr(&marks[2u * a], bit); }
+    if (has(b, DYNAMIC)) { atomicOr(&marks[2u * b], bit); }
 }
 
 // Get the joints ready. They count like contacts for the sleep of bodies, so
@@ -574,7 +620,7 @@ const SPREAD: u32 = 16u;
 @compute @workgroup_size(64)
 fn find_movers(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if (i >= world.bodies || !has(i, PRESENT)) { return; }
+    if (i >= world.bodies || !is_body(i)) { return; }
     let state = states[i];
     // Also one whose support is gone, or that is newly touched.
     let count = f32(atomicLoad(&company[2u * i]));
@@ -589,7 +635,7 @@ fn find_movers(@builtin(global_invocation_id) id: vec3<u32>) {
 fn spread_wake(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pair_count()) { return; }
         let pair = pairs[id.x];
-    if (pair.row != NONE) { wake_each_other(pair.a, pair.b); }
+    if (pair.row != NONE) { wake_each_other(body_in(pair.a), body_in(pair.b)); }
 }
 
 @compute @workgroup_size(64)
@@ -610,7 +656,7 @@ fn wake_each_other(i: u32, j: u32) {
 @compute @workgroup_size(64)
 fn put_to_sleep(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if (i >= world.bodies || !has(i, DYNAMIC)) { return; }
+    if (i >= world.bodies || !has(i, DYNAMIC) || has(i, PART)) { return; }
     let sleeping = atomicLoad(&company[2u * i + 1u]) == 0u;
     states[i].velocity.w = f32(sleeping);
     if (!sleeping) { return; }
@@ -624,16 +670,16 @@ fn put_to_sleep(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 fn is_solved(pair: Pair) -> bool {
-    return pair.row != NONE && (bodies[pair.a].dynamic != 0u || bodies[pair.b].dynamic != 0u);
+    return pair.row != NONE && (bodies[body_in(pair.a)].dynamic != 0u || bodies[body_in(pair.b)].dynamic != 0u);
 }
 
 // Every number once for each pair of a round, and larger in later rounds.
 fn bid(pair: u32, round: u32) -> u32 {
-    var h = (pair + 1u) ^ ((round * 0x9e3779u) & 0x3ffffffu);
-    h = (h * 0x2545f5u) & 0x3ffffffu;
-    h ^= h >> 13u;
-    h = (h * 0x1b873bu) & 0x3ffffffu;
-    return ((round + 1u) << 26u) | h;
+    var h = (pair + 1u) ^ ((round * 0x9e3779u) & 0xffffffu);
+    h = (h * 0x2545f5u) & 0xffffffu;
+    h ^= h >> 12u;
+    h = (h * 0x1b873bu) & 0xffffffu;
+    return ((round + 1u) << 24u) | h;
 }
 
 // Whether the pair still needs a color.
@@ -641,8 +687,10 @@ fn bid_for(at: u32, round: u32) -> bool {
     let pair = pairs[at];
     if (pair.row == NONE || pair.color != NO_COLOR) { return false; }
     let own = bid(at, round);
-    if (has(pair.a, DYNAMIC)) { atomicMax(&marks[2u * pair.a + 1u], own); }
-    if (has(pair.b, DYNAMIC)) { atomicMax(&marks[2u * pair.b + 1u], own); }
+    let a = body_in(pair.a);
+    let b = body_in(pair.b);
+    if (has(a, DYNAMIC)) { atomicMax(&marks[2u * a + 1u], own); }
+    if (has(b, DYNAMIC)) { atomicMax(&marks[2u * b + 1u], own); }
     return true;
 }
 
@@ -652,19 +700,27 @@ fn take(at: u32, round: u32) {
     let own = bid(at, round);
     var used = 0u;
     var wins = true;
-    if (has(pair.a, DYNAMIC)) {
-        wins = wins && atomicLoad(&marks[2u * pair.a + 1u]) == own;
-        used |= atomicLoad(&marks[2u * pair.a]);
+    let a = body_in(pair.a);
+    let b = body_in(pair.b);
+    if (has(a, DYNAMIC)) {
+        wins = wins && atomicLoad(&marks[2u * a + 1u]) == own;
+        used |= atomicLoad(&marks[2u * a]);
     }
-    if (has(pair.b, DYNAMIC)) {
-        wins = wins && atomicLoad(&marks[2u * pair.b + 1u]) == own;
-        used |= atomicLoad(&marks[2u * pair.b]);
+    if (has(b, DYNAMIC)) {
+        wins = wins && atomicLoad(&marks[2u * b + 1u]) == own;
+        used |= atomicLoad(&marks[2u * b]);
     }
-    if (!wins || used == NONE) { return; }
+    if (!wins) { return; }
+    if (used == NONE) {
+        // Those that win in the same round share no body, and so they can be
+        // a color of their own.
+        if (round >= FIRST_FREE) { pairs[at].color = MARKED + round - FIRST_FREE; }
+        return;
+    }
     let color = firstTrailingBit(~used);
     pairs[at].color = color;
-    if (has(pair.a, DYNAMIC)) { atomicOr(&marks[2u * pair.a], 1u << color); }
-    if (has(pair.b, DYNAMIC)) { atomicOr(&marks[2u * pair.b], 1u << color); }
+    if (has(a, DYNAMIC)) { atomicOr(&marks[2u * a], 1u << color); }
+    if (has(b, DYNAMIC)) { atomicOr(&marks[2u * b], 1u << color); }
 }
 
 @compute @workgroup_size(64)
@@ -685,6 +741,8 @@ fn list_late(@builtin(global_invocation_id) id: vec3<u32>) {
     if (pair.row != NONE && pair.color == NO_COLOR) { order[atomicAdd(&status.late, 1u)] = id.x; }
 }
 
+// The rounds from here on have a color each.
+const FIRST_FREE: u32 = 8u;
 const LANES: u32 = 256u;
 var<workgroup> late_count: u32;
 var<workgroup> someone_bids: atomic<u32>;
@@ -695,7 +753,7 @@ fn color_late(@builtin(local_invocation_index) lane: u32) {
     if (lane == 0u) { late_count = atomicLoad(&status.late); }
     let count = workgroupUniformLoad(&late_count);
     if (count == 0u) { return; }
-    for (var round = pass_number.x; round < 63u; round += 1u) {
+    for (var round = pass_number.x; round < FIRST_FREE + COLORS - MARKED; round += 1u) {
         for (var start = 0u; start < count; start += LANES) {
             if (start + lane < count && bid_for(order[start + lane], round)) { atomicStore(&someone_bids, 1u); }
         }
@@ -764,7 +822,7 @@ fn turned(id: u32) -> vec3<f32> {
 struct Path { shift: vec3<f32>, turn: vec3<f32>, }
 
 fn on_way(id: u32, path: Path, share: f32) -> Solid {
-    let state = states[id];
+    let state = states[shapes[id].body];
     return solid_at(id, state.center + share * path.shift, normalize(times(turn_by(share * path.turn), state.rotation)));
 }
 
@@ -772,10 +830,11 @@ fn on_way(id: u32, path: Path, share: f32) -> Solid {
 // deep into it, or 1. Bodies that only graze each other are left to the
 // solver, like in sweep.rs.
 fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
-    let other = Path(motions[j].shift.xyz, turned(j));
+    let body = shapes[j].body;
+    let other = Path(motions[body].shift.xyz, turned(body));
     let inner = shapes[i].inner;
     let shift = own.shift - other.shift;
-    let between = distance(states[i].center, states[j].center);
+    let between = distance(states[shapes[i].body].center, states[body].center);
     let outer = shapes[i].outer;
     // Of the other body only what this one can reach matters.
     let other_outer = min(shapes[j].outer, between + outer + length(shift));
@@ -795,7 +854,7 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
     var known_since = false;
     for (var round = 0u; round < 96u; round += 1u) {
         if (share >= before) { return 1.0; }
-        let found = apart(on_way(i, own, share), on_way(j, other, share));
+        let found = apart_any(on_way(i, own, share), on_way(j, other, share));
         if (found.gap <= -deep) {
             // Bodies that start in each other are free to leave.
             if (round == 0u || since < 0.0) { return 1.0; }
@@ -823,34 +882,39 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
 fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= world.bodies) { return; }
-    atomicStore(&shares[i], bitcast<u32>(1.0));
     let needed = PRESENT | DYNAMIC | CONTINUOUS;
     if ((shapes[i].flags & needed) != needed) { return; }
-    let path = Path(motions[i].shift.xyz, turned(i));
+    let body = shapes[i].body;
+    let path = Path(motions[body].shift.xyz, turned(body));
     var share = 1.0;
     for (var at = 0u; at < world.large; at += 1u) {
         let j = large[at];
-        if (j != i && !has(j, SENSOR) && may_touch(i, j) && !are_joined(i, j)) { share = min(share, first_hit(i, path, j, share)); }
+        if (j != i && !has(j, SENSOR) && may_touch(i, j) && !are_joined(body, shapes[j].body)) { share = min(share, first_hit(i, path, j, share)); }
     }
     let inner = shapes[i].inner;
     let far = length(path.shift);
     if (far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
-        let box = Bounds(states[i].center + 0.5 * path.shift, 0.5 * abs(path.shift) + shapes[i].outer + SLOP);
+        let box = Bounds(states[body].center + 0.5 * path.shift, 0.5 * abs(path.shift) + shapes[i].outer + SLOP);
         for (var node = 0u; node < world.tree_nodes;) {
             let found = visit(node, box);
             node = found.next;
             let j = found.triangle;
-            if (j != NONE && !has(j, SENSOR) && may_touch(i, j) && !are_joined(i, j)) { share = min(share, first_hit(i, path, j, share)); }
+            if (j != NONE && !has(j, SENSOR) && may_touch(i, j) && !are_joined(body, shapes[j].body)) { share = min(share, first_hit(i, path, j, share)); }
         }
     }
     if (!has(i, LARGE) && far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
         // All cells near the way. One is passed at most every half cell.
-        let stops = u32(min(ceil(2.0 * far / world.cell), 256.0));
+        let swings = select(0.0, length(path.turn) * length(shapes[i].offset), has(i, LOOSE));
+        let stops = u32(min(ceil(2.0 * (far + swings) / world.cell), 256.0));
         var last = vec3<i32>(0x7fffffff);
         for (var stop = 0u; stop <= stops; stop += 1u) {
             let along = f32(stop) / f32(max(stops, 1u));
             if (along > share) { break; }
-            let home = cell_of(states[i].center + along * path.shift);
+            var place = states[body].center + along * path.shift;
+            if (has(i, LOOSE)) {
+                place += rotate(turn_by(along * path.turn), rotate(states[body].rotation, shapes[i].offset));
+            }
+            let home = cell_of(place);
             if (all(home == last)) { continue; }
             for (var at = 0; at < 27; at += 1) {
                 let cell = home + vec3<i32>(at % 3, at / 3 % 3, at / 9) - 1;
@@ -859,14 +923,14 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
                 let bin = bucket(cell);
                 for (var k = cell_start(bin); k < atomicLoad(&cells[bin]); k += 1u) {
                     let j = bitcast<u32>(members[k].w);
-                    if (j == i || any(cell_of(members[k].xyz) != cell) || has(j, SENSOR) || !may_touch(i, j) || are_joined(i, j)) { continue; }
+                    if (j == i || any(cell_of(members[k].xyz) != cell) || has(j, SENSOR) || !may_touch(i, j) || are_joined(body, shapes[j].body)) { continue; }
                     share = min(share, first_hit(i, path, j, share));
                 }
             }
             last = home;
         }
     }
-        atomicStore(&shares[i], bitcast<u32>(share));
+    atomicMin(&shares[body], bitcast<u32>(share));
 }
 
 // Joined bodies stop together, or their joints would open. The bits of
@@ -886,7 +950,7 @@ fn is_number(v: vec4<f32>) -> bool { return all(abs(v) <= vec4<f32>(3.0e38)); }
 @compute @workgroup_size(64)
 fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if (i >= world.bodies || !has(i, PRESENT)) { return; }
+    if (i >= world.bodies || !is_body(i)) { return; }
     let motion = motions[i];
     if (!is_number(motion.velocity) || !is_number(motion.spin) || !is_number(motion.shift) || !is_number(motion.turn)) {
         atomicAdd(&status.broken, 1u);
@@ -917,11 +981,11 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
 fn list_touches(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pair_count()) { return; }
     let pair = pairs[id.x];
-    var touching = Touch(pair.a, pair.b, 0.0, 1u, vec3<f32>(0.0), vec3<f32>(0.0));
+    var touching = Touch(body_in(pair.a), body_in(pair.b), 0.0, 1u, vec3<f32>(0.0), vec3<f32>(0.0));
     if (pair.row == NONE) {
         if (pair.color != SENSED) { return; }
     } else {
-        if (!has(pair.a, EVENTS) && !has(pair.b, EVENTS)) { return; }
+        if (!has(shape_in(pair.a), EVENTS) && !has(shape_in(pair.b), EVENTS)) { return; }
         let row = rows[pair.row];
         var least = 1.0e30;
         var middle = vec3<f32>(0.0);
@@ -935,7 +999,7 @@ fn list_touches(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         if (least > SLOP && touching.impulse <= 0.0) { return; }
         if (touching.impulse > 0.0) { middle = pushed / touching.impulse; }
-        touching.point = states[pair.a].center + middle;
+        touching.point = states[touching.a].center + middle;
         touching.normal = row.normal;
         touching.sensed = 0u;
     }

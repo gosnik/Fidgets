@@ -1,5 +1,6 @@
 //! Worlds that are computed on a GPU.
 
+mod hull;
 mod joint;
 mod readback;
 mod solve;
