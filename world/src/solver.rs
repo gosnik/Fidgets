@@ -4,6 +4,7 @@ use crate::{
     Quat, Vec3,
     contact::{Block, Contact, LANES, Rolls, Row},
     joint::{JointSim, JointState},
+    matter::{Around, Matter},
     threads::{Pool, Shared},
 };
 use glam::{DMat3, DQuat, DVec3};
@@ -425,6 +426,7 @@ impl Solver {
         settings: &StepSettings,
         contacts: &mut [Option<Contact>],
         joint_states: &mut crate::slots::Slots<JointState>,
+        mut matter: Option<(&mut Matter, Vec3)>,
     ) {
         let (bodies, members) = (&self.bodies, &self.members);
         let (batches, joint_batches) = (&self.batches, &self.joint_batches);
@@ -466,6 +468,7 @@ impl Solver {
                     }
                 });
             };
+        let around = Around { bodies, motions: &motions, resists: &resists };
         let step = settings.substep;
         let turned = AtomicBool::new(false);
         // SAFETY: the inertias are only read while constraints are at work.
@@ -479,8 +482,15 @@ impl Solver {
             each_body(pool, &|body, motion, resist| body.accelerate(motion, resist, step));
             each_joint(pool, &|joint| unsafe { joint.warm_start(&motions) });
             each_block(pool, &|block| unsafe { block.warm_start(&motions) });
+            if let Some((matter, gravity)) = &mut matter {
+                matter.begin(pool, &around, *gravity, step);
+            }
             each_joint(pool, &|joint| unsafe { joint.solve(&motions, settings, true) });
             each_block(pool, &|block| unsafe { block.solve(&motions, settings, true) });
+            if let Some((matter, _)) = &mut matter {
+                matter.solve(pool, &around, settings, true);
+                matter.advance(pool, &around, step);
+            }
             each_body(pool, &|body, motion, resist| {
                 body.advance(motion, step);
                 if body.follow(motion, resist) {
@@ -490,6 +500,9 @@ impl Solver {
             refresh(pool);
             each_joint(pool, &|joint| unsafe { joint.solve(&motions, settings, false) });
             each_block(pool, &|block| unsafe { block.solve(&motions, settings, false) });
+            if let Some((matter, _)) = &mut matter {
+                matter.solve(pool, &around, settings, false);
+            }
         }
         each_block(pool, &|block| unsafe { block.bounce(&motions, settings) });
 

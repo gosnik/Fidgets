@@ -6,6 +6,7 @@ use crate::{
     body::{AWAKE, ColliderState, RigidBody},
     contact::{Contact, Row, rolls},
     joint::{JointSim, JointState},
+    matter::Matter,
     slots::Slots,
     solver::{Motion, SimBody, Softness, Solver, StepSettings},
     sweep::{Sweep, speculation, time_of_impact},
@@ -174,6 +175,7 @@ pub struct World {
     last_events: Vec<Event>,
     pool: Pool,
     solver: Solver,
+    pub(crate) matter: Matter,
     index: Vec<u32>,
     last_substep: f32,
     timings: Timings,
@@ -290,6 +292,7 @@ impl World {
             last_events: Vec::new(),
             pool: Pool::new(threads(settings.threads)),
             solver: Solver::default(),
+            matter: Matter::default(),
             index: Vec::new(),
             last_substep: 0.0,
             timings: Timings::default(),
@@ -361,6 +364,7 @@ impl World {
         for slot in self.bodies.at(body.slot).joints.clone() {
             self.remove_joint_slot(slot);
         }
+        self.matter.forget(body.slot);
         self.bodies.remove(body.slot, body.generation);
         Ok(())
     }
@@ -911,7 +915,8 @@ impl World {
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(Error::InvalidInput("a step takes up to a second"));
         }
-        let crowd = self.bodies.iter().filter(|(_, body)| body.is_awake()).count();
+        let crowd = self.bodies.iter().filter(|(_, body)| body.is_awake()).count()
+            + self.matter.positions.len() / 4;
         let mut pool = std::mem::replace(&mut self.pool, Pool::new(1));
         pool.set_awake(crowd >= CROWD);
         let result = self.step_with(&mut pool, dt);
@@ -925,6 +930,15 @@ impl World {
         self.find_pairs(pool);
         let pairs = clock.elapsed();
 
+        if !self.matter.is_empty() || !self.matter.woken.is_empty() {
+            self.matter.wake_near(&self.bodies, &self.colliders, dt);
+            for slot in std::mem::take(&mut self.matter.woken) {
+                // It may be gone by now.
+                if self.bodies.iter().any(|(at, _)| at == slot) {
+                    self.wake_slot(slot);
+                }
+            }
+        }
         let mut active = self.active_contacts();
         self.update_contacts(pool, &active, dt);
         active.retain(|&at| {
@@ -950,21 +964,42 @@ impl World {
             (collider.pose, rolls(collider, self.bodies.at(collider.body)))
         };
         solver.prepare(pool, &settings, &self.contacts, &self.index, &rolling);
-        solver.solve(pool, &settings, &mut self.contacts, &mut self.joints);
+        let gravity = self.settings.gravity;
+        let matter = if self.matter.is_empty() {
+            None
+        } else {
+            let (bodies, colliders) = (&self.bodies, &self.colliders);
+            self.matter.prepare(
+                pool,
+                bodies,
+                colliders,
+                &self.tree,
+                &self.index,
+                &settings,
+                gravity,
+            );
+            Some((&mut self.matter, gravity))
+        };
+        solver.solve(pool, &settings, &mut self.contacts, &mut self.joints, matter);
         let solve = clock.elapsed();
 
-        let valid = solver.motions.iter().all(|motion| {
-            [motion.velocity, motion.spin, motion.shift, motion.turn]
-                .iter()
-                .flatten()
-                .all(|value| value.is_finite())
-        });
+        let valid = self.matter.finish(self.settings.sleep, dt);
+        let valid = valid
+            && solver.motions.iter().all(|motion| {
+                [motion.velocity, motion.spin, motion.shift, motion.turn]
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite())
+            });
         if valid {
             self.finish(pool, &solver, dt);
         }
         self.solver = solver;
         self.last_substep = substep;
         if !valid {
+            if !self.matter.is_empty() {
+                self.matter.undo();
+            }
             return Err(Error::Diverged);
         }
         self.report_contacts(&active);
@@ -1007,7 +1042,7 @@ impl World {
     #[cfg(all(test, feature = "gpu"))]
     pub(crate) fn solve_ready(&mut self, settings: &StepSettings) -> &Solver {
         let mut solver = std::mem::take(&mut self.solver);
-        solver.solve(&mut Pool::new(1), settings, &mut self.contacts, &mut self.joints);
+        solver.solve(&mut Pool::new(1), settings, &mut self.contacts, &mut self.joints, None);
         self.solver = solver;
         &self.solver
     }
@@ -1467,13 +1502,16 @@ impl World {
                 if slow && desc.can_sleep && body.is_dynamic() { body.idle + dt } else { 0.0 };
             any |= body.idle >= sleep.delay;
         }
+        any |= self.matter.awake_pieces().any(|(_, idle)| idle >= sleep.delay);
         if !any {
             return;
         }
         // Join bodies that touch, by the root of the tree that each is in.
         let count = self.solver.bodies.len();
-        let mut parents: Vec<u32> = (0..count as u32).collect();
-        let mut restless = vec![false; count];
+        // Pieces of matter come after the bodies.
+        let all = count + self.matter.piece_count();
+        let mut parents: Vec<u32> = (0..all as u32).collect();
+        let mut restless = vec![false; all];
         let mut join = |slots: [u32; 2]| {
             let [a, b] = slots.map(|slot| self.index[slot as usize]);
             let dynamic = |at: u32| self.solver.bodies[at as usize].dynamic;
@@ -1501,14 +1539,47 @@ impl World {
             }
         }
         self.joints.iter().for_each(|(_, joint)| join(joint.slots));
-        let mut awake = vec![false; count];
+        let body_links = self.matter.body_links();
+        for &(piece, sim) in &body_links {
+            let piece = count as u32 + piece;
+            let sim_body = &self.solver.bodies[sim as usize];
+            if sim_body.dynamic {
+                let (a, b) = (root(&mut parents, piece), root(&mut parents, sim));
+                parents[a.max(b) as usize] = a.min(b);
+            } else if (sim_body.velocity, sim_body.spin) != (Vec3::ZERO, Vec3::ZERO) {
+                restless[piece as usize] = true;
+            }
+        }
+        for (a, b) in self.matter.piece_links() {
+            let [a, b] = [a, b].map(|piece| root(&mut parents, count as u32 + piece));
+            parents[a.max(b) as usize] = a.min(b);
+        }
+        let mut awake = vec![false; all];
+        for (piece, idle) in self.matter.awake_pieces() {
+            let at = count as u32 + piece;
+            if restless[at as usize] || idle < sleep.delay {
+                awake[root(&mut parents, at) as usize] = true;
+            }
+        }
         for at in 1..count {
             let body = self.bodies.at(self.solver.bodies[at].slot);
             if restless[at] || body.idle < sleep.delay {
                 awake[root(&mut parents, at as u32) as usize] = true;
             }
         }
-        let mut islands: Vec<Vec<u32>> = vec![Vec::new(); count];
+        let resting: Vec<u32> = self
+            .matter
+            .awake_pieces()
+            .map(|(piece, _)| piece)
+            .filter(|&piece| !awake[root(&mut parents, count as u32 + piece) as usize])
+            .collect();
+        for piece in resting {
+            let own = body_links.iter().filter(|link| link.0 == piece);
+            let bodies = own.map(|link| &self.solver.bodies[link.1 as usize]);
+            let bodies = bodies.filter(|body| body.dynamic).map(|body| body.slot).collect();
+            self.matter.sleep(piece, bodies);
+        }
+        let mut islands: Vec<Vec<u32>> = vec![Vec::new(); all];
         for at in 1..count {
             let root = root(&mut parents, at as u32) as usize;
             if !awake[root] && self.solver.bodies[at].dynamic {

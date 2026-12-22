@@ -26,6 +26,7 @@ mod contact;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 mod joint;
+mod matter;
 mod near;
 mod query;
 mod seams;
@@ -39,6 +40,7 @@ mod world;
 pub use body::{Body, BodyHandle, BodyKind, Collider, ColliderHandle, Filter, JointHandle};
 pub use character::{Character, CharacterSettings, Ground};
 pub use joint::{Joint, JointKind, Motor, Spring};
+pub use matter::{Grains, MatterHandle, Points, Slime, Soft, SoftSpring, fill_box};
 pub use parry3d::{
     self,
     math::{Mat3, Vec3},
