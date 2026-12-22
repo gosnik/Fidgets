@@ -1,0 +1,16 @@
+[package]
+name = "fidgets-avian-bench"
+version = "0.1.0"
+publish = false
+default-run = "fidgets-avian-bench"
+edition = "2024"
+
+[dependencies]
+fidgets-physics = { path = "../.." }
+avian3d = "=0.8.0"
+bevy = "=0.20.1"
+pollster = "0.4"
+wgpu = "=30.0.2"
+
+[profile.release]
+strip = "symbols"
