@@ -35,7 +35,8 @@ struct Params {
 @group(0) @binding(0) var<storage, read> grains: array<Grain>;
 // Accepted states, then the states in work.
 @group(0) @binding(1) var<storage, read_write> states: array<State>;
-// Cell starts, cell entries and two halves of contact range ends.
+// Cell starts, cell entries, two halves of contact range ends, then the cells
+// that the grains span, the number of solids near them and their indices.
 @group(0) @binding(2) var<storage, read_write> index: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> contacts: array<Contact>;
 // Accepted solids, solids in work, then the triangles of a coupled soft body.
@@ -68,8 +69,10 @@ const MAX_SURFACE_CONTACTS = 32u;
 
 fn fail(reason: u32) { atomicOr(&status[FAULT], reason); }
 fn live() -> bool { return atomicLoad(&status[FAULT]) == 0u; }
-// Tells which prefix sum to skip. The accepted ranges are sums already.
-fn scan_skipped() -> bool { return batch.half == atomicLoad(&status[HALF]) + 1u; }
+// New contact ranges go to the half that the accepted ones don't use.
+fn scan_base() -> u32 {
+    return batch.base + batch.half * (1u - atomicLoad(&status[HALF])) * params.counts.x;
+}
 
 fn finite(v: vec3f) -> bool { return all(abs(v) <= vec3f(3.4e38)); }
 fn work(slot: u32) -> u32 { return params.counts.x + slot; }
@@ -90,6 +93,11 @@ fn hash(cell: vec3i) -> u32 {
 }
 fn entries_base() -> u32 { return params.counts.z + 1u; }
 fn ranges_base(half: u32) -> u32 { return entries_base() + (1u + half) * params.counts.x; }
+
+fn near_base() -> u32 { return ranges_base(2u); }
+fn near_count() -> u32 { return atomicLoad(&index[near_base() + 6u]); }
+fn near_solid(place: u32) -> u32 { return atomicLoad(&index[near_base() + 7u + place]); }
+const CELL_SHIFT = 0x40000000u;
 
 fn range_of(half: u32, slot: u32) -> vec2u {
     let base = ranges_base(half) + slot;
@@ -119,11 +127,42 @@ fn grain_begin(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(64)
 fn grain_clear_cells(@builtin(global_invocation_id) id: vec3u) {
     if (id.x <= params.counts.z) { atomicStore(&index[id.x], 0u); }
+    if (id.x == 0u) {
+        for (var i = 0u; i < 3u; i++) {
+            atomicStore(&index[near_base() + i], 0xffffffffu);
+            atomicStore(&index[near_base() + 3u + i], 0u);
+        }
+        atomicStore(&index[near_base() + 6u], 0u);
+    }
 }
 @compute @workgroup_size(64)
 fn grain_count_cells(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= params.counts.x || grains[id.x].generation == 0u) { return; }
-    atomicAdd(&index[hash(cell_of(states[work(id.x)].position.xyz))], 1u);
+    let cell = cell_of(states[work(id.x)].position.xyz);
+    atomicAdd(&index[hash(cell)], 1u);
+    let shifted = bitcast<vec3u>(cell) + CELL_SHIFT;
+    for (var i = 0u; i < 3u; i++) {
+        atomicMin(&index[near_base() + i], shifted[i]);
+        atomicMax(&index[near_base() + 3u + i], shifted[i]);
+    }
+}
+// List the solids that a grain could touch, so that the grains look at no others.
+@compute @workgroup_size(64)
+fn grain_near_solids(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= params.counts.y) { return; }
+    let solid = solids[solid_work(id.x)];
+    if (solid.filter_bits.w == 0u) { return; }
+    var cells: array<vec3f, 2>;
+    for (var i = 0u; i < 6u; i++) {
+        cells[i / 3u][i % 3u] = f32(bitcast<i32>(atomicLoad(&index[near_base() + i]) - CELL_SHIFT));
+    }
+    let size = 2.0 * params.radii.y;
+    let apart = solid.position_shape.xyz - clamp(solid.position_shape.xyz, cells[0] * size, (cells[1] + 1.0) * size);
+    // The margin covers those of the contact tests and the rounding here.
+    let reach = solid.half_radius.w + params.radii.y + 0.02;
+    if (dot(apart, apart) > reach * reach && !fast_solid(solid)) { return; }
+    let place = atomicAdd(&index[near_base() + 6u], 1u);
+    atomicStore(&index[near_base() + 7u + place], id.x);
 }
 // Leaves the start of every cell in its own word.
 @compute @workgroup_size(64)
@@ -289,7 +328,9 @@ fn visit(slot: u32, mode: u32, first: u32) -> u32 {
             count++;
         }
     }
-    for (var other = 0u; other < params.counts.y; other++) {
+    let near = near_count();
+    for (var place = 0u; place < near; place++) {
+        let other = near_solid(place);
         let solid = solids[solid_work(other)];
         if (solid.filter_bits.w == 0u || !allowed(bits, solid.filter_bits.xyz)) { continue; }
         let touch = touch_solid(slot, other);
@@ -353,18 +394,25 @@ fn visit(slot: u32, mode: u32, first: u32) -> u32 {
     return count;
 }
 
+fn solid_motion(solid: Solid) -> f32 {
+    let speed = length(solid.velocity_mass.xyz) + length(solid.spin_friction.xyz) * solid.half_radius.w;
+    return params.gravity_dt.w * speed;
+}
+fn fast_solid(solid: Solid) -> bool { return !(solid_motion(solid) <= params.limits.z * params.radii.x); }
+
 // Whether a solid that moves too far for one step could reach the grain.
 fn check_solid_travel(slot: u32) {
     let state = states[work(slot)];
     let dt = params.gravity_dt.w;
     let fall = length(params.gravity_dt.xyz) * dt;
     let bits = grain_filter(grains[slot]);
-    for (var other = 0u; other < params.counts.y; other++) {
+    let near = near_count();
+    for (var place = 0u; place < near; place++) {
+        let other = near_solid(place);
         let solid = solids[solid_work(other)];
         let radius = solid.half_radius.w;
-        let speed = length(solid.velocity_mass.xyz) + length(solid.spin_friction.xyz) * radius;
-        let motion = dt * speed;
-        if (motion <= params.limits.z * params.radii.x || solid.filter_bits.w == 0u) { continue; }
+        if (!fast_solid(solid)) { continue; }
+        let motion = solid_motion(solid);
         let reach = radius + grains[slot].radius + motion
             + dt * (length(state.velocity.xyz) + fall) + fall * dt;
         let delta = solid.position_shape.xyz - state.position.xyz;
@@ -427,6 +475,21 @@ fn add_fixed(at: u32, value: f32) {
     }
     let carry = u32(atomicAdd(&reactions[at], split.x) > 0xffffffffu - split.x);
     atomicAdd(&reactions[at + 1u], split.y + carry);
+}
+// Three sums in a row. Waiting for each carry before the next would take longer.
+fn add_fixed3(at: u32, value: vec3f) {
+    var low: vec3u;
+    var high: vec3u;
+    var before: vec3u;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let split = fixed_split(value[axis]);
+        if (split.z == 0u) { fail(NONFINITE); }
+        low[axis] = split.x;
+        high[axis] = split.y;
+        before[axis] = atomicAdd(&reactions[at + 2u * axis], split.x);
+    }
+    let carry = vec3u(before > vec3u(0xffffffffu) - low);
+    for (var axis = 0u; axis < 3u; axis++) { atomicAdd(&reactions[at + 2u * axis + 1u], high[axis] + carry[axis]); }
 }
 fn read_fixed(at: u32) -> f32 {
     return fixed_value(vec2u(atomicLoad(&reactions[at]), atomicLoad(&reactions[at + 1u])));
@@ -562,10 +625,8 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
             let arm = touch.point - solids[solid_work(other)].position_shape.xyz;
             let reaction = -own * params.radii.z;
             let torque = cross(arm, reaction);
-            for (var axis = 0u; axis < 3u; axis++) {
-                add_fixed(16u * other + 2u * axis, reaction[axis]);
-                add_fixed(16u * other + 6u + 2u * axis, torque[axis]);
-            }
+            add_fixed3(16u * other, reaction);
+            add_fixed3(16u * other + 6u, torque);
             if (dynamic) {
                 add_fixed(16u * other + 12u, min(stiffening, 1.0e4));
                 add_fixed(16u * other + 14u, min(d * dt, 1.0e4));
@@ -576,7 +637,7 @@ fn grain_kick(@builtin(global_invocation_id) id: vec3u) {
                 if (triangle.inverse_masses[k] == 0.0 || weights[k] <= 0.0) { continue; }
                 let at = node_sums(triangle.nodes[k]);
                 let part = -own * (weights[k] * params.radii.z);
-                for (var axis = 0u; axis < 3u; axis++) { add_fixed(at + 2u * axis, part[axis]); }
+                add_fixed3(at, part);
                 add_fixed(at + 6u, min(stiffening, 1.0e4));
                 add_fixed(at + 8u, min(d * dt, 1.0e4));
             }

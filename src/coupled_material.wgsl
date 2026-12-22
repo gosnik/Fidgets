@@ -37,15 +37,32 @@ fn material_clear(@builtin(global_invocation_id) id: vec3u) {
     if (id.x < arrayLength(&material_sums)) { atomicStore(&material_sums[id.x], 0u); }
 }
 
+// Behind the sums: how many solids come near the grid, and their indices.
+fn near_solids() -> u32 { return grain_material_sums(params.sizes.z); }
+
+@compute @workgroup_size(64)
+fn material_near_solids(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= params.counts.y) { return; }
+    let solid = solids[params.counts.y + id.x];
+    if (!allowed(solid.filter_bits.xyz, vec3u(1u, NONE, 0u))) { return; }
+    let center = solid.position_shape.xyz;
+    let far = params.grid.xyz + vec3f(params.grid_size.xyz - 1u) * params.grid.w;
+    let offset = center - clamp(center, params.grid.xyz, far);
+    let reach = solid.half_radius.w + params.grid.w;
+    if (dot(offset, offset) > reach * reach) { return; }
+    atomicStore(&material_sums[near_solids() + 1u + atomicAdd(&material_sums[near_solids()], 1u)], id.x);
+}
+
 @compute @workgroup_size(64)
 fn material_find_solids(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= params.sizes.w || !live()) { return; }
     let mass = grid_nodes[id.x].w;
     if (mass <= 0.0) { return; }
     let point = grid_position(id.x);
-    for (var i = 0u; i < params.counts.y; i++) {
+    let near = atomicLoad(&material_sums[near_solids()]);
+    for (var place = 0u; place < near; place++) {
+        let i = atomicLoad(&material_sums[near_solids() + 1u + place]);
         let solid = solids[params.counts.y + i];
-        if (!allowed(solid.filter_bits.xyz, vec3u(1u, NONE, 0u))) { continue; }
         let offset = point - solid.position_shape.xyz;
         let reach = solid.half_radius.w + 0.5 * params.grid.w;
         if (dot(offset, offset) > reach * reach) { continue; }
@@ -105,13 +122,19 @@ fn material_dispatch() {
 }
 
 fn add_material(at: u32, value: vec3f) {
+    // Waiting for each carry before the next sum would take much longer.
+    var low: vec3u;
+    var high: vec3u;
+    var before: vec3u;
     for (var axis = 0u; axis < 3u; axis++) {
         let split = fixed_split(value[axis] * params.scales.x);
         if (split.z == 0u) { atomicOr(&report[FAULT], NONFINITE); }
-        let word = at + 2u * axis;
-        let carry = u32(atomicAdd(&material_sums[word], split.x) > 0xffffffffu - split.x);
-        atomicAdd(&material_sums[word + 1u], split.y + carry);
+        low[axis] = split.x;
+        high[axis] = split.y;
+        before[axis] = atomicAdd(&material_sums[at + 2u * axis], split.x);
     }
+    let carry = vec3u(before > vec3u(0xffffffffu) - low);
+    for (var axis = 0u; axis < 3u; axis++) { atomicAdd(&material_sums[at + 2u * axis + 1u], high[axis] + carry[axis]); }
 }
 fn take_material(at: u32) -> vec3f {
     var value: vec3f;
@@ -198,28 +221,29 @@ fn material_exchange(@builtin(global_invocation_id) id: vec3u) {
     }
 }
 
-@compute @workgroup_size(64)
-fn material_apply_nodes(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= params.sizes.w || atomicLoad(&material_sums[8u * id.x + 6u]) == 0u) { return; }
-    grid_nodes[id.x] += vec4f(take_material(8u * id.x) / grid_nodes[id.x].w, 0.0);
+fn apply_to_node(node: u32) {
+    if (atomicLoad(&material_sums[8u * node + 6u]) == 0u) { return; }
+    grid_nodes[node] += vec4f(take_material(8u * node) / grid_nodes[node].w, 0.0);
+}
+fn apply_to_body(index: u32) {
+    let at = body_sums(index);
+    if (atomicLoad(&material_sums[at + 12u]) == 0u) { return; }
+    let body = bodies[index];
+    bodies[index].velocity += vec4f(take_material(at) * body.velocity.w, 0.0);
+    bodies[index].spin += vec4f(inverse_inertia(body, take_material(at + 6u)), 0.0);
+}
+fn apply_to_grain(slot: u32) {
+    let at = grain_material_sums(slot);
+    if (atomicLoad(&material_sums[at + 12u]) == 0u) { return; }
+    let state = params.sizes.z + slot;
+    grain_states[state].velocity += vec4f(take_material(at) / grain_records[slot].mass, 0.0);
+    grain_states[state].spin += vec4f(take_material(at + 6u) / grain_records[slot].inertia, 0.0);
 }
 
+// Nodes, bodies and grains take what the contacts gave them.
 @compute @workgroup_size(64)
-fn material_apply_bodies(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= params.counts.x) { return; }
-    let at = body_sums(id.x);
-    if (atomicLoad(&material_sums[at + 12u]) == 0u) { return; }
-    let body = bodies[id.x];
-    bodies[id.x].velocity += vec4f(take_material(at) * body.velocity.w, 0.0);
-    bodies[id.x].spin += vec4f(inverse_inertia(body, take_material(at + 6u)), 0.0);
-}
-
-@compute @workgroup_size(64)
-fn material_apply_grains(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= params.sizes.z) { return; }
-    let at = grain_material_sums(id.x);
-    if (atomicLoad(&material_sums[at + 12u]) == 0u) { return; }
-    let state = params.sizes.z + id.x;
-    grain_states[state].velocity += vec4f(take_material(at) / grain_records[id.x].mass, 0.0);
-    grain_states[state].spin += vec4f(take_material(at + 6u) / grain_records[id.x].inertia, 0.0);
+fn material_apply(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < params.sizes.w) { apply_to_node(id.x); }
+    if (id.x < params.counts.x) { apply_to_body(id.x); }
+    if (id.x < params.sizes.z) { apply_to_grain(id.x); }
 }

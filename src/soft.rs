@@ -116,6 +116,7 @@ pub(crate) struct SoftPipelines {
     predict: wgpu::ComputePipeline,
     reset: wgpu::ComputePipeline,
     project: wgpu::ComputePipeline,
+    project_colors: wgpu::ComputePipeline,
     limit: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     commit: wgpu::ComputePipeline,
@@ -166,6 +167,7 @@ impl SoftPipelines {
             predict: pipeline("soft_predict"),
             reset: pipeline("soft_reset"),
             project: pipeline("soft_project"),
+            project_colors: pipeline("soft_project_colors"),
             limit: pipeline("soft_limit"),
             check: pipeline("soft_check"),
             commit: pipeline("soft_commit"),
@@ -205,6 +207,18 @@ pub(crate) fn color_constraints<const N: usize>(
     Ok(colors)
 }
 
+/// Colors up to this size can share a dispatch.
+const SMALL_COLOR: u32 = 256;
+
+/// A dispatch of the solver: one color, or several small ones.
+#[derive(Clone, Copy)]
+struct Batch {
+    /// Index of its uniform slot.
+    slot: u32,
+    count: u32,
+    small: bool,
+}
+
 /// Soft bodies in GPU storage. One description may hold several separate
 /// bodies. Constraints of one color solve in parallel.
 pub struct SoftWorld {
@@ -220,7 +234,10 @@ pub struct SoftWorld {
     pub(crate) status: wgpu::Buffer,
     uniform: wgpu::Buffer,
     bindings: [wgpu::BindGroup; 2],
-    batches: Vec<u32>,
+    batches: Vec<Batch>,
+    /// If one dispatch takes all colors, the slot of a batch that repeats it for
+    /// all iterations. The next one also limits the nodes.
+    whole: Option<u32>,
     batch_stride: u32,
     edge_colors: Vec<Vec<u32>>,
     volume_colors: Vec<Vec<u32>>,
@@ -381,6 +398,27 @@ impl SoftWorld {
         };
         let accepted = upload(device, "Fidgets soft nodes", &initial, storage);
         let work = allocate(device, "Fidgets soft workspace", 64 * count as u64, storage);
+        // Runs of small colors take one dispatch. Their batches follow the constraints.
+        let colors = std::mem::take(&mut batches);
+        let mut steps: Vec<Batch> = Vec::new();
+        for run in colors.chunk_by(|a, b| a[1].max(b[1]) <= SMALL_COLOR) {
+            let (slot, small) = (batches.len() as u32, run[0][1] <= SMALL_COLOR);
+            if small {
+                batches.push([records.len() as u32, run.len() as u32, 0, 0]);
+                records.extend(run.iter().map(|&[first, size, ..]| ConstraintRecord {
+                    nodes: [first, size, 0, 0],
+                    ..ConstraintRecord::zeroed()
+                }));
+            } else {
+                batches.push(run[0]);
+            }
+            steps.push(Batch { slot, count: run[0][1], small });
+        }
+        let whole = (steps.len() == 1 && steps[0].small).then(|| {
+            let [first, count, ..] = batches[0];
+            batches.extend([[first, count, 1, 0], [first, count, 1, 1]]);
+            1
+        });
         let constraints = upload(
             device,
             "Fidgets soft constraints",
@@ -441,7 +479,8 @@ impl SoftWorld {
             status,
             uniform,
             bindings: [state, batch],
-            batches: batches.iter().map(|batch| batch[1]).collect(),
+            batches: steps,
+            whole,
             batch_stride,
             edge_colors,
             volume_colors,
@@ -618,7 +657,7 @@ impl SoftWorld {
 
     fn encode_step(&self, pass: &mut wgpu::ComputePass<'_>) {
         self.predict(pass);
-        self.solve(pass, |_| {});
+        self.solve(pass, None::<fn(&mut wgpu::ComputePass<'_>)>);
         self.commit(pass);
     }
 
@@ -632,25 +671,40 @@ impl SoftWorld {
         self.run(pass, &self.context.soft().predict, self.params.counts[0]);
     }
 
-    /// Solve from the prediction. `contacts` runs after the elements of every
+    /// Solve from the prediction. `contacts`, if there are any, runs after the elements of every
     /// iteration and may bind groups of its own.
     pub(crate) fn solve(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
-        contacts: impl Fn(&mut wgpu::ComputePass<'_>),
+        contacts: Option<impl Fn(&mut wgpu::ComputePass<'_>)>,
     ) {
         let pipelines = self.context.soft();
         let [nodes, constraints, _, iterations] = self.params.counts;
         self.run(pass, &pipelines.reset, nodes.max(constraints));
         let [floor, plate, ..] = self.params.planes;
         let limited = floor > -FAR || plate < FAR || self.params.counts[2] != u32::MAX;
+        let project = |pass: &mut wgpu::ComputePass<'_>, batch: Batch| {
+            pass.set_bind_group(1, &self.bindings[1], &[batch.slot * self.batch_stride]);
+            if batch.small {
+                pass.set_pipeline(&pipelines.project_colors);
+                pass.dispatch_workgroups(1, 1, 1);
+            } else {
+                dispatch(pass, &pipelines.project, batch.count);
+            }
+        };
+        if let (None, Some(first)) = (&contacts, self.whole) {
+            let slot = first + u32::from(limited);
+            project(pass, Batch { slot, count: 0, small: true });
+            return;
+        }
         for _ in 0..iterations {
             pass.set_bind_group(0, &self.bindings[0], &[]);
-            for (index, &count) in self.batches.iter().enumerate() {
-                pass.set_bind_group(1, &self.bindings[1], &[index as u32 * self.batch_stride]);
-                dispatch(pass, &pipelines.project, count);
+            for &batch in &self.batches {
+                project(pass, batch);
             }
-            contacts(pass);
+            if let Some(contacts) = &contacts {
+                contacts(pass);
+            }
             if limited {
                 self.run(pass, &pipelines.limit, nodes);
             }

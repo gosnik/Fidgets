@@ -32,7 +32,7 @@ struct Params {
 const TRIANGLES = 4u;
 const FAULT = 5u;
 
-fn scan_skipped() -> bool { return false; }
+fn scan_base() -> u32 { return batch.base; }
 
 fn add_sum(at: u32, value: f32) {
     let split = fixed_split(value);

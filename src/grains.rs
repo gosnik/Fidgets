@@ -171,6 +171,7 @@ pub(crate) struct GrainPipelines {
     begin: wgpu::ComputePipeline,
     clear_cells: wgpu::ComputePipeline,
     count_cells: wgpu::ComputePipeline,
+    near_solids: wgpu::ComputePipeline,
     fill_cells: wgpu::ComputePipeline,
     scan_up: wgpu::ComputePipeline,
     scan_down: wgpu::ComputePipeline,
@@ -198,6 +199,7 @@ impl GrainPipelines {
             begin: pipeline("grain_begin"),
             clear_cells: pipeline("grain_clear_cells"),
             count_cells: pipeline("grain_count_cells"),
+            near_solids: pipeline("grain_near_solids"),
             fill_cells: pipeline("grain_fill_cells"),
             scan_up: pipeline("scan_up"),
             scan_down: pipeline("scan_down"),
@@ -290,7 +292,7 @@ impl GrainWorld {
         let count = u64::from(capacity);
         let records = buffer("Fidgets grain records", count * size_of::<GrainRecord>() as u64);
         let states = buffer("Fidgets grain states", 2 * count * STATE_BYTES);
-        let index = buffer("Fidgets grain index", 4 * u64::from(ranges + 2 * capacity));
+        let index = buffer("Fidgets grain index", 4 * u64::from(ranges + 2 * capacity + 7 + solids as u32));
         let contacts = buffer("Fidgets grain contacts", contact_bytes);
         let solid_buffer = upload(device, "Fidgets grain solids", &solid_records, storage);
         let reactions = buffer(
@@ -324,7 +326,7 @@ impl GrainWorld {
         let scans = Scans::new(
             device,
             kernels,
-            &[[0, cells + 1, 0], [ranges, capacity, 1], [ranges + capacity, capacity, 2]],
+            &[[0, cells + 1, 0], [ranges, capacity, 1]],
         );
         let mut world = Self {
             context: context.clone(),
@@ -559,6 +561,7 @@ impl GrainWorld {
         let [capacity, _, cells, _] = self.params.counts;
         dispatch(pass, &pipelines.clear_cells, cells + 1);
         dispatch(pass, &pipelines.count_cells, capacity);
+        dispatch(pass, &pipelines.near_solids, self.params.counts[1]);
         self.scans.run(pass, 0, [&pipelines.scan_up, &pipelines.scan_down]);
         dispatch(pass, &pipelines.fill_cells, capacity);
     }
@@ -579,9 +582,7 @@ impl GrainWorld {
         self.bind(pass);
         self.build_cells(pass);
         dispatch(pass, &pipelines.count_contacts, capacity);
-        // Only the GPU knows which half holds the new counts. It skips the other.
         self.scans.run(pass, 1, scan);
-        self.scans.run(pass, 2, scan);
         dispatch(pass, &pipelines.kick, capacity);
     }
 

@@ -692,13 +692,19 @@ fn attachment_aim(@builtin(global_invocation_id) id: vec3u) {
 const CORRECTION_SCALE = 1024.0;
 
 fn add_correction(node: u32, value: vec3f) {
+    let at = 8u * node;
+    var low: vec3u;
+    var high: vec3u;
+    var before: vec3u;
     for (var axis = 0u; axis < 3u; axis++) {
         let split = fixed_split(value[axis] * CORRECTION_SCALE);
         if (split.z == 0u) { atomicOr(&report[FAULT], NONFINITE); }
-        let word = 8u * node + 2u * axis;
-        let carry = u32(atomicAdd(&node_sums[word], split.x) > 0xffffffffu - split.x);
-        atomicAdd(&node_sums[word + 1u], split.y + carry);
+        low[axis] = split.x;
+        high[axis] = split.y;
+        before[axis] = atomicAdd(&node_sums[at + 2u * axis], split.x);
     }
+    let carry = vec3u(before > vec3u(0xffffffffu) - low);
+    for (var axis = 0u; axis < 3u; axis++) { atomicAdd(&node_sums[at + 2u * axis + 1u], high[axis] + carry[axis]); }
 }
 
 // XPBD contact. All contacts act at once, each on its part of the shared nodes.

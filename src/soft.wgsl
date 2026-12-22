@@ -22,7 +22,9 @@ struct Params {
     planes: vec4f, // floor and platen heights, platen half extents
     held: vec4f,   // target and gain
 }
-struct Batch { first: u32, count: u32, padding: vec2u, }
+// One color, or for soft_project_colors the place of its batches behind the
+// constraints, whether to take all iterations and whether nodes have limits.
+struct Batch { first: u32, count: u32, repeated: u32, limited: u32, }
 struct Status { fault: atomic<u32>, completed: u32, }
 
 @group(0) @binding(0) var<storage, read_write> accepted: array<Accepted>;
@@ -170,8 +172,10 @@ fn project_surface(c: Constraint, index: u32) {
 
 @compute @workgroup_size(64)
 fn soft_project(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= batch.count || !live()) { return; }
-    let index = batch.first + id.x;
+    if (id.x < batch.count && live()) { project(batch.first + id.x); }
+}
+
+fn project(index: u32) {
     let c = constraints[index];
     switch (c.kind) {
         case EDGE: { project_edge(c, index); }
@@ -181,18 +185,49 @@ fn soft_project(@builtin(global_invocation_id) id: vec3u) {
     }
 }
 
-// The held node, the floor and the platen act directly on positions.
+const LANES = 128u;
+
+// Small colors one after the other in one workgroup, which is much shorter than
+// waiting for that many dispatches.
+@compute @workgroup_size(LANES)
+fn soft_project_colors(@builtin(local_invocation_index) lane: u32) {
+    let running = live();
+    let turns = select(1u, params.counts.w, batch.repeated == 1u);
+    for (var turn = 0u; turn < turns; turn++) {
+        for (var color = 0u; color < batch.count; color++) {
+            // First constraint and their number.
+            let members = constraints[batch.first + color].nodes.xy;
+            if (running) {
+                for (var i = lane; i < members.y; i += LANES) { project(members.x + i); }
+            }
+            storageBarrier();
+            workgroupBarrier();
+        }
+        if (batch.limited == 1u) {
+            if (running) {
+                for (var node = lane; node < params.counts.x; node += LANES) { limit_node(node); }
+            }
+            storageBarrier();
+            workgroupBarrier();
+        }
+    }
+}
+
 @compute @workgroup_size(64)
 fn soft_limit(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= params.counts.x || !live()) { return; }
-    var p = work[id.x].position;
+    if (id.x < params.counts.x && live()) { limit_node(id.x); }
+}
+
+// The held node, the floor and the platen act directly on positions.
+fn limit_node(node: u32) {
+    var p = work[node].position;
     if (p.w == 0.0) { return; }
-    if (id.x == params.counts.z) {
+    if (node == params.counts.z) {
         p = vec4f(p.xyz + (params.held.xyz - p.xyz) * params.held.w, p.w);
     }
     p.z = max(p.z, params.planes.x);
     if (abs(p.x) < params.planes.z && abs(p.y) < params.planes.w) { p.z = min(p.z, params.planes.y); }
-    work[id.x].position = p;
+    work[node].position = p;
 }
 
 @compute @workgroup_size(64)

@@ -26,6 +26,7 @@ const SHORT_SCAN: usize = 32_768;
 const MORTON_BITS: u32 = 24;
 const TREE_ARITY: usize = 4;
 /// Worlds of up to this many bodies run many short stages in one workgroup.
+/// They have a multiple of that of colliders and joints at most.
 const SMALL: usize = 256;
 const NO_COLOR: u32 = 15;
 const ACCEPTED_HEADER: usize = 4;
@@ -112,7 +113,8 @@ pub(crate) struct LargePipelines {
     color_start: wgpu::ComputePipeline,
     color_round: wgpu::ComputePipeline,
     color_finish: wgpu::ComputePipeline,
-    rows: wgpu::ComputePipeline,
+    small_broad: wgpu::ComputePipeline,
+    small_graph: wgpu::ComputePipeline,
     prepare: [wgpu::ComputePipeline; 2],
     prepare_terrain: [wgpu::ComputePipeline; 2],
     solve: [SolvePipelines; 2],
@@ -220,7 +222,8 @@ impl LargePipelines {
             color_start: graph("large_color_start"),
             color_round: graph("large_color_round"),
             color_finish: graph("large_color_finish"),
-            rows: graph("large_rows"),
+            small_broad: graph("large_small_broad"),
+            small_graph: graph("large_small_graph"),
             prepare: extended(&prepare_module, "robot_prepare"),
             prepare_terrain: extended(&terrain_module, "robot_prepare"),
             solve,
@@ -329,8 +332,6 @@ pub(crate) struct LargeGraph {
     graph: Vec<Step>,
     /// Activity stages follow this many steps of `graph`.
     prepare_steps: usize,
-    /// Lists what `iteration` reads in a small world.
-    rows: Vec<Step>,
     iteration: Vec<Step>,
     /// All iterations at once.
     all_iterations: Option<Vec<Step>>,
@@ -507,7 +508,7 @@ impl LargeGraph {
             0
         };
 
-        let small = bodies <= SMALL && inputs.joint_slots <= 4 * SMALL && colliders <= 4 * SMALL;
+        let small = bodies <= SMALL && inputs.joint_slots <= 4 * SMALL && colliders <= 2 * SMALL;
         let [rows, active_points, row_scratch] = if small {
             [
                 reserve(&mut end, bodies + 1 + 2 * MANIFOLD_CAPACITY * entries),
@@ -571,8 +572,13 @@ impl LargeGraph {
         };
         let extended = usize::from(inputs.extended);
 
-        plan.step(&pipelines.bounds, groups(colliders.max(bodies)), [leaves[0], 0, colliders, 0]);
-        if colliders > 0 {
+        if small {
+            let words = [leaves[0], 0, colliders, 0];
+            plan.step(&pipelines.small_broad, Size::Groups(1), words);
+        } else {
+            plan.step(&pipelines.bounds, groups(colliders.max(bodies)), [leaves[0], 0, 0, 0]);
+        }
+        if colliders > 0 && !small {
             let sorted = plan.sort(leaves[0], leaves[1], colliders, MORTON_BITS) + colliders;
             for (index, &[first, size]) in levels.iter().enumerate().rev() {
                 let [source, count, leaf] = match levels.get(index + 1) {
@@ -598,35 +604,40 @@ impl LargeGraph {
             graph = plan.take();
         }
         let prepare_steps = graph.len();
-        plan.step(&pipelines.clear_ranges, groups(2 * bodies), [0; 4]);
+        if !small || colliders == 0 {
+            plan.step(&pipelines.clear_ranges, groups(2 * bodies), [0; 4]);
+        }
         if colliders > 0 {
-            plan.step(&pipelines.incidence, groups(entries), [incidence[0], 0, entries, 0]);
+            let words = [incidence[0], 0, entries, usize::from(small)];
+            plan.step(&pipelines.incidence, groups(entries.max(2 * bodies)), words);
             let sorted = plan.sort(incidence[0], incidence[1], entries, body_bits);
             plan.step(&pipelines.body_ranges, groups(entries), [sorted, 0, entries, 0]);
             // Later stages read the values.
             plan.shared.incidence = (sorted + entries) as u32;
         }
         let mut colors = [color_word, color_b];
-        plan.step(&pipelines.color_start, groups(bodies), [colors[0], colors[1], 0, 0]);
-        for _ in 0..COLOR_ROUNDS {
-            colors.swap(0, 1);
-            plan.step(&pipelines.color_round, groups(bodies), [colors[0], colors[1], 0, 0]);
-        }
-        plan.step(&pipelines.color_finish, groups(bodies), [colors[1], color_keys, bodies, 0]);
         let color_histogram_blocks = bodies.div_ceil(SORT_BLOCK).max(1);
-        if bodies > 0 {
-            let end = plan.sort(color_keys, color_order + 16, bodies, 4);
-            debug_assert_eq!(end, color_order + 16);
+        if small {
+            let words = [colors[0], colors[1], COLOR_ROUNDS, 0];
+            plan.step(&pipelines.small_graph, Size::Groups(1), words);
+        } else {
+            plan.step(&pipelines.color_start, groups(bodies), [colors[0], colors[1], 0, 0]);
+            for _ in 0..COLOR_ROUNDS {
+                colors.swap(0, 1);
+                plan.step(&pipelines.color_round, groups(bodies), [colors[0], colors[1], 0, 0]);
+            }
+            plan.step(&pipelines.color_finish, groups(bodies), [colors[1], color_keys, bodies, 0]);
+            if bodies > 0 {
+                let end = plan.sort(color_keys, color_order + 16, bodies, 4);
+                debug_assert_eq!(end, color_order + 16);
+            }
         }
         let solve = &pipelines.solve[extended];
         plan.step(&solve.stage_joints, groups(inputs.joint_slots), [0; 4]);
         graph.extend(plan.take());
 
-        let mut rows = Vec::new();
         let mut all_iterations = None;
         if small {
-            plan.step(&pipelines.rows, Size::Groups(1), [0; 4]);
-            rows = plan.take();
             let turns = inputs.iterations as usize;
             plan.step(&solve.iterate, Size::Groups(1), [0, 0, turns, 0]);
             all_iterations = Some(plan.take());
@@ -710,7 +721,6 @@ impl LargeGraph {
             broad,
             graph,
             prepare_steps,
-            rows,
             iteration,
             all_iterations,
             iterations: inputs.iterations,
@@ -779,11 +789,12 @@ impl LargeGraph {
             bind(pass);
         }
         self.run(pass, graph);
-        self.color_args.run(pass);
-        // A contact preparation fault leaves nothing to solve.
-        self.pair_args.run(pass);
-        bind(pass);
-        self.run(pass, &self.rows);
+        if self.all_iterations.is_none() {
+            self.color_args.run(pass);
+            // A contact preparation fault leaves nothing to solve.
+            self.pair_args.run(pass);
+            bind(pass);
+        }
     }
 
     /// The iterations of [`solve`](Self::solve). `terms` runs before each one

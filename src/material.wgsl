@@ -95,14 +95,20 @@ fn faded(x: f32) -> f32 {
     return x * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x / 24.0)));
 }
 
-fn add_sum(at: u32, value: f32) {
-    let split = fixed_split(value);
-    if (split.z == 0u) {
-        fail(NONFINITE);
-        return;
+// Four sums in a row. Waiting for each carry before the next would take longer.
+fn add_node(at: u32, value: vec4f) {
+    var low: vec4u;
+    var high: vec4u;
+    var before: vec4u;
+    for (var k = 0u; k < 4u; k++) {
+        let split = fixed_split(value[k]);
+        if (split.z == 0u) { fail(NONFINITE); }
+        low[k] = split.x;
+        high[k] = split.y;
+        before[k] = atomicAdd(&sums[at + 2u * k], split.x);
     }
-    let carry = u32(atomicAdd(&sums[at], split.x) > 0xffffffffu - split.x);
-    atomicAdd(&sums[at + 1u], split.y + carry);
+    let carry = vec4u(before > vec4u(0xffffffffu) - low);
+    for (var k = 0u; k < 4u; k++) { atomicAdd(&sums[at + 2u * k + 1u], high[k] + carry[k]); }
 }
 fn read_sum(at: u32) -> f32 {
     return fixed_value(vec2u(atomicLoad(&sums[at]), atomicLoad(&sums[at + 1u])));
@@ -167,10 +173,7 @@ fn material_to_grid(@builtin(global_invocation_id) id: vec3u) {
         let node = stencil_node(stencil, k);
         let weight = stencil.weights[k.x].x * stencil.weights[k.y].y * stencil.weights[k.z].z;
         let value = (momentum + affine * (node_position(node) - p.position_mass.xyz)) * weight;
-        for (var axis = 0u; axis < 3u; axis++) {
-            add_sum(8u * node + 2u * axis, value[axis] * params.scales.y);
-        }
-        add_sum(8u * node + 6u, mass * weight * params.scales.x);
+        add_node(8u * node, vec4f(value * params.scales.y, mass * weight * params.scales.x));
     }
 }
 

@@ -61,9 +61,13 @@ fn collider_bounds(collider: ColliderRecord) -> Bounds {
 fn large_bounds(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!live()) { return; }
     if (id.x < params.body_count) { robot_scratch.targets[id.x] = candidates[id.x]; }
-    if (id.x >= stage.colliders) { return; }
-    let bounds = collider_bounds(robot_colliders[id.x + 1u]);
-    put_bounds(stage.bounds, id.x, bounds);
+    if (id.x < stage.colliders) { place_leaf(id.x); }
+}
+
+// Store the bounds of a collider and its key and index at `source`.
+fn place_leaf(index: u32) {
+    let bounds = collider_bounds(robot_colliders[index + 1u]);
+    put_bounds(stage.bounds, index, bounds);
     // The previous root orders the leaves. Its age only affects speed.
     let root = bounds_at(stage.nodes, 0u);
     var key = 0xffffffu;
@@ -73,8 +77,8 @@ fn large_bounds(@builtin(global_invocation_id) id: vec3<u32>) {
         let cell = vec3<u32>(min(unit * 256.0, vec3<f32>(255.0)));
         key = spread(cell.x) | (spread(cell.y) << 1u) | (spread(cell.z) << 2u);
     }
-    put(stage.source, id.x, key);
-    put(stage.source + stage.count, id.x, id.x);
+    put(stage.source, index, key);
+    put(stage.source + stage.colliders, index, index);
 }
 
 // --- Stable radix sort -------------------------------------------------------
@@ -166,18 +170,20 @@ fn large_scan_down(@builtin(local_invocation_index) lane: u32, @builtin(workgrou
 
 // One workgroup scans short lists, with each lane taking a run of words.
 @compute @workgroup_size(256)
-fn large_scan_short(@builtin(local_invocation_index) lane: u32) {
-    let run = (stage.count + SORT_BLOCK - 1u) / SORT_BLOCK;
-    let first = min(lane * run, stage.count);
-    let end = min(first + run, stage.count);
+fn large_scan_short(@builtin(local_invocation_index) lane: u32) { scan_words(lane, stage.source, stage.count); }
+
+fn scan_words(lane: u32, words: u32, count: u32) {
+    let run = (count + SORT_BLOCK - 1u) / SORT_BLOCK;
+    let first = min(lane * run, count);
+    let end = min(first + run, count);
     var total = 0u;
-    for (var at = first; at < end; at += 1u) { total += table(stage.source, at); }
+    for (var at = first; at < end; at += 1u) { total += table(words, at); }
     sums[lane] = total;
     local_scan(lane);
     var sum = sums[lane] - total;
     for (var at = first; at < end; at += 1u) {
-        let value = table(stage.source, at);
-        put(stage.source, at, sum);
+        let value = table(words, at);
+        put(words, at, sum);
         sum += value;
     }
 }
@@ -240,6 +246,10 @@ fn near_global(bounds: Bounds, collider: ColliderRecord) -> bool {
     return all(local.xz >= vec2<f32>(-reach)) && all(local.xz <= size + reach);
 }
 
+// What a lane counted, so that small worlds search once.
+const FOUND: u32 = 24u;
+var<private> found: array<array<u32, FOUND>, 2>;
+
 struct Emitter { index: u32, count: u32, at: u32, writes: bool, old_start: u32, old_end: u32, }
 
 fn emit(e: ptr<function, Emitter>, other: u32) {
@@ -258,8 +268,17 @@ fn emit(e: ptr<function, Emitter>, other: u32) {
             robot_contacts[slot * MANIFOLD_LANES + point].ids =
                 vec4<u32>(min((*e).index, other), max((*e).index, other), 0u, 0u);
         }
+    } else if ((*e).count < FOUND) {
+        found[(*e).index / SORT_BLOCK][(*e).count] = other;
     }
     (*e).count += 1u;
+}
+
+fn find_globals(e: ptr<function, Emitter>, collider: ColliderRecord, bounds: Bounds) {
+    for (var g = 0u; g < stage.global_count; g += 1u) {
+        let j = table(stage.globals, g);
+        if (eligible((*e).index, j, collider.ids.x) && near_global(bounds, robot_colliders[j + 1u])) { emit(e, j); }
+    }
 }
 
 fn find_pairs(e: ptr<function, Emitter>) {
@@ -268,10 +287,7 @@ fn find_pairs(e: ptr<function, Emitter>) {
     if (!dynamic_collider(collider)) { return; }
     let body = collider.ids.x;
     let bounds = bounds_at(stage.bounds, i);
-    for (var g = 0u; g < stage.global_count; g += 1u) {
-        let j = table(stage.globals, g);
-        if (eligible(i, j, body) && near_global(bounds, robot_colliders[j + 1u])) { emit(e, j); }
-    }
+    find_globals(e, collider, bounds);
     // node_levels lists (first node, node count) from the root to level one.
     // Level zero below them is the sorted leaf list at `source`.
     let depth = stage.shift;
@@ -310,7 +326,8 @@ fn large_count_pairs(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(1)
-fn large_accept_pairs() {
+fn large_accept_pairs() { accept_pairs(); }
+fn accept_pairs() {
     if (!live()) { return; }
     let needed = table(stage.pair_offsets, stage.colliders);
     robot_scratch.schedule.needed_pairs = max(robot_scratch.schedule.needed_pairs, needed);
@@ -324,14 +341,104 @@ fn large_accept_pairs() {
 @compute @workgroup_size(64)
 fn large_write_pairs(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!live() || id.x >= stage.colliders) { return; }
-    let at = table(stage.pair_offsets, id.x);
-    if (at == table(stage.pair_offsets, id.x + 1u)) { return; }
-    var e = Emitter(id.x, 0u, at, true, 0u, 0u);
+    var e = Emitter(id.x, 0u, 0u, true, 0u, 0u);
+    if (start_pairs(&e)) { find_pairs(&e); }
+}
+// Whether a collider has any, after finding their places.
+fn start_pairs(e: ptr<function, Emitter>) -> bool {
+    let index = (*e).index;
+    (*e).at = table(stage.pair_offsets, index);
     if (accepted_pair_count() != 0u) {
-        e.old_start = table(stage.accepted + ACCEPTED_HEADER, id.x);
-        e.old_end = table(stage.accepted + ACCEPTED_HEADER, id.x + 1u);
+        (*e).old_start = table(stage.accepted + ACCEPTED_HEADER, index);
+        (*e).old_end = table(stage.accepted + ACCEPTED_HEADER, index + 1u);
     }
-    find_pairs(&e);
+    return (*e).at != table(stage.pair_offsets, index + 1u);
+}
+
+// The stages above in one workgroup, for small worlds. Every collider looks at
+// all boxes, in the order in which the tree has them. Of the tree only the
+// root is kept, which orders the next leaves.
+const SMALL_COLLIDERS: u32 = 512u;
+// Sort keys, and then the colliders in their order.
+var<workgroup> leaf_words: array<u32, SMALL_COLLIDERS>;
+var<workgroup> boxes: array<f32, 6u * SMALL_COLLIDERS>;
+var<workgroup> running: bool;
+
+fn box_at(index: u32) -> Bounds {
+    let at = 6u * index;
+    return Bounds(vec3<f32>(boxes[at], boxes[at + 1u], boxes[at + 2u]),
+        vec3<f32>(boxes[at + 3u], boxes[at + 4u], boxes[at + 5u]));
+}
+
+fn find_small_pairs(e: ptr<function, Emitter>) {
+    let i = (*e).index;
+    let collider = robot_colliders[i + 1u];
+    if (!dynamic_collider(collider)) { return; }
+    let bounds = box_at(i);
+    find_globals(e, collider, bounds);
+    for (var leaf = 0u; leaf < stage.colliders; leaf += 1u) {
+        let j = leaf_words[leaf];
+        if (j != i && overlapping(bounds, box_at(j)) && eligible(i, j, collider.ids.x)) { emit(e, j); }
+    }
+}
+
+@compute @workgroup_size(256)
+fn large_small_broad(@builtin(local_invocation_index) lane: u32) {
+    if (lane == 0u) { running = live(); }
+    if (!workgroupUniformLoad(&running)) { return; }
+    for (var id = lane; id < params.body_count; id += SORT_BLOCK) { robot_scratch.targets[id] = candidates[id]; }
+    for (var i = lane; i < stage.colliders; i += SORT_BLOCK) {
+        place_leaf(i);
+        leaf_words[i] = table(stage.source, i);
+        for (var k = 0u; k < 6u; k += 1u) { boxes[6u * i + k] = bitcast<f32>(table(stage.bounds, 6u * i + k)); }
+    }
+    storageBarrier();
+    workgroupBarrier();
+    if (lane < 6u) {
+        var corner = select(1.0e30, -1.0e30, lane >= 3u);
+        for (var i = 0u; i < stage.colliders; i += 1u) {
+            let value = boxes[6u * i + lane];
+            corner = select(min(corner, value), max(corner, value), lane >= 3u);
+        }
+        put(stage.nodes, lane, bitcast<u32>(corner));
+    }
+    var ranks: array<u32, 2>;
+    for (var i = lane; i < stage.colliders; i += SORT_BLOCK) {
+        let key = leaf_words[i];
+        var rank = 0u;
+        for (var j = 0u; j < stage.colliders; j += 1u) {
+            rank += u32(leaf_words[j] < key || (leaf_words[j] == key && j < i));
+        }
+        ranks[i / SORT_BLOCK] = rank;
+    }
+    workgroupBarrier();
+    for (var i = lane; i < stage.colliders; i += SORT_BLOCK) { leaf_words[ranks[i / SORT_BLOCK]] = i; }
+    workgroupBarrier();
+    for (var i = lane; i <= stage.colliders; i += SORT_BLOCK) {
+        var e = Emitter(i, 0u, 0u, false, 0u, 0u);
+        if (i < stage.colliders) { find_small_pairs(&e); }
+        put(stage.pair_offsets, i, e.count);
+    }
+    storageBarrier();
+    workgroupBarrier();
+    scan_words(lane, stage.pair_offsets, stage.colliders + 1u);
+    storageBarrier();
+    workgroupBarrier();
+    if (lane == 0u) {
+        accept_pairs();
+        running = live();
+    }
+    if (!workgroupUniformLoad(&running)) { return; }
+    for (var i = lane; i < stage.colliders; i += SORT_BLOCK) {
+        var e = Emitter(i, 0u, 0u, true, 0u, 0u);
+        if (!start_pairs(&e)) { continue; }
+        let count = table(stage.pair_offsets, i + 1u) - e.at;
+        if (count > FOUND) {
+            find_small_pairs(&e);
+            continue;
+        }
+        for (var k = 0u; k < count; k += 1u) { emit(&e, found[i / SORT_BLOCK][k]); }
+    }
 }
 
 // --- Incidence ---------------------------------------------------------------
@@ -355,6 +462,8 @@ fn large_incidence(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     put(stage.source, id.x, key);
     put(stage.source + stage.count, id.x, id.x);
+    // Small worlds clear the ranges here.
+    if (stage.shift == 1u && id.x < 2u * params.body_count) { put(stage.body_ranges, id.x, 0u); }
 }
 
 @compute @workgroup_size(64)
@@ -389,9 +498,9 @@ fn precedes(a: u32, b: u32) -> bool {
 // Colors used around a body, and whether a preceding neighbor still waits.
 // `own` restricts the search to neighbors that hold the same color.
 struct Neighborhood { used: u32, blocked: bool, clash: bool, }
-fn inspect_neighbor(n: ptr<function, Neighborhood>, body: u32, other: u32, own: u32) {
+fn inspect_neighbor(n: ptr<function, Neighborhood>, colors: u32, body: u32, other: u32, own: u32) {
     if (!solved_body(other)) { return; }
-    let color = table(stage.source, other);
+    let color = table(colors, other);
     if (color < PARALLEL_COLORS) {
         (*n).used |= 1u << color;
         if (color == own && precedes(other, body)) { (*n).clash = true; }
@@ -399,14 +508,14 @@ fn inspect_neighbor(n: ptr<function, Neighborhood>, body: u32, other: u32, own: 
         (*n).blocked = true;
     }
 }
-fn neighborhood(body: u32, own: u32) -> Neighborhood {
+fn neighborhood(colors: u32, body: u32, own: u32) -> Neighborhood {
     var result: Neighborhood;
     for (var arc = robot_scratch.adjacency[body]; arc < robot_scratch.adjacency[body + 1u]; arc += 1u) {
-        inspect_neighbor(&result, body, robot_arc(arc).y, own);
+        inspect_neighbor(&result, colors, body, robot_arc(arc).y, own);
     }
     for (var i = table(stage.body_ranges, 2u * body); i < table(stage.body_ranges, 2u * body + 1u); i += 1u) {
         let entry = table(stage.incidence, i);
-        inspect_neighbor(&result, body, pair_body(entry / 2u, 1u - entry % 2u), own);
+        inspect_neighbor(&result, colors, body, pair_body(entry / 2u, 1u - entry % 2u), own);
     }
     return result;
 }
@@ -414,24 +523,26 @@ fn neighborhood(body: u32, own: u32) -> Neighborhood {
 // Start from the previous colors and release one side of every new clash.
 @compute @workgroup_size(64)
 fn large_color_start(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.body_count) { return; }
-    var color = NO_COLOR;
-    if (live() && solved_body(id.x)) {
-        color = table(stage.source, id.x);
-        if (color >= PARALLEL_COLORS || neighborhood(id.x, color).clash) { color = NO_COLOR; }
-    }
-    put(stage.output, id.x, color);
+    if (id.x < params.body_count) { put(stage.output, id.x, first_color(id.x, stage.source)); }
+}
+fn first_color(id: u32, colors: u32) -> u32 {
+    if (!live() || !solved_body(id)) { return NO_COLOR; }
+    let color = table(colors, id);
+    if (color >= PARALLEL_COLORS || neighborhood(colors, id, color).clash) { return NO_COLOR; }
+    return color;
 }
 
 @compute @workgroup_size(64)
 fn large_color_round(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.body_count) { return; }
-    var color = table(stage.source, id.x);
-    if (color == NO_COLOR && live() && solved_body(id.x)) {
-        let around = neighborhood(id.x, NO_COLOR);
-        if (!around.blocked) { color = min(countTrailingZeros(~around.used), SERIAL_COLOR); }
+    if (id.x < params.body_count) { put(stage.output, id.x, next_color(id.x, stage.source)); }
+}
+fn next_color(id: u32, colors: u32) -> u32 {
+    let color = table(colors, id);
+    if (color == NO_COLOR && live() && solved_body(id)) {
+        let around = neighborhood(colors, id, NO_COLOR);
+        if (!around.blocked) { return min(countTrailingZeros(~around.used), SERIAL_COLOR); }
     }
-    put(stage.output, id.x, color);
+    return color;
 }
 
 // Key the bodies by color. Unfinished ones join the serial class.
@@ -456,8 +567,72 @@ fn active_points(pair: u32) -> u32 {
     return points;
 }
 
+// Color the bodies like the stages above, but only until every one has its
+// color, and list the rows. `source` holds the colors, `output` is scratch and
+// `count` bounds the rounds.
+var<workgroup> class_keys: array<u32, SORT_BLOCK>;
+var<workgroup> waiting: atomic<u32>;
+var<workgroup> waits: u32;
+
 @compute @workgroup_size(256)
-fn large_rows(@builtin(local_invocation_index) lane: u32) {
+fn large_small_graph(@builtin(local_invocation_index) lane: u32) {
+    let present = lane < params.body_count;
+    var color = NO_COLOR;
+    var solved = false;
+    if (present) {
+        solved = solved_body(lane);
+        color = first_color(lane, stage.source);
+        put(stage.output, lane, color);
+        if (solved && color == NO_COLOR) { atomicStore(&waiting, 1u); }
+    }
+    var now = stage.output;
+    var after = stage.source;
+    for (var round = 0u; round < stage.count; round += 1u) {
+        storageBarrier();
+        workgroupBarrier();
+        if (lane == 0u) { waits = atomicExchange(&waiting, 0u); }
+        if (workgroupUniformLoad(&waits) == 0u) { break; }
+        if (present) {
+            color = next_color(lane, now);
+            put(after, lane, color);
+            if (solved && color == NO_COLOR) { atomicStore(&waiting, 1u); }
+        }
+        let other = now;
+        now = after;
+        after = other;
+    }
+    class_keys[lane] = NO_KEY;
+    if (present) {
+        put(stage.source, lane, color);
+        class_keys[lane] = select(color, SERIAL_COLOR, solved && color == NO_COLOR);
+    }
+    storageBarrier();
+    workgroupBarrier();
+    if (present) {
+        var rank = 0u;
+        for (var j = 0u; j < params.body_count; j += 1u) {
+            rank += u32(class_keys[j] < class_keys[lane] || (class_keys[j] == class_keys[lane] && j < lane));
+        }
+        put(stage.color_order + 16u + params.body_count, rank, lane);
+    }
+    if (lane <= SERIAL_COLOR + 1u) {
+        var start = 0u;
+        for (var j = 0u; j < params.body_count; j += 1u) { start += u32(class_keys[j] < lane); }
+        put(stage.color_order, lane, start);
+    }
+    if (lane == 0u && live()) {
+        var colors = 0u;
+        for (var j = 0u; j < params.body_count; j += 1u) {
+            if (class_keys[j] <= SERIAL_COLOR) { colors = max(colors, class_keys[j] + 1u); }
+        }
+        robot_scratch.schedule.colors = colors;
+    }
+    storageBarrier();
+    workgroupBarrier();
+    list_rows(lane);
+}
+
+fn list_rows(lane: u32) {
     // An entry per pair and side, sorted by body, with the unused ones last.
     let entries = select(0u, 2u * pair_count(), live());
     let run = (entries + SORT_BLOCK - 1u) / SORT_BLOCK;

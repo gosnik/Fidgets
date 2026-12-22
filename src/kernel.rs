@@ -127,7 +127,7 @@ pub(crate) struct Scans {
 }
 
 impl Scans {
-    /// Each range has its first word, its length and a tag for `scan_skipped`.
+    /// Each range has its first word, its length and a tag for `scan_base`.
     pub fn new(device: &wgpu::Device, kernels: &Kernels, ranges: &[[u32; 3]]) -> Self {
         let mut batches: Vec<[u32; 4]> = Vec::new();
         let passes = ranges.iter().map(|&range| plan_scan(&mut batches, range)).collect();

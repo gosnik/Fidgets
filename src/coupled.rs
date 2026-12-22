@@ -53,13 +53,12 @@ stages! {
     ClearError "couple_clear_error" [8]
     Bodies "couple_bodies" [0 1 2 9 16 17 19 21 22]
     MaterialClear "material_clear" [25]
+    NearSolids "material_near_solids" [0 10 25]
     FindSolids "material_find_solids" [0 1 8 9 10 23 24 25]
     FindGrains "material_find_grains" [0 8 23 24 25 26 27]
     MaterialDispatch "material_dispatch" [0 8 28]
     Exchange "material_exchange" [0 1 8 23 24 25 26]
-    ApplyNodes "material_apply_nodes" [0 23 25]
-    ApplyBodies "material_apply_bodies" [0 1 25]
-    ApplyGrains "material_apply_grains" [0 25 26 27]
+    Apply "material_apply" [0 1 23 25 26 27]
     CountPairs "surface_count_pairs" [0 1 2 9 12 13 16]
     PlacePairs "surface_place_pairs" [0 8 16 28]
     WritePairs "surface_write_pairs" [0 1 2 9 12 13 16]
@@ -478,7 +477,7 @@ impl CoupledWorld {
         let material_list =
             buffer("Fidgets material contacts", material_contacts as u64 * MATERIAL_CONTACT_BYTES)?;
         let material_partners = bodies.len() as u64 + u64::from(grain_capacity);
-        let material_sum_words = 8 * u64::from(grid_nodes) + 16 * material_partners;
+        let material_sum_words = 8 * u64::from(grid_nodes) + 16 * material_partners + 1 + solids as u64;
         let material_sums = buffer("Fidgets material contact sums", 4 * material_sum_words)?;
         let attachment_buffer = if attachments.is_empty() {
             buffer("Fidgets attachments", size_of::<AttachmentRecord>() as u64)?
@@ -907,7 +906,9 @@ impl CoupledWorld {
         if let Some(material) = &self.material {
             material.to_grid(pass);
             mark(pass, "material grid");
-            run(pass, Stage::MaterialClear, 8 * grid_nodes + 16 * (bodies + grain_count));
+            let near_solids = 8 * grid_nodes + 16 * (bodies + grain_count);
+            run(pass, Stage::MaterialClear, near_solids + 1 + solids);
+            run(pass, Stage::NearSolids, solids);
             run(pass, Stage::FindSolids, grid_nodes);
             if self.grains.is_some() {
                 run(pass, Stage::FindGrains, grain_count);
@@ -915,11 +916,7 @@ impl CoupledWorld {
             run(pass, Stage::MaterialDispatch, 1);
             for _ in 0..MATERIAL_ROUNDS {
                 run_listed(pass, Stage::Exchange, 2);
-                run(pass, Stage::ApplyNodes, grid_nodes);
-                run(pass, Stage::ApplyBodies, bodies);
-                if self.grains.is_some() {
-                    run(pass, Stage::ApplyGrains, grain_count);
-                }
+                run(pass, Stage::Apply, grid_nodes.max(bodies).max(grain_count));
             }
             mark(pass, "material exchange");
         }
@@ -978,12 +975,11 @@ impl CoupledWorld {
             if attachments > 0 {
                 run(pass, Stage::AttachmentAim, attachments);
             }
-            soft.solve(pass, |pass| {
-                if triangles > 0 {
-                    run_listed(pass, Stage::Project, 1);
-                    run(pass, Stage::Correct, nodes);
-                }
-            });
+            let contacts = |pass: &mut wgpu::ComputePass<'_>| {
+                run_listed(pass, Stage::Project, 1);
+                run(pass, Stage::Correct, nodes);
+            };
+            soft.solve(pass, (triangles > 0).then_some(contacts));
             run(pass, Stage::ClearError, 1);
             if triangles > 0 {
                 run_listed(pass, Stage::Measure, 1);
