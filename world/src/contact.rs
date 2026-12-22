@@ -531,6 +531,37 @@ impl Block {
         block
     }
 
+    /// One manifold, in the form that the GPU takes.
+    #[cfg(all(test, feature = "gpu"))]
+    pub fn row(&self, lane: usize) -> crate::gpu::Row {
+        let number = |value: f32x4| value.as_array()[lane];
+        let points = self.points.map(|point| crate::gpu::Point {
+            arm_a: point.arms[0].lane(lane).to_array(),
+            gap: number(point.gap),
+            arm_b: point.arms[1].lane(lane).to_array(),
+            approach: number(point.approach),
+            drag: point.drag.map(number),
+            push: number(point.push),
+            total: number(point.total),
+        });
+        let used = |point: &&Point| number(point.normal_mass) > 0.0;
+        let [a, b] = self.bodies.map(|side| side[lane]);
+        let turns = [0, 1].map(|side| u32::from(number(self.turns[side]) != 0.0) << side);
+        crate::gpu::Row {
+            a,
+            b,
+            count: self.points[..self.count].iter().take_while(used).count() as u32,
+            turns: turns[0] | turns[1],
+            normal: self.normal.lane(lane).to_array(),
+            friction: number(self.friction),
+            around_a: self.around[0].lane(lane).to_array(),
+            restitution: number(self.restitution),
+            around_b: self.around[1].lane(lane).to_array(),
+            both: u32::from(self.free[0][lane] && self.free[1][lane]),
+            points,
+        }
+    }
+
     /// Take the inertia of bodies that turned within the step.
     ///
     /// # Safety
@@ -554,9 +585,12 @@ impl Block {
             return;
         }
         let zero = f32x4::ZERO;
-        let invert = |value: f32x4| value.simd_gt(zero).select(f32x4::ONE / value, zero);
         for at in 0..self.count {
             let point = self.points[at];
+            // Lanes with fewer points than others have none here.
+            let used = point.normal_mass.simd_gt(zero);
+            let invert =
+                |value: f32x4| (used & value.simd_gt(zero)).select(f32x4::ONE / value, zero);
             let response = |along: Wide, against: Wide| {
                 let side = |side: usize| {
                     let [turn, answer] = [along, against].map(|axis| point.arms[side].cross(axis));

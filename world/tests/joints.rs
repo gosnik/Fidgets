@@ -421,9 +421,9 @@ fn a_chain_that_is_thrown_at_a_wall_stops_in_one_piece() {
             world.step(STEP).unwrap();
             widest = widest.max(gap(&world));
         }
-        // The hit is too hard for the joints, in Box3D as well, which opens
-        // by 0.08 m at 60 m/s. Above that this solver is the softer one.
-        assert!(speed > 60.0 || widest < 0.1, "{speed} m/s: a joint opened by {widest} m");
+        // The hit is too hard for the joints. Those of Box3D open by 0.05 m to
+        // 0.14 m in this scene.
+        assert!(widest < 0.15, "{speed} m/s: a joint opened by {widest} m");
         let left = gap(&world);
         assert!(left < 0.01, "{speed} m/s: a joint is still open by {left} m");
         for link in links {

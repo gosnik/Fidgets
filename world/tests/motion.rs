@@ -384,3 +384,35 @@ fn damped_rolling_dies_out() {
         }
     }
 }
+
+#[test]
+fn bodies_that_dont_touch_dont_change_each_others_path() {
+    let drop = |neighbors: usize| {
+        let mut world = world();
+        ground(&mut world);
+        // Tumbling boxes are solved together with whatever else is near the
+        // ground, in groups of four.
+        let first = (0..neighbors).map(|k| {
+            let place = at(3.0 * (k + 1) as f32, 0.45, 0.0).spin(Vec3::new(9.0, 5.0, 7.0));
+            (place, cuboid(0.4, 0.2, 0.1))
+        });
+        for (body, collider) in first.collect::<Vec<_>>() {
+            add(&mut world, body, collider);
+        }
+        let place = at(0.0, 1.0, 0.0).velocity(Vec3::new(1.0, 0.0, 0.5));
+        let ball = add(&mut world, place, ball(0.25).restitution(0.5));
+        let steps = 0..90;
+        steps
+            .map(|_| {
+                world.step(STEP).unwrap();
+                (position(&world, ball), velocity(&world, ball))
+            })
+            .collect::<Vec<_>>()
+    };
+    let alone = drop(0);
+    for neighbors in 1..=3 {
+        for (step, (found, wanted)) in drop(neighbors).iter().zip(&alone).enumerate() {
+            assert_eq!(found, wanted, "step {step} with {neighbors} neighbors");
+        }
+    }
+}
