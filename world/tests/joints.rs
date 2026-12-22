@@ -378,3 +378,84 @@ fn joined_bodies_only_touch_if_they_should() {
         if collide { assert!(apart > 0.98) } else { close(apart, 0.6, 1.0e-5) }
     }
 }
+
+#[test]
+fn long_chains_that_whip_stay_closed() {
+    // The links hit each other at high speed.
+    for load in [1.0, 100.0] {
+        let mut world = world();
+        chain(&mut world, 30, load);
+        for step in 0..900 {
+            world.step(STEP).unwrap();
+            let gap = gap(&world);
+            assert!(gap < 0.05, "load {load}, step {step}: a joint opened by {gap} m");
+        }
+    }
+}
+
+#[test]
+fn a_chain_that_is_thrown_at_a_wall_stops_in_one_piece() {
+    for speed in [60.0, 150.0, 300.0] {
+        let mut world = floating();
+        add(&mut world, Body::fixed().position(Vec3::new(5.0, 0.0, 0.0)), cuboid(0.01, 5.0, 5.0));
+        let mut last: Option<BodyHandle> = None;
+        let mut links = Vec::new();
+        for k in 0..6 {
+            // Across its way, bent so that some links hit first.
+            let place =
+                at(0.05 * k as f32, 0.4 * k as f32, 0.0).velocity(Vec3::new(speed, 0.0, 0.0));
+            let link = add(&mut world, place.mass(1.0), cuboid(0.04, 0.15, 0.04));
+            if let Some(last) = last {
+                join(
+                    &mut world,
+                    BALL,
+                    [last, link],
+                    [frame(0.0, 0.2, 0.0), frame(-0.05, -0.2, 0.0)],
+                );
+            }
+            last = Some(link);
+            links.push(link);
+        }
+        let mut widest = 0.0f32;
+        for _ in 0..60 {
+            world.step(STEP).unwrap();
+            widest = widest.max(gap(&world));
+        }
+        // The hit is too hard for the joints, in Box3D as well, which opens
+        // by 0.08 m at 60 m/s. Above that this solver is the softer one.
+        assert!(speed > 60.0 || widest < 0.1, "{speed} m/s: a joint opened by {widest} m");
+        let left = gap(&world);
+        assert!(left < 0.01, "{speed} m/s: a joint is still open by {left} m");
+        for link in links {
+            assert!(position(&world, link).x < 5.0, "{speed} m/s: a link passed the wall");
+        }
+    }
+}
+
+#[test]
+fn a_chain_that_flails_in_flight_keeps_its_course() {
+    for whip in [3.0, 30.0] {
+        let mut world = floating();
+        let mut links = Vec::new();
+        for k in 0..20 {
+            // Both ends swing around the middle and hit the rest of the chain.
+            let off = k as f32 - 9.5;
+            let velocity =
+                Vec3::new(20.0, whip * off * off.abs().sqrt(), 0.1 * whip * (k % 3) as f32);
+            let place = at(0.4 * off, 0.0, 0.0).velocity(velocity);
+            let link = add(&mut world, place.mass(1.0), cuboid(0.18, 0.05, 0.05));
+            if let Some(&last) = links.last() {
+                join(&mut world, BALL, [last, link], [frame(0.2, 0.0, 0.0), frame(-0.2, 0.0, 0.0)]);
+            }
+            links.push(link);
+        }
+        let middle = |world: &World, of: fn(&World, BodyHandle) -> Vec3| {
+            links.iter().map(|&link| of(world, link)).sum::<Vec3>() / links.len() as f32
+        };
+        let (start, speed) = (middle(&world, position), middle(&world, velocity));
+        run(&mut world, 5.0);
+        // Whenever links stopped each other, the chain would fall behind.
+        let off = (middle(&world, position) - start - 5.0 * speed).length();
+        assert!(off < 0.01, "whip {whip}: it is {off} m off its course");
+    }
+}

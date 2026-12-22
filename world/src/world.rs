@@ -1174,9 +1174,18 @@ impl World {
             .zip(&solver.bodies[1..])
             .map(|(sweep, sim)| self.bodies.at(sim.slot).desc.continuous && sweep.is_fast())
             .collect();
-        self.place_moved(pool, solver, &sweeps, &fast, dt);
+        let assembly = if fast.contains(&true) { self.assemblies(solver) } else { Vec::new() };
+        // Those that are joined to a fast body may have to stop with it.
+        let mut follows = fast.clone();
+        for at in (0..assembly.len()).filter(|&at| fast[at]) {
+            follows[assembly[at] as usize] = true;
+        }
+        for at in 0..assembly.len() {
+            follows[at] |= follows[assembly[at] as usize];
+        }
+        self.place_moved(pool, solver, &sweeps, &follows, dt);
         if fast.contains(&true) {
-            self.stop_fast(pool, solver, &sweeps, &fast);
+            self.stop_fast(pool, solver, &sweeps, &fast, &assembly);
         }
         self.tree.refit(&mut self.workspace);
     }
@@ -1235,7 +1244,14 @@ impl World {
 
     /// Follow fast bodies along their path, and put those that hit something
     /// back to where they did. They keep their speed for the next step.
-    fn stop_fast(&mut self, pool: &mut Pool, solver: &Solver, sweeps: &[Sweep], fast: &[bool]) {
+    fn stop_fast(
+        &mut self,
+        pool: &mut Pool,
+        solver: &Solver,
+        sweeps: &[Sweep],
+        fast: &[bool],
+        assembly: &[u32],
+    ) {
         // The boxes in the tree must hold the paths.
         self.tree.refit(&mut self.workspace);
         // Fast bodies that forces don't move can hit slow ones.
@@ -1261,37 +1277,63 @@ impl World {
             pool.run(fast.len(), 1, &|range| {
                 for at in range {
                     // SAFETY: each place is written once.
-                    unsafe { *times.at(at) = this.first_hit(solver, sweeps, fast[at]) };
+                    unsafe { *times.at(at) = this.first_hit(solver, sweeps, assembly, fast[at]) };
                 }
             });
         }
-        for (&at, Impact { time, sensors, carrier }) in fast.iter().zip(times) {
-            let slot = solver.bodies[at + 1].slot;
+        // Joined bodies stop together, or their joints would open.
+        let mut first = vec![(1.0, None); sweeps.len()];
+        for (&at, impact) in fast.iter().zip(&times) {
+            let first = &mut first[assembly[at] as usize];
+            if impact.time < first.0 {
+                *first = (impact.time, impact.carrier);
+            }
+        }
+        for (&at, Impact { sensors, .. }) in fast.iter().zip(times) {
+            let (time, _) = first[assembly[at] as usize];
             // A sensor that the body crossed within the step noticed nothing.
             for (when, sensor, visitor) in sensors {
                 if when < time && !self.overlap_after(sensor, visitor) {
                     let (name, other) = (self.collider_name(sensor), self.collider_name(visitor));
-                    let body = self.body_name(slot);
+                    let body = self.body_name(solver.bodies[at + 1].slot);
                     self.events.push(Event::SensorEntered { sensor: name, other, body });
                     self.events.push(Event::SensorLeft { sensor: name, other, body });
                 }
             }
-            if time < 1.0 {
-                let mut pose = sweeps[at].at(time);
-                if let Some(carrier) = carrier {
-                    // What hit it moves on, and takes it along.
-                    pose = sweeps[carrier].at(1.0) * sweeps[carrier].at(time).inverse() * pose;
-                    pose.rotation = pose.rotation.normalize();
-                }
-                let body = self.bodies.at_mut(slot);
-                body.desc.pose = pose;
-                body.idle = 0.0;
-                for &slot in &body.colliders {
-                    let collider = self.colliders.at_mut(slot);
-                    collider.pose = pose * collider.desc.pose;
-                }
+        }
+        for at in 0..sweeps.len() {
+            let (time, carrier) = first[assembly[at] as usize];
+            if time >= 1.0 || !solver.bodies[at + 1].dynamic {
+                continue;
+            }
+            let mut pose = sweeps[at].at(time);
+            if let Some(carrier) = carrier {
+                // What hit it moves on, and takes it along.
+                pose = sweeps[carrier].at(1.0) * sweeps[carrier].at(time).inverse() * pose;
+                pose.rotation = pose.rotation.normalize();
+            }
+            let body = self.bodies.at_mut(solver.bodies[at + 1].slot);
+            body.desc.pose = pose;
+            body.idle = 0.0;
+            for &slot in &body.colliders {
+                let collider = self.colliders.at_mut(slot);
+                collider.pose = pose * collider.desc.pose;
             }
         }
+    }
+
+    /// For every body of the solver but the first, a number that it shares
+    /// with all that joints connect it to through bodies that can move.
+    fn assemblies(&self, solver: &Solver) -> Vec<u32> {
+        let mut parents: Vec<u32> = (0..solver.bodies.len() as u32 - 1).collect();
+        for (_, joint) in self.joints.iter() {
+            let [a, b] = joint.slots.map(|slot| self.index[slot as usize]);
+            if [a, b].iter().all(|&index| index > 0 && solver.bodies[index as usize].dynamic) {
+                let [a, b] = [a - 1, b - 1].map(|at| root(&mut parents, at));
+                parents[a.max(b) as usize] = a.min(b);
+            }
+        }
+        (0..parents.len() as u32).map(|at| root(&mut parents, at)).collect()
     }
 
     /// Whether the usual events tell about a visitor of a sensor.
@@ -1313,7 +1355,7 @@ impl World {
     }
 
     /// When a fast body first hits something, and the sensors on its way.
-    fn first_hit(&self, solver: &Solver, sweeps: &[Sweep], at: usize) -> Impact {
+    fn first_hit(&self, solver: &Solver, sweeps: &[Sweep], assembly: &[u32], at: usize) -> Impact {
         let sweep = &sweeps[at];
         let body = self.bodies.at(solver.bodies[at + 1].slot);
         let path = sweep.bounds();
@@ -1323,6 +1365,11 @@ impl World {
         for other in near {
             let target = self.colliders.at(other);
             let index = self.index[target.body as usize] as usize;
+            // The solver keeps the parts of an assembly apart well enough. If
+            // they stopped each other, a chain could hardly swing.
+            if index > 0 && assembly[index - 1] == assembly[at] && !target.desc.sensor {
+                continue;
+            }
             let still;
             let other_sweep = if index == 0 {
                 still = Sweep::still(self.bodies.at(target.body));
@@ -1404,13 +1451,6 @@ impl World {
         // Join bodies that touch, by the root of the tree that each is in.
         let count = self.solver.bodies.len();
         let mut parents: Vec<u32> = (0..count as u32).collect();
-        fn root(parents: &mut [u32], mut at: u32) -> u32 {
-            while parents[at as usize] != at {
-                parents[at as usize] = parents[parents[at as usize] as usize];
-                at = parents[at as usize];
-            }
-            at
-        }
         let mut restless = vec![false; count];
         let mut join = |slots: [u32; 2]| {
             let [a, b] = slots.map(|slot| self.index[slot as usize]);
@@ -1462,6 +1502,15 @@ impl World {
             }
         }
     }
+}
+
+/// The first of the things that are connected to this one.
+fn root(parents: &mut [u32], mut at: u32) -> u32 {
+    while parents[at as usize] != at {
+        parents[at as usize] = parents[parents[at as usize] as usize];
+        at = parents[at as usize];
+    }
+    at
 }
 
 /// What a fast body meets on its way.
