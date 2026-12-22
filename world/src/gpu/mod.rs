@@ -1,12 +1,16 @@
 //! Worlds that are computed on a GPU.
 
+mod joint;
 mod readback;
 mod solve;
 mod world;
 
 #[cfg(test)]
 pub(crate) use solve::{Point, Row};
-pub use world::{Capacity, GpuBody, GpuContact, GpuEvent, GpuStatus, GpuWorld, Pipelines, State};
+pub use world::{
+    Capacity, GpuBody, GpuContact, GpuEvent, GpuJoint, GpuStatus, GpuWorld, JointReading,
+    Pipelines, State,
+};
 
 use crate::Error;
 

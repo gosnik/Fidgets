@@ -133,7 +133,7 @@ impl Shape {
 
     /// Terrain around the origin, `size` wide along X and Z, from `rows` lines
     /// of heights: the lines follow each other along Z, their heights along X.
-    /// Only for bodies that don't move by forces.
+    /// It stops what comes from above, and on the GPU also from below. Only for bodies that don't move by forces.
     pub fn height_field(rows: usize, heights: &[f32], size: [f32; 2]) -> Result<Self, Error> {
         let columns = heights.len() / rows.max(1);
         check(

@@ -7,6 +7,7 @@ struct Settings {
     // the others.
     soft: vec4<f32>,
     fixed_soft: vec4<f32>,
+    joint_soft: vec4<f32>,
     substep: f32,
     push_speed: f32,
     bounce_speed: f32,
@@ -24,6 +25,8 @@ struct Color { first: u32, count: u32, }
 @group(0) @binding(4) var<storage, read> colors: array<Color>;
 // The rows by color.
 @group(0) @binding(5) var<storage, read> order: array<u32>;
+@group(0) @binding(6) var<storage, read_write> joints: array<Joint>;
+@group(0) @binding(7) var<storage, read> joint_order: array<u32>;
 @group(1) @binding(0) var<uniform> pass_color: vec4<u32>;
 
 // A body while constraints act on it.

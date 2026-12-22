@@ -105,6 +105,7 @@ impl From<&Motion> for GpuMotion {
 pub(crate) struct GpuSettings {
     soft: [f32; 4],
     fixed_soft: [f32; 4],
+    joint_soft: [f32; 4],
     substep: f32,
     push_speed: f32,
     bounce_speed: f32,
@@ -117,6 +118,7 @@ impl GpuSettings {
         Self {
             soft: soft(settings.contact),
             fixed_soft: soft(settings.fixed_contact),
+            joint_soft: soft(settings.joint),
             substep: settings.substep,
             push_speed: settings.push_speed,
             bounce_speed: settings.bounce_speed,
@@ -139,6 +141,10 @@ pub(crate) struct Solve {
     push_apart: ByColor,
     relax: ByColor,
     bounce: ByColor,
+    warm_joints: ByColor,
+    push_joints: ByColor,
+    relax_joints: ByColor,
+    finish_joints: ByColor,
 }
 
 /// A number for each dispatch of a pass, such as a color.
@@ -254,6 +260,8 @@ impl Solve {
                 (3, storage(false)),
                 (4, storage(true)),
                 (5, storage(true)),
+                (6, storage(false)),
+                (7, storage(true)),
             ],
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -261,7 +269,11 @@ impl Solve {
             bind_group_layouts: &[Some(&main), Some(&numbers.layout)],
             immediate_size: 0,
         });
-        let source = concat!(include_str!("types.wgsl"), include_str!("solve.wgsl"));
+        let source = concat!(
+            include_str!("types.wgsl"),
+            include_str!("solve.wgsl"),
+            include_str!("joints.wgsl")
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Fidgets solver"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -287,6 +299,10 @@ impl Solve {
             push_apart: by_color("push_apart"),
             relax: by_color("relax"),
             bounce: by_color("bounce"),
+            warm_joints: by_color("warm_joints"),
+            push_joints: by_color("push_joints"),
+            relax_joints: by_color("relax_joints"),
+            finish_joints: by_color("finish_joints"),
             layout: main,
         }
     }
@@ -301,6 +317,7 @@ impl Solve {
         main: &wgpu::BindGroup,
         [bodies, substeps, wide]: [u32; 3],
         (sizes, offset): (&wgpu::Buffer, u64),
+        joint_colors: &[u32],
     ) {
         pass.set_bind_group(0, main, &[]);
         numbers.set(pass, 0);
@@ -322,13 +339,32 @@ impl Solve {
                 pass.dispatch_workgroups(1, 1, 1);
             }
         };
+        // The colors of the joints are known, and the largest come first.
+        let wide_joints = joint_colors.iter().take_while(|&&count| count > 256).count();
+        let wide_joints = wide_joints.min(Numbers::COUNT - 1);
+        let each_joint = |pass: &mut wgpu::ComputePass<'_>, stage: &ByColor| {
+            for (color, count) in joint_colors[..wide_joints].iter().enumerate() {
+                pass.set_pipeline(&stage.one);
+                numbers.set(pass, color);
+                pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            }
+            if wide_joints < joint_colors.len() {
+                numbers.set(pass, wide_joints);
+                pass.set_pipeline(&stage.rest);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        };
         for _ in 0..substeps {
             each_body(pass, &self.accelerate);
+            each_joint(pass, &self.warm_joints);
             each_color(pass, &self.warm_start);
+            each_joint(pass, &self.push_joints);
             each_color(pass, &self.push_apart);
             each_body(pass, &self.advance);
+            each_joint(pass, &self.relax_joints);
             each_color(pass, &self.relax);
         }
+        each_joint(pass, &self.finish_joints);
         each_color(pass, &self.bounce);
     }
 }
@@ -336,6 +372,7 @@ impl Solve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::joint::JOINT;
     use crate::{Body, Collider, Settings, Shape, Vec3, World};
 
     fn read<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer) -> Vec<T> {
@@ -421,6 +458,8 @@ mod tests {
             let motion_buffer = upload(&device, bytemuck::cast_slice(&motions), storage);
             let row_buffer = upload(&device, bytemuck::cast_slice(&rows), storage);
             let color_buffer = upload(&device, bytemuck::cast_slice(&starts), storage);
+            let no_joints = upload(&device, &[0; JOINT as usize], storage);
+            let no_joint_order = upload(&device, &[0; 16], storage);
             let main = group(
                 &device,
                 &solve.layout,
@@ -431,13 +470,15 @@ mod tests {
                     (3, &row_buffer),
                     (4, &color_buffer),
                     (5, &order_buffer),
+                    (6, &no_joints),
+                    (7, &no_joint_order),
                 ],
             );
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 let counts = [bodies.len() as u32, settings.substeps, wide];
-                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0));
+                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0), &[]);
             }
             queue.submit([encoder.finish()]);
             let found: Vec<GpuMotion> = read(&device, &queue, &motion_buffer);

@@ -85,10 +85,11 @@ pub enum JointKind {
     Gear { ratio: f32 },
 }
 
-/// Connects two bodies.
+/// Connects two bodies of a [`World`](crate::World), or of a `GpuWorld`.
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Joint {
-    pub bodies: [BodyHandle; 2],
+pub struct Joint<B = BodyHandle> {
+    pub bodies: [B; 2],
     /// Anchor and axes on each body.
     pub frames: [Pose; 2],
     pub kind: JointKind,
@@ -100,8 +101,8 @@ pub struct Joint {
     pub break_torque: f32,
 }
 
-impl Joint {
-    pub fn new(kind: JointKind, bodies: [BodyHandle; 2], frames: [Pose; 2]) -> Self {
+impl<B> Joint<B> {
+    pub fn new(kind: JointKind, bodies: [B; 2], frames: [Pose; 2]) -> Self {
         Self {
             bodies,
             frames,

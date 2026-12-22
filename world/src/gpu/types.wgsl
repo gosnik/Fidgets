@@ -81,3 +81,76 @@ fn slides(normal: vec3<f32>) -> mat2x3<f32> {
     let first = vec3<f32>(b, side + normal.y * normal.y * a, -normal.y);
     return mat2x3<f32>(first, cross(normal, first));
 }
+
+
+// What a joint does along an axis.
+const MOTOR: u32 = 1u;
+const HAS_GOAL: u32 = 2u;
+// The motor holds its speed as far as its strength allows.
+const RIGID: u32 = 4u;
+const LOW: u32 = 8u;
+const HIGH: u32 = 16u;
+const LOCK: u32 = 32u;
+
+struct Law {
+    low: f32,
+    high: f32,
+    goal: f32,
+    speed: f32,
+    stiffness: f32,
+    damping: f32,
+    strength: f32,
+    does: u32,
+}
+
+const HOLD_POINT: u32 = 1u;
+const HOLD_TURN: u32 = 2u;
+const HOLD_AXIS: u32 = 4u;
+
+struct Joint {
+    a: u32,
+    b: u32,
+    kind: u32,
+    // How many of the laws are in use.
+    count: u32,
+    // Anchors and axes, seen from the axes of each body's inertia.
+    arm_a: vec3<f32>,
+    holds: u32,
+    arm_b: vec3<f32>,
+    // Of a gear.
+    ratio: f32,
+    axes_a: vec4<f32>,
+    axes_b: vec4<f32>,
+    break_force: f32,
+    break_torque: f32,
+    // Bit 0: a weld has linear springs.
+    springs: u32,
+    unused: u32,
+    laws: array<Law, 6>,
+
+    // From here on it belongs to the GPU.
+    // Between the centers of mass at the start of the step.
+    centers: vec3<f32>,
+    angle: f32,
+    point: vec3<f32>,
+    force: f32,
+    turn: vec3<f32>,
+    torque: f32,
+    // Impulses of the drive, the lower limit and the upper limit.
+    rows: array<vec4<f32>, 6>,
+    // 1 if there is no joint in this place, 2 if it broke.
+    broken: u32,
+    position: f32,
+    padding: vec2<u32>,
+}
+
+const PI: f32 = 3.14159265;
+
+// The turn about X, within half a circle.
+fn twist(turn: vec4<f32>) -> f32 {
+    let angle = 2.0 * atan2(turn.x, turn.w);
+    return angle - 2.0 * PI * (f32(angle > PI) - f32(angle < -PI));
+}
+
+// The same angle, as close to another one as full turns allow.
+fn unwrap(angle: f32, near: f32) -> f32 { return angle + 2.0 * PI * round((near - angle) / (2.0 * PI)); }

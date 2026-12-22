@@ -3,7 +3,10 @@
 
 mod common;
 use common::*;
-use fidgets::gpu::{Capacity, GpuBody, GpuEvent, GpuWorld, Pipelines, State, request_device};
+use fidgets::gpu::{
+    Capacity, GpuBody, GpuEvent, GpuJoint, GpuWorld, Pipelines, State, request_device,
+};
+use fidgets::{Joint, JointKind, Motor, Spring};
 use std::sync::{Arc, LazyLock};
 
 static GPU: LazyLock<(wgpu::Device, wgpu::Queue, Arc<Pipelines>)> = LazyLock::new(|| {
@@ -869,4 +872,376 @@ fn balls_roll_over_a_row_of_corners() {
             assert!((speed(&state).x / speed_now - 1.0).abs() < 0.005, "{state:?}");
         }
     }
+}
+
+/// The same bodies and joints in both worlds. Joints name bodies by number.
+struct Twins {
+    cpu: World,
+    gpu: GpuWorld,
+    cpu_bodies: Vec<BodyHandle>,
+    gpu_bodies: Vec<GpuBody>,
+    cpu_joints: Vec<fidgets::JointHandle>,
+    gpu_joints: Vec<GpuJoint>,
+}
+
+fn twins(settings: Settings, bodies: &[(Body, Collider)], joints: &[Joint<usize>]) -> Twins {
+    let mut cpu = World::new(settings.clone()).unwrap();
+    let mut gpu = with(settings, 4000);
+    let cpu_bodies: Vec<_> =
+        bodies.iter().map(|(body, shape)| add(&mut cpu, body.clone(), shape.clone())).collect();
+    let gpu_bodies: Vec<_> =
+        bodies.iter().map(|(body, shape)| gpu.add(body.clone(), shape.clone()).unwrap()).collect();
+    let (mut cpu_joints, mut gpu_joints) = (Vec::new(), Vec::new());
+    for joint in joints {
+        let one = Joint::new(joint.kind, joint.bodies.map(|at| cpu_bodies[at]), joint.frames);
+        let two = Joint::new(joint.kind, joint.bodies.map(|at| gpu_bodies[at]), joint.frames);
+        cpu_joints.push(cpu.add_joint(one.collide(joint.collide)).unwrap());
+        gpu_joints.push(gpu.add_joint(two.collide(joint.collide)).unwrap());
+    }
+    Twins { cpu, gpu, cpu_bodies, gpu_bodies, cpu_joints, gpu_joints }
+}
+
+impl Twins {
+    fn go(&mut self, seconds: f32) {
+        run(&mut self.cpu, seconds);
+        go(&mut self.gpu, seconds);
+    }
+
+    /// The largest distance and angle between bodies, and between the
+    /// readings of joints, in m, rad and shares of the load.
+    fn apart(&mut self) -> [f32; 4] {
+        let states = self.gpu.read_states();
+        let mut worst = [0.0f32; 4];
+        for (one, two) in self.cpu_bodies.iter().zip(&self.gpu_bodies) {
+            let one = self.cpu.body(*one).unwrap().pose();
+            let two = self.gpu.pose(*two, &states[two.index as usize]).unwrap();
+            worst[0] = worst[0].max(one.translation.distance(two.translation));
+            let turn = one.rotation.inverse() * two.rotation;
+            worst[1] =
+                worst[1].max(2.0 * Vec3::new(turn.x, turn.y, turn.z).length().min(1.0).asin());
+        }
+        for (one, two) in self.cpu_joints.iter().zip(&self.gpu_joints) {
+            let found = self.gpu.read_joint(*two).unwrap();
+            worst[2] =
+                worst[2].max((self.cpu.joint_position(*one).unwrap() - found.position).abs());
+            let load = self.cpu.joint_load(*one).unwrap();
+            for (one, two) in load.into_iter().zip(found.load) {
+                // The bodies weigh about 500 N.
+
+                worst[3] = worst[3].max((one - two).abs() / one.abs().max(500.0));
+            }
+        }
+        worst
+    }
+}
+
+#[test]
+fn every_joint_does_what_it_does_on_the_cpu() {
+    let spring = Spring::new(300.0, 4.0);
+    let soft = Spring::new(20.0, 0.5);
+    let hinge = |limits, motor| JointKind::Hinge { limits, motor };
+    let slider = |limits, motor| JointKind::Slider { limits, motor };
+    let kinds = [
+        ("weld", JointKind::Weld { linear: None, angular: None }),
+        ("soft weld", JointKind::Weld { linear: Some(spring), angular: Some(soft) }),
+        ("half-soft weld", JointKind::Weld { linear: None, angular: Some(soft) }),
+        ("other half-soft weld", JointKind::Weld { linear: Some(spring), angular: None }),
+        ("ball", JointKind::Ball { swing: None, twist: None, spring: None }),
+        ("cone", JointKind::Ball { swing: Some(0.4), twist: Some([-0.2, 0.3]), spring: None }),
+        ("sprung ball", JointKind::Ball { swing: None, twist: None, spring: Some((soft, 4.0)) }),
+        ("hinge", hinge(None, None)),
+        ("hinge with limits", hinge(Some([-0.3, 0.5]), None)),
+        ("hinge with a motor", hinge(None, Some(Motor::speed(3.0, 50.0)))),
+        ("weak motor", hinge(None, Some(Motor::speed(3.0, 0.5)))),
+        ("servo", hinge(None, Some(Motor::target(0.7, soft, 30.0)))),
+        ("slider", slider(Some([-0.4, 0.6]), None)),
+        ("driven slider", slider(None, Some(Motor::speed(0.5, 100.0)))),
+        ("sprung slider", slider(None, Some(Motor::target(0.3, spring, 100.0)))),
+        ("rope", JointKind::Distance { limits: [0.0, 1.3], spring: None }),
+        ("coil", JointKind::Distance { limits: [0.2, 9.0], spring: Some((0.8, spring)) }),
+        (
+            "mount",
+            JointKind::Mount {
+                stiffness: Vec3::new(200.0, 400.0, 100.0),
+                damping: Vec3::new(5.0, 2.0, 9.0),
+            },
+        ),
+    ];
+    for (name, kind) in kinds {
+        let bodies = [
+            (at(0.0, 3.0, 0.0), cuboid(0.1, 0.1, 0.1)),
+            (at(0.9, 3.0, 0.1), cuboid(0.3, 0.1, 0.2)),
+            (at(1.9, 3.0, 0.1), cuboid(0.2, 0.1, 0.3)),
+        ];
+        let mut bodies = bodies.to_vec();
+        bodies[0].0 = Body::fixed().position(Vec3::new(0.0, 3.0, 0.0));
+        let turn = Quat::from_euler(parry3d::glamx::EulerRot::XYZ, 0.3, 0.9, 0.2);
+        let frames =
+            |x: f32, y: f32| [x, y].map(|x| Pose::from_parts(Vec3::new(x, 0.05, 0.0), turn));
+        let joints = [
+            Joint::new(kind, [0, 1], frames(0.3, -0.6)),
+            // The other way round, between two that move.
+            Joint::new(kind, [2, 1], frames(-0.5, 0.5)),
+        ];
+        let settings = Settings { sleep: None, ..Settings::default() };
+        let mut both = twins(settings, &bodies, &joints);
+        // The CPU keeps an inertia until a body turned by some degrees. With a
+        // new one every time the two differ 40 to 150 times less at the end.
+        for (most, most_turned) in
+            [(0.001, 0.003), (0.002, 0.005), (0.003, 0.015), (0.005, 0.03), (0.01, 0.05)]
+        {
+            both.go(0.2);
+            let [far, turned, position, load] = both.apart();
+            println!("{name}: {far} m, {turned} rad, reading {position}, load {load}");
+            assert!(far < most && turned < most_turned, "{name}: {far} m and {turned} rad apart");
+            // Where a limit stops a body, the peak can be in another step.
+            let steady = !matches!(name, "cone" | "rope" | "slider" | "hinge with limits");
+            assert!(
+                position < 0.02 && (load < 0.05 || !steady),
+                "{name}: readings {position}, {load} apart"
+            );
+        }
+    }
+}
+
+#[test]
+fn gears_keep_their_ratio_for_many_turns() {
+    let axle = |x: f32| Body::fixed().position(Vec3::new(x, 0.0, 0.0));
+    let wheel = |x: f32| Body::dynamic().position(Vec3::new(x, 0.0, 1.0));
+    let bodies = [
+        (axle(0.0), cuboid(0.1, 0.1, 0.1)),
+        (wheel(0.0), cuboid(0.3, 0.3, 0.1)),
+        (wheel(3.0), cuboid(0.6, 0.6, 0.1)),
+    ];
+    let z = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+    let frame = |x: f32, y: f32, z_at: f32| Pose::from_parts(Vec3::new(x, y, z_at), z);
+    let hinge = |motor| JointKind::Hinge { limits: None, motor };
+    let joints = [
+        Joint::new(
+            hinge(Some(Motor::speed(10.0, 1.0e5))),
+            [0, 1],
+            [frame(0.0, 0.0, 1.0), frame(0.0, 0.0, 0.0)],
+        ),
+        Joint::new(hinge(None), [0, 2], [frame(3.0, 0.0, 1.0), frame(0.0, 0.0, 0.0)]),
+        Joint::new(JointKind::Gear { ratio: 2.5 }, [1, 2], [frame(0.0, 0.0, 0.0); 2]),
+    ];
+    let mut both = twins(Settings { gravity: Vec3::ZERO, ..Settings::default() }, &bodies, &joints);
+    both.go(5.0);
+    let [first, second] = [0, 1].map(|at| {
+        let joint = both.gpu_joints[at];
+        both.gpu.read_joint(joint).unwrap().position
+    });
+    close(first, 50.0, 0.5);
+    close(first + 2.5 * second, 0.0, 0.02);
+    // A jerk that the teeth can't hold within a step doesn't shift them.
+    let wheel = both.gpu_bodies[2];
+    both.gpu.set_velocity(wheel, Vec3::ZERO, Vec3::new(0.0, 0.0, 300.0)).unwrap();
+    go(&mut both.gpu, 2.0);
+    let [first, second] =
+        [0, 1].map(|at| both.gpu.read_joint(both.gpu_joints[at]).unwrap().position);
+    close(first + 2.5 * second, 0.0, 0.02);
+}
+
+/// A chain that hangs from a fixed body, with a ball as its load.
+fn chain(world: &mut GpuWorld, place: Vec3, links: usize, load: f32) -> Vec<GpuBody> {
+    let ball_joint = JointKind::Ball { swing: None, twist: None, spring: None };
+    let mut chain = vec![world.add(Body::fixed().position(place), cuboid(0.1, 0.1, 0.1)).unwrap()];
+    for link in 0..links {
+        let last = link + 1 == links;
+        let collider = cuboid(0.05, 0.1, 0.05);
+        let collider = if last { collider.density(1000.0 * load) } else { collider };
+        let body = Body::dynamic().position(place - Vec3::new(0.0, 0.2 * (link + 1) as f32, 0.0));
+        let body = world.add(body, collider).unwrap();
+        let above = Pose::from_translation(Vec3::new(0.0, -0.1, 0.0));
+        let below = Pose::from_translation(Vec3::new(0.0, 0.1, 0.0));
+        let joint = Joint::new(ball_joint, [chain[link], body], [above, below]);
+        world.add_joint(joint).unwrap();
+        chain.push(body);
+    }
+    chain
+}
+
+fn widest_gap(states: &[State], chain: &[GpuBody]) -> f32 {
+    let end = |body: &GpuBody, side: f32| {
+        let state = &states[body.index as usize];
+        place(state) + Quat::from_array(state.rotation) * Vec3::new(0.0, 0.1 * side, 0.0)
+    };
+    chain
+        .windows(2)
+        .map(|pair| end(&pair[0], -1.0).distance(end(&pair[1], 1.0)))
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn many_chains_carry_heavy_loads_and_sleep() {
+    // So many that the first colors get a dispatch of their own.
+    let mut world = gpu(4000);
+    let chains: Vec<_> = (0..320)
+        .map(|at| {
+            let place = Vec3::new((at % 20) as f32, 5.0, (at / 20) as f32);
+            chain(&mut world, place, 10, 20.0)
+        })
+        .collect();
+    let states = go(&mut world, 3.0);
+    let gap = chains.iter().map(|chain| widest_gap(&states, chain)).fold(0.0, f32::max);
+    assert!(gap < 0.004, "{gap} m");
+    assert_eq!(world.status().0.asleep, 3200, "{:?}", world.status().0);
+    // A hit at the end of one wakes that one and no other.
+    let hit = *chains[7].last().unwrap();
+    world.set_velocity(hit, Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO).unwrap();
+    go(&mut world, 0.3);
+    assert_eq!(world.status().0.asleep, 3190, "{:?}", world.status().0);
+}
+
+#[test]
+fn a_joint_breaks_above_its_load_only_and_tells() {
+    let mut world = gpu(100);
+    let top = world.add(Body::fixed().position(Vec3::new(0.0, 5.0, 0.0)), ball(0.1)).unwrap();
+    let weld = JointKind::Weld { linear: None, angular: None };
+    let mut hang = |x: f32, share: f32| {
+        let body = world.add(at(x, 4.0, 0.0), cuboid(0.1, 0.1, 0.1)).unwrap();
+        // 8 kg.
+        let limit = share * 8.0 * 9.81;
+        let frames = [Vec3::new(x, -1.0, 0.0), Vec3::ZERO].map(Pose::from_translation);
+        let joint = Joint::new(weld, [top, body], frames).breaks_at(limit, f32::INFINITY);
+        (body, world.add_joint(joint).unwrap())
+    };
+    let (strong, holds) = hang(1.0, 1.05);
+    let (weak, breaks) = hang(-1.0, 0.95);
+    let mut news = Vec::new();
+    for _ in 0..60 {
+        world.step(STEP).unwrap();
+        news.extend_from_slice(world.events());
+        world.read_states();
+        news.extend_from_slice(world.events());
+    }
+    let states = world.read_states();
+    close(place(&states[strong.index as usize]).y, 4.0, 1.0e-3);
+    assert!(place(&states[weak.index as usize]).y < 0.0);
+    assert!(world.joint(holds).is_some() && world.joint(breaks).is_none());
+    let broken: Vec<_> = news
+        .iter()
+        .filter_map(|(step, event)| match event {
+            GpuEvent::JointBroke { joint, bodies, force, .. } => {
+                Some((*step, *joint, *bodies, *force))
+            }
+            _ => None,
+        })
+        .collect();
+    broken.iter().for_each(|&(step, joint, bodies, force)| {
+        assert!(joint == breaks && bodies == [top, weak] && step < 10);
+        close(force, 8.0 * 9.81, 8.0);
+    });
+    assert!(!broken.is_empty() && broken.iter().all(|one| *one == broken[0]));
+    // What it joined can touch again.
+    let above = Pose::from_translation(Vec3::new(0.0, 5.3, 0.0));
+    world.set_pose(weak, above).unwrap();
+    world.set_velocity(weak, Vec3::ZERO, Vec3::ZERO).unwrap();
+    let state = go(&mut world, 0.3)[weak.index as usize];
+    close(place(&state).y, 5.2, 0.01);
+    let [force, _] = world.read_joint(holds).unwrap().load;
+    close(force, 8.0 * 9.81, 0.1);
+}
+
+#[test]
+fn joints_come_and_go_and_wake_their_bodies() {
+    let mut world = gpu(100);
+    let top = world.add(Body::fixed().position(Vec3::new(0.0, 5.0, 0.0)), ball(0.1)).unwrap();
+    let arm = world.add(at(1.0, 5.0, 0.0), cuboid(0.4, 0.05, 0.05)).unwrap();
+    let z = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+    let frames = [Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)].map(|at| Pose::from_parts(at, z));
+    let servo = |angle| Some(Motor::target(angle, Spring::new(2.0e4, 4.0e3), 1.0e5));
+    let kind = JointKind::Hinge { limits: None, motor: servo(0.0) };
+    let hinge = world.add_joint(Joint::new(kind, [top, arm], frames)).unwrap();
+    let state = go(&mut world, 3.0)[arm.index as usize];
+    assert!(state.is_sleeping() && place(&state).y > 4.95, "{state:?}");
+    // A new target wakes the arm.
+    world.set_motor(hinge, servo(1.0)).unwrap();
+    let state = go(&mut world, 3.0)[arm.index as usize];
+    close(place(&state).y, 5.0 + 1.0f32.sin(), 0.01);
+    assert!(state.is_sleeping());
+    // Without the joint it falls.
+    world.remove_joint(hinge).unwrap();
+    assert!(world.remove_joint(hinge).is_err() && world.set_motor(hinge, None).is_err());
+    let state = go(&mut world, 1.0)[arm.index as usize];
+    close(place(&state).y, 5.0 + 1.0f32.sin() - 0.5 * 9.81, 0.1);
+    // Joints go with their bodies, and their places are used again.
+    let again = world.add_joint(Joint::new(kind, [top, arm], frames)).unwrap();
+    world.remove(arm).unwrap();
+    assert!(world.joint(again).is_none());
+    assert!(world.add_joint(Joint::new(kind, [top, arm], frames)).is_err());
+    assert!(world.add_joint(Joint::new(kind, [top, top], frames)).is_err());
+    go(&mut world, 0.1);
+}
+
+#[test]
+fn joined_bodies_only_touch_if_they_should() {
+    for (collide, distance) in [(false, 0.0), (true, 0.4)] {
+        let mut world = weightless(100);
+        // Another one before, so that the lists don't start at the first body.
+        world.add(at(9.0, 0.0, 0.0), ball(0.2)).unwrap();
+        let bodies = [-1.0, 1.0].map(|x| world.add(at(x, 0.0, 0.0), ball(0.2)).unwrap());
+        let pull = Some((0.0, Spring::new(500.0, 100.0)));
+        let kind = JointKind::Distance { limits: [0.0, 9.0], spring: pull };
+        let joint = Joint::new(kind, bodies, [Pose::IDENTITY; 2]).collide(collide);
+        world.add_joint(joint).unwrap();
+        let states = go(&mut world, 3.0);
+        let [a, b] = bodies.map(|body| place(&states[body.index as usize]));
+        close(a.distance(b), distance, 0.01);
+    }
+}
+
+#[test]
+fn a_chain_that_is_thrown_at_a_wall_stops_in_one_piece() {
+    // The scene of the test of the CPU world. There a joint opens by up to
+    // 0.13 m, and here by 0.18 m at the highest speed.
+    let ball_joint = JointKind::Ball { swing: None, twist: None, spring: None };
+    let below = Vec3::new(0.0, 0.2, 0.0);
+    let above = Vec3::new(-0.05, -0.2, 0.0);
+    for thrown in [60.0, 150.0, 300.0] {
+        let mut world = weightless(100);
+        let wall = Body::fixed().position(Vec3::new(5.0, 0.0, 0.0));
+        world.add(wall, cuboid(0.01, 5.0, 5.0)).unwrap();
+        let mut chain: Vec<GpuBody> = Vec::new();
+        for k in 0..6 {
+            let link = at(0.05 * k as f32, 0.4 * k as f32, 0.0)
+                .velocity(Vec3::new(thrown, 0.0, 0.0))
+                .mass(1.0);
+            let link = world.add(link, cuboid(0.04, 0.15, 0.04)).unwrap();
+            if let Some(&last) = chain.last() {
+                let frames = [below, above].map(Pose::from_translation);
+                world.add_joint(Joint::new(ball_joint, [last, link], frames)).unwrap();
+            }
+            chain.push(link);
+        }
+        let mut gap = 0.0;
+        let mut widest = 0.0f32;
+        for _ in 0..60 {
+            world.step(STEP).unwrap();
+            let states = world.read_states();
+            let end = |body: GpuBody, arm: Vec3| {
+                let state = &states[body.index as usize];
+                assert!(place(state).x < 5.0, "{thrown} m/s: a link passed the wall");
+                place(state) + Quat::from_array(state.rotation) * arm
+            };
+            let gaps = chain.windows(2).map(|two| end(two[0], below).distance(end(two[1], above)));
+            gap = gaps.fold(0.0, f32::max);
+            widest = widest.max(gap);
+        }
+        println!("{thrown} m/s: {widest} m, then {gap} m");
+        assert!(widest < 0.2, "{thrown} m/s: a joint opened by {widest} m");
+        assert!(gap < 0.01, "{thrown} m/s: a joint is still open by {gap} m");
+    }
+}
+
+#[test]
+fn joined_bodies_pass_each_other_at_any_speed() {
+    let mut world = weightless(100);
+    let still = world.add(at(0.0, 0.0, 0.0), ball(0.2)).unwrap();
+    let thrown = at(-1.0, 0.0, 0.0).velocity(Vec3::new(120.0, 0.0, 0.0)).continuous(true);
+    let thrown = world.add(thrown, ball(0.2)).unwrap();
+    let rope = JointKind::Distance { limits: [0.0, 9.0], spring: None };
+    world.add_joint(Joint::new(rope, [still, thrown], [Pose::IDENTITY; 2])).unwrap();
+    let states = go(&mut world, 2.0 * STEP);
+    close(place(&states[thrown.index as usize]).x, 3.0, 1.0e-3);
 }
