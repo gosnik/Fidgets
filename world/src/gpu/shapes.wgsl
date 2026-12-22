@@ -14,6 +14,8 @@ struct Solid {
     // direction of a half-space.
     size: vec3<f32>,
     radius: f32,
+    // For the corners of triangles.
+    tips: vec3<f32>,
 }
 
 struct Manifold {
@@ -370,6 +372,10 @@ fn flip(m: Manifold) -> Manifold {
 }
 
 fn touch(a: Solid, b: Solid, reach: f32, closing: f32) -> Manifold {
+    if (b.kind == TRIANGLE) {
+        if (is_round(a)) { return touch_round_triangle(a, b, reach); }
+        return touch_cuboid_triangle(a, b, reach, closing);
+    }
     if (b.kind == HALF_SPACE) { return touch_half_space(a, b, reach); }
     if (a.kind == HALF_SPACE) { return flip(touch_half_space(b, a, reach)); }
     if (is_round(a) && is_round(b)) { return touch_round(a, b, reach); }
@@ -380,6 +386,7 @@ fn touch(a: Solid, b: Solid, reach: f32, closing: f32) -> Manifold {
 
 // A distance that is never too large, for sweeps.
 fn apart(a: Solid, b: Solid) -> Apart {
+    if (b.kind == TRIANGLE) { return apart_triangle(a, b); }
     if (b.kind == HALF_SPACE) {
         let up = b.axes * b.size;
         let far = dot(a.center - b.center, up);

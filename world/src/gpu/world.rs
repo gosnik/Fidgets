@@ -13,8 +13,14 @@ use crate::{
     solver::{Softness, StepSettings},
 };
 use bytemuck::{Pod, Zeroable};
-use parry3d::{bounding_volume::Aabb, mass_properties::MassProperties};
-use std::{collections::BTreeMap, sync::Arc};
+use parry3d::{
+    bounding_volume::{Aabb, BoundingVolume},
+    mass_properties::MassProperties,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use wgpu::BufferUsages as Usage;
 
 const DYNAMIC: u32 = 1;
@@ -28,7 +34,7 @@ const SENSOR: u32 = 128;
 const EVENTS: u32 = 256;
 const KINEMATIC: u32 = 512;
 
-const NEIGHBORS: u64 = 48;
+const NEIGHBORS: u64 = 96;
 /// Rounds in which all contacts look for a color, before the few that found
 /// none go on by themselves.
 const ROUNDS: usize = 4;
@@ -55,6 +61,9 @@ struct Params {
     step: u32,
     sleep_delay: f32,
     touch_capacity: u32,
+    tree: u32,
+    tree_nodes: u32,
+    padding: [u32; 2],
 }
 
 /// `Shape` in world.wgsl.
@@ -286,9 +295,10 @@ impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Self {
         let numbers = Numbers::new(device);
         let source = format!(
-            "const COLORS: u32 = {COLORS}u;\n{}{}{}",
+            "const COLORS: u32 = {COLORS}u;\n{}{}{}{}",
             include_str!("types.wgsl"),
             include_str!("shapes.wgsl"),
+            include_str!("triangles.wgsl"),
             include_str!("world.wgsl")
         );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -412,12 +422,19 @@ struct Entry {
     /// Where the center of mass is on the body.
     local_center: Vec3,
     present: bool,
+    /// The mesh that a triangle belongs to.
+    owner: u32,
+    /// The triangles of a mesh.
+    parts: Vec<u32>,
 }
 
 /// A world of many bodies that is computed on a GPU and stays there.
 ///
-/// Every body has one ball, capsule or cuboid. Half-spaces can be scenery.
-/// Joints, meshes and other shapes are for a [`World`](crate::World).
+/// Every body has one ball, capsule or cuboid. Half-spaces, meshes and height
+/// fields can be fixed scenery. Each triangle of them counts as a body in the
+/// [`Capacity`]. A body touches up to 32 others or triangles at once, though
+/// flat parts of a mesh need few; what is beyond that shows up as lost in the
+/// [`GpuStatus`]. Joints and other shapes are for a [`World`](crate::World).
 pub struct GpuWorld {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -434,6 +451,9 @@ pub struct GpuWorld {
     /// Bodies whose shape has to be sent.
     unsent: Vec<u32>,
     large: Vec<u32>,
+    /// Whether the tree has to be made again.
+    meshes_changed: bool,
+    tree_nodes: u32,
     cell: f32,
     cells: u32,
     last_substep: f32,
@@ -522,7 +542,8 @@ impl GpuWorld {
         let sims = on_gpu(bodies * size_of::<SimBody>() as u64);
         let motions = on_gpu(bodies * size_of::<GpuMotion>() as u64);
         let status_buffer = on_gpu(size_of::<GpuStatus>() as u64);
-        let large_buffer = on_gpu(bodies * 4);
+        // Also for the tree of triangles, with less than two nodes for each.
+        let large_buffer = on_gpu(bodies * (4 + 2 * size_of::<Node>() as u64));
         let shares = on_gpu(bodies * 4);
         let company = on_gpu(bodies * 8);
         let touch = size_of::<Touch>() as u64;
@@ -609,6 +630,8 @@ impl GpuWorld {
             changed: false,
             unsent: Vec::new(),
             large: Vec::new(),
+            meshes_changed: false,
+            tree_nodes: 0,
             cell: 1.0,
             cells,
             last_substep: 0.0,
@@ -638,8 +661,9 @@ impl GpuWorld {
         })
     }
 
-    /// Add a body with a shape. Balls, capsules, cuboids and, unless forces
-    /// move the body, half-spaces are supported.
+    /// Add a body with a shape. Balls, capsules and cuboids are supported,
+    /// half-spaces unless forces move the body, and meshes and height fields
+    /// if it is fixed.
     pub fn add(&mut self, body: Body, collider: Collider) -> Result<GpuBody, Error> {
         body.validate()?;
         collider.validate()?;
@@ -649,6 +673,9 @@ impl GpuWorld {
         }
         if collider.sensor && body.kind == BodyKind::Dynamic {
             return unsupported("a sensor alone has no mass for forces to move");
+        }
+        if let Some((vertices, triangles)) = collider.shape.triangles() {
+            return self.add_mesh(body, collider, &vertices, &triangles);
         }
         let shape = &collider.shape.0;
         let mut own = GpuShape::default();
@@ -668,7 +695,9 @@ impl GpuWorld {
             }
             (own.kind, own.size) = (3, half_space.normal.to_array());
         } else {
-            return unsupported("a GPU world takes balls, capsules, cuboids and half-spaces");
+            return unsupported(
+                "a GPU world takes balls, capsules, cuboids, half-spaces and meshes",
+            );
         }
         let mut state = RigidBody::new(body);
         let sensor = collider.sensor;
@@ -735,7 +764,81 @@ impl GpuWorld {
             since: self.steps,
             local_center: state.local_center,
             present: true,
+            owner: 0,
+            parts: Vec::new(),
         };
+        self.reports |= flags & (SENSOR | EVENTS) != 0;
+        let index = self.place(entry, own, &start)?;
+        Ok(GpuBody { index, generation: self.entries[index as usize].generation })
+    }
+
+    fn add_mesh(
+        &mut self,
+        body: Body,
+        collider: Collider,
+        vertices: &[Vec3],
+        triangles: &[[u32; 3]],
+    ) -> Result<GpuBody, Error> {
+        if body.kind != BodyKind::Fixed {
+            return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
+        }
+        let room = self.capacity.bodies as usize - self.entries.len() + self.free.len();
+        if triangles.len() >= room {
+            return Err(Error::InvalidInput("the GPU world has too little room for the mesh"));
+        }
+        let pose = body.pose * collider.pose;
+        let vertices: Vec<Vec3> = vertices.iter().map(|&vertex| pose * vertex).collect();
+        let still = State { rotation: Quat::IDENTITY.to_array(), ..State::default() };
+        let entry = |owner| Entry {
+            generation: 0,
+            since: self.steps,
+            local_center: Vec3::ZERO,
+            present: true,
+            owner,
+            parts: Vec::new(),
+        };
+        let mut flags = PRESENT | LARGE;
+        flags |= if collider.sensor { SENSOR } else { 0 };
+        flags |= if collider.events { EVENTS } else { 0 };
+        let own = State {
+            center: body.pose.translation.to_array(),
+            rotation: body.pose.rotation.normalize().to_array(),
+            ..still
+        };
+        // The mesh itself has no shape.
+        let (whole, part) = (entry(0), entry(0));
+        let index = self.place(whole, GpuShape::default(), &own)?;
+        let mut parts = Vec::with_capacity(triangles.len());
+        for (triangle, (bends, [x, y, z])) in triangles.iter().zip(bends(&vertices, triangles)) {
+            let corners = triangle.map(|at| vertices[at as usize]);
+            let center = (corners[0] + corners[1] + corners[2]) / 3.0;
+            let [a, b, c] = corners.map(|corner| corner - center);
+            let shape = GpuShape {
+                kind: 4,
+                size: bends,
+                offset: a.to_array(),
+                own: b.extend(0.0).to_array(),
+                moments: c.to_array(),
+                turn: [x, y, z, 0.0],
+                flags,
+                friction: collider.friction,
+                restitution: collider.restitution,
+                outer: a.length().max(b.length()).max(c.length()),
+                groups: collider.filter.groups,
+                mask: collider.filter.mask,
+                ..GpuShape::default()
+            };
+            let part = Entry { owner: index, parts: Vec::new(), local_center: center, ..part };
+            parts.push(self.place(part, shape, &State { center: center.to_array(), ..still })?);
+        }
+        self.entries[index as usize].parts = parts;
+        self.meshes_changed = true;
+        self.reports |= flags & (SENSOR | EVENTS) != 0;
+        Ok(GpuBody { index, generation: self.entries[index as usize].generation })
+    }
+
+    /// Give a body, or a triangle of one, a place in the buffers.
+    fn place(&mut self, entry: Entry, own: GpuShape, start: &State) -> Result<u32, Error> {
         let index = if let Some(index) = self.free.pop() {
             let old = &mut self.entries[index as usize];
             *old = Entry { generation: old.generation + 1, ..entry };
@@ -746,21 +849,27 @@ impl GpuWorld {
             self.shapes.push(own);
             self.entries.len() as u32 - 1
         } else {
-            return unsupported("the GPU world is full");
+            return Err(Error::InvalidInput("the GPU world is full"));
         };
-        self.reports |= own.flags & (SENSOR | EVENTS) != 0;
+        if self.entries[index as usize].parts.is_empty() && self.shapes[index as usize].kind != 4 {
+            self.entries[index as usize].owner = index;
+        }
         self.unsent.push(index);
         self.changed = true;
-        self.write_state(index, 0, bytemuck::bytes_of(&start));
-        Ok(GpuBody { index, generation: self.entries[index as usize].generation })
+        self.write_state(index, 0, bytemuck::bytes_of(start));
+        Ok(index)
     }
 
     pub fn remove(&mut self, body: GpuBody) -> Result<(), Error> {
         let index = self.check(body)?;
-        self.entries[index as usize].present = false;
-        self.shapes[index as usize].flags = 0;
-        self.unsent.push(index);
-        self.removed.push(index);
+        let parts = std::mem::take(&mut self.entries[index as usize].parts);
+        self.meshes_changed |= !parts.is_empty();
+        for index in parts.into_iter().chain([index]) {
+            self.entries[index as usize].present = false;
+            self.shapes[index as usize].flags = 0;
+            self.unsent.push(index);
+            self.removed.push(index);
+        }
         self.changed = true;
         Ok(())
     }
@@ -781,6 +890,9 @@ impl GpuWorld {
     /// Set how fast a body moves and turns. Kinematic bodies keep to it.
     pub fn set_velocity(&mut self, body: GpuBody, velocity: Vec3, spin: Vec3) -> Result<(), Error> {
         let index = self.check(body)?;
+        if !self.entries[index as usize].parts.is_empty() {
+            return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
+        }
         if !velocity.is_finite() || !spin.is_finite() {
             return Err(Error::InvalidInput("a velocity is not finite"));
         }
@@ -792,6 +904,9 @@ impl GpuWorld {
     /// Put a body somewhere else, without touching what is in between.
     pub fn set_pose(&mut self, body: GpuBody, pose: Pose) -> Result<(), Error> {
         let index = self.check(body)?;
+        if !self.entries[index as usize].parts.is_empty() {
+            return Err(Error::InvalidInput("a mesh on the GPU has to stay fixed"));
+        }
         if !pose.is_finite() {
             return Err(Error::InvalidInput("a pose is not finite"));
         }
@@ -807,7 +922,7 @@ impl GpuWorld {
             return;
         }
         self.changed = false;
-        let small = |shape: &GpuShape| shape.flags & PRESENT != 0 && shape.kind != 3;
+        let small = |shape: &GpuShape| shape.flags & PRESENT != 0 && shape.kind < 3;
         let mut sizes: Vec<f32> = self
             .shapes
             .iter()
@@ -829,6 +944,9 @@ impl GpuWorld {
         self.cell = 2.0 * (largest.max(1.0e-3) + reach);
         self.large.clear();
         for (index, shape) in self.shapes.iter_mut().enumerate() {
+            if shape.kind == 4 {
+                continue;
+            }
             let large = shape.flags & PRESENT != 0 && (shape.kind == 3 || shape.outer > largest);
             if large {
                 self.large.push(index as u32);
@@ -840,6 +958,12 @@ impl GpuWorld {
             }
         }
         self.queue.write_buffer(&self.large_buffer, 0, bytemuck::cast_slice(&self.large));
+        if std::mem::take(&mut self.meshes_changed) {
+            let nodes = tree(&self.shapes, &self.entries);
+            self.tree_nodes = nodes.len() as u32;
+            let start = 4 * u64::from(self.capacity.bodies);
+            self.queue.write_buffer(&self.large_buffer, start, bytemuck::cast_slice(&nodes));
+        }
         self.unsent.sort_unstable();
         self.unsent.dedup();
         // Runs of neighbors go at once.
@@ -902,6 +1026,9 @@ impl GpuWorld {
             step: self.steps as u32,
             sleep_delay: self.settings.sleep.map_or(1.0e30, |sleep| sleep.delay),
             touch_capacity: self.capacity.touches,
+            tree: self.capacity.bodies,
+            tree_nodes: self.tree_nodes,
+            padding: [0; 2],
         };
         self.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let solver = GpuSettings::new(&settings, bodies as usize);
@@ -1092,6 +1219,129 @@ impl GpuWorld {
     }
 }
 
+/// A node of the tree of triangles, in the order of a walk through it.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+struct Node {
+    low: [f32; 3],
+    /// Where the triangle is, or `u32::MAX`.
+    triangle: u32,
+    high: [f32; 3],
+    /// Where to go on from here if the box is not hit.
+    skip: u32,
+}
+
+fn tree(shapes: &[GpuShape], entries: &[Entry]) -> Vec<Node> {
+    let mut leaves: Vec<(Aabb, u32)> = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.present) {
+        for &part in &entry.parts {
+            let shape = &shapes[part as usize];
+            let center = entries[part as usize].local_center;
+            let [x, y, z, _] = shape.own;
+            let corners = [shape.offset, [x, y, z], shape.moments];
+            let corners = corners.map(|corner| center + Vec3::from(corner));
+            leaves.push((Aabb::from_points(corners), part));
+        }
+    }
+    let mut nodes = Vec::with_capacity(2 * leaves.len());
+    if !leaves.is_empty() {
+        grow(&mut leaves, &mut nodes);
+    }
+    nodes
+}
+
+/// Split at the middle triangle along the longest side.
+fn grow(leaves: &mut [(Aabb, u32)], nodes: &mut Vec<Node>) {
+    let mut bounds = leaves[0].0;
+    leaves.iter().for_each(|(leaf, _)| bounds.merge(leaf));
+    let at = nodes.len();
+    let triangle = if leaves.len() == 1 { leaves[0].1 } else { u32::MAX };
+    let (low, high) = (bounds.mins.to_array(), bounds.maxs.to_array());
+    nodes.push(Node { low, triangle, high, skip: 0 });
+    if leaves.len() > 1 {
+        let axis = bounds.extents().max_position();
+        let middle = leaves.len() / 2;
+        leaves.select_nth_unstable_by(middle, |a, b| {
+            a.0.center()[axis].total_cmp(&b.0.center()[axis]).then(a.1.cmp(&b.1))
+        });
+        let (first, second) = leaves.split_at_mut(middle);
+        grow(first, nodes);
+        grow(second, nodes);
+    }
+    nodes[at].skip = nodes.len() as u32;
+}
+
+/// How far the surface bends away at each edge of each triangle, in radians
+/// seen from where its normal points, or 10 where it ends. Then the largest
+/// angle to another normal around each corner, less than zero where many
+/// triangles meet and another one speaks for all.
+fn bends(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Vec<([f32; 3], [f32; 3])> {
+    // Vertices at the same place count as one.
+    let mut places: HashMap<[u32; 3], u32> = HashMap::new();
+    let same: Vec<u32> = (0..)
+        .zip(vertices)
+        .map(|(at, vertex)| {
+            let bits = vertex.to_array().map(|value| (value + 0.0).to_bits());
+            *places.entry(bits).or_insert(at)
+        })
+        .collect();
+    let mut edges: HashMap<(u32, u32), Vec<(usize, usize)>> = HashMap::new();
+    let ends = |triangle: [u32; 3], k: usize| {
+        let [a, b] = [k, (k + 1) % 3].map(|k| same[triangle[k] as usize]);
+        (a.min(b), a.max(b))
+    };
+    for (at, &triangle) in triangles.iter().enumerate() {
+        (0..3).for_each(|k| edges.entry(ends(triangle, k)).or_default().push((at, k)));
+    }
+    let bend = |at: usize, k: usize| {
+        let sharing = &edges[&ends(triangles[at], k)];
+        let [first, second] = sharing[..] else { return 10.0 };
+        let (other, side) = if first.0 == at { second } else { first };
+        let corners = triangles[at].map(|corner| vertices[corner as usize]);
+        let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+        let edge = corners[(k + 1) % 3] - corners[k];
+        let outward = edge.cross(normal).normalize_or_zero();
+        let tip = vertices[triangles[other][(side + 2) % 3] as usize] - corners[k];
+        -tip.dot(normal.normalize_or_zero()).atan2(tip.dot(outward))
+    };
+    let normals: Vec<Vec3> = triangles
+        .iter()
+        .map(|triangle| {
+            let [a, b, c] = triangle.map(|corner| vertices[corner as usize]);
+            (b - a).cross(c - a).normalize_or_zero()
+        })
+        .collect();
+    let mut around: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (at, triangle) in triangles.iter().enumerate() {
+        triangle.iter().for_each(|&k| around.entry(same[k as usize]).or_default().push(at));
+    }
+    let tip = |at: usize, k: usize| {
+        let others = &around[&same[triangles[at][k] as usize]];
+        let least = others.iter().map(|&other| normals[at].dot(normals[other])).fold(1.0, f32::min);
+        least.clamp(-1.0, 1.0).acos()
+    };
+    let mut found: Vec<([f32; 3], [f32; 3])> = (0..triangles.len())
+        .map(|at| ([0, 1, 2].map(|k| bend(at, k)), [0, 1, 2].map(|k| tip(at, k))))
+        .collect();
+    // One body can't touch all triangles around the tip of a cone. The one
+    // that bends the most there is the least likely to leave it to a neighbor.
+    for (&corner, sharing) in around.iter().filter(|(_, sharing)| sharing.len() > 6) {
+        let place = |at: usize| triangles[at].iter().position(|&k| same[k as usize] == corner);
+        let sharp = |at: usize| {
+            let k = place(at).unwrap_or(0);
+            found[at].0[k].min(found[at].0[(k + 2) % 3])
+        };
+        let first =
+            sharing.iter().copied().max_by(|&a, &b| sharp(a).total_cmp(&sharp(b)).then(b.cmp(&a)));
+        for &at in sharing.iter().filter(|&&at| Some(at) != first) {
+            if let Some(k) = place(at) {
+                found[at].1[k] = -1.0;
+            }
+        }
+    }
+    found
+}
+
 /// Find out what began and ended since the last report.
 fn compare(
     entries: &[Entry],
@@ -1101,30 +1351,41 @@ fn compare(
     list: &[Touch],
 ) {
     let mut now = Touching::new();
+    // A body can touch several triangles of a mesh.
+    let mut contacts: BTreeMap<[GpuBody; 2], (bool, GpuContact)> = BTreeMap::new();
     let mut list: Vec<&Touch> = list.iter().collect();
     list.sort_unstable_by_key(|touch| (touch.a, touch.b));
     for touch in list {
         let name = |index: u32| {
             // The place may belong to a newer body by now.
-            let entry = entries.get(index as usize).filter(|entry| entry.present);
-            entry
-                .filter(|entry| entry.since < step)
-                .map(|entry| GpuBody { index, generation: entry.generation })
+            let known = |index: u32| entries.get(index as usize).filter(|entry| entry.present);
+            let index = known(index).filter(|entry| entry.since < step)?.owner;
+            known(index).map(|entry| GpuBody { index, generation: entry.generation })
         };
         let (Some(a), Some(b)) = (name(touch.a), name(touch.b)) else { continue };
         let bodies = [a, b];
-        let sensed = touch.sensed != 0;
+        let (point, normal) = (Vec3::from(touch.point), Vec3::from(touch.normal));
+        let impulse = touch.impulse;
+        let contact = GpuContact { bodies, point, normal, impulse };
+        contacts
+            .entry(bodies)
+            .and_modify(|(_, all)| {
+                let total = all.impulse + impulse;
+                if total > 0.0 {
+                    all.point = (all.impulse * all.point + impulse * point) / total;
+                    let sum = all.impulse * all.normal + impulse * normal;
+                    all.normal = sum.try_normalize().unwrap_or(normal);
+                    all.impulse = total;
+                }
+            })
+            .or_insert((touch.sensed != 0, contact));
+    }
+    for (bodies, (sensed, contact)) in contacts {
         now.insert(bodies, sensed);
         let known = touching.remove(&bodies).is_some();
-        let contact = GpuContact {
-            bodies,
-            point: touch.point.into(),
-            normal: touch.normal.into(),
-            impulse: touch.impulse,
-        };
         let event = match (sensed, known) {
             (true, true) => continue,
-            (true, false) => GpuEvent::SensorEntered { sensor: b, other: a },
+            (true, false) => GpuEvent::SensorEntered { sensor: bodies[1], other: bodies[0] },
             (false, false) => GpuEvent::ContactBegan(contact),
             (false, true) => GpuEvent::ContactStayed(contact),
         };

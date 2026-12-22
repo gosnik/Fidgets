@@ -517,3 +517,331 @@ fn sensors_dont_slow_what_is_fast() {
     let states = go(&mut world, 0.1);
     close(place(&states[shot.index as usize]).x, 12.0, 0.01);
 }
+
+/// A surface over a grid of squares, `size` wide each, around the origin.
+fn surface(cells: u32, size: f32, height: impl Fn(f32, f32) -> f32) -> Shape {
+    let place = |at: u32| size * (at as f32 - 0.5 * cells as f32);
+    let side = cells + 1;
+    let vertices = (0..side * side)
+        .map(|at| (place(at / side), place(at % side)))
+        .map(|(x, z)| Vec3::new(x, height(x, z), z))
+        .collect();
+    let squares = (0..cells * cells).map(|at| at / cells * side + at % cells);
+    let triangles =
+        squares.flat_map(|a| [[a, a + 1, a + side], [a + 1, a + side + 1, a + side]]).collect();
+    Shape::mesh(vertices, triangles).unwrap()
+}
+
+/// The twelve triangles of a cuboid.
+fn hollow(size: Vec3) -> Shape {
+    let sign = |bit: u32| if bit == 0 { -1.0 } else { 1.0 };
+    let corners =
+        (0..8u32).map(|k| size * Vec3::new(sign(k & 1), sign(k & 2), sign(k & 4))).collect();
+    let faces =
+        [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    let triangles = faces.iter().flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]]).collect();
+    Shape::mesh(corners, triangles).unwrap()
+}
+
+#[test]
+fn shapes_rest_on_a_mesh_as_on_a_box() {
+    let mut world = gpu(1000);
+    let flat = Collider::new(surface(20, 0.5, |_, _| 0.0));
+    world.add(Body::fixed(), flat).unwrap();
+    let lying = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let capsule = || Collider::new(Shape::capsule(0.5, 0.2).unwrap());
+    let cases = [
+        (at(-3.1, 0.4, 0.1), common::ball(0.3), 0.3),
+        (at(-1.3, 0.4, 0.2), cuboid(0.4, 0.3, 0.6), 0.3),
+        (at(0.8, 0.3, 0.3).rotation(lying), capsule(), 0.2),
+        // Larger and smaller than the triangles.
+        (at(3.0, 0.6, 0.0), cuboid(1.2, 0.5, 1.2), 0.5),
+        (at(0.1, 0.1, -3.0), cuboid(0.05, 0.05, 0.05), 0.05),
+    ];
+    let bodies = cases.map(|(body, shape, height)| (world.add(body, shape).unwrap(), height));
+    let early = go(&mut world, 2.0);
+    let late = go(&mut world, 3.0);
+    for (body, height) in bodies {
+        let [before, after] = [&early, &late].map(|states| states[body.index as usize]);
+        close(place(&after).y, height, 0.003);
+        assert!(after.is_sleeping(), "{after:?}");
+        assert!(place(&after).distance(place(&before)) < 0.003, "{before:?} {after:?}");
+    }
+}
+
+#[test]
+fn nothing_trips_over_the_seams_of_a_mesh() {
+    let settings = Settings { sleep: None, ..Settings::default() };
+    let mut world = with(settings, 4000);
+    let flat = Collider::new(surface(40, 0.61, |_, _| 0.0)).friction(0.0);
+    world.add(Body::fixed(), flat).unwrap();
+    let speed_of = Vec3::new(5.0, 0.0, 0.7);
+    let shapes = [
+        common::ball(0.3),
+        cuboid(0.3, 0.3, 0.3),
+        cuboid(0.9, 0.3, 0.2),
+        Collider::new(Shape::capsule(0.4, 0.3).unwrap()),
+    ];
+    let sliders: Vec<_> = (0..)
+        .zip(shapes)
+        .map(|(k, shape)| {
+            let turn = if k == 3 { Quat::from_rotation_x(1.5707964) } else { Quat::IDENTITY };
+            let body = at(-11.0, 0.3, 2.0 * k as f32 - 4.0).rotation(turn).velocity(speed_of);
+            world.add(body, shape.friction(0.0)).unwrap()
+        })
+        .collect();
+    for _ in 0..12 {
+        let states = go(&mut world, 0.33);
+        for (k, body) in sliders.iter().enumerate() {
+            let state = &states[body.index as usize];
+            assert!(speed(state).distance(speed_of) < 0.01, "{k}: {state:?}");
+            assert!(spin(state).length() < 0.02, "{k}: {state:?}");
+            close(place(state).y, 0.3, 0.003);
+        }
+    }
+}
+
+#[test]
+fn a_box_of_triangles_is_like_a_box() {
+    let size = Vec3::new(1.0, 0.5, 1.5);
+    let lean = Quat::from_scaled_axis(Vec3::new(0.3, 0.2, 0.4));
+    let run = |hollow_one: bool| {
+        let mut world = gpu(64);
+        floor(&mut world);
+        let shape = if hollow_one { hollow(size) } else { Shape::cuboid(size).unwrap() };
+        let block = Body::fixed().position(Vec3::new(0.0, 0.5, 0.0)).rotation(lean);
+        world.add(block, Collider::new(shape)).unwrap();
+        // One on top, others against its edges and corners from the side.
+        let mut bodies =
+            vec![world.add(at(0.0, 1.6, 0.0).rotation(lean), cuboid(0.3, 0.3, 0.3)).unwrap()];
+        for k in 0..6 {
+            let angle = k as f32 * std::f32::consts::PI / 3.0 + 0.2;
+            let out = Vec3::new(angle.cos(), 0.0, angle.sin());
+            let start = 4.0 * out + Vec3::new(0.0, 0.31, 0.0);
+            let shape = if k % 2 == 0 { cuboid(0.3, 0.3, 0.3) } else { common::ball(0.3) };
+            let body = Body::dynamic().position(start).velocity(-3.0 * out);
+            bodies.push(world.add(body, shape.friction(0.2)).unwrap());
+        }
+        let states = go(&mut world, 1.2);
+        bodies.iter().map(|body| states[body.index as usize]).collect::<Vec<_>>()
+    };
+    let (box_states, mesh_states) = (run(false), run(true));
+    for (k, (one, other)) in box_states.iter().zip(&mesh_states).enumerate() {
+        let far = place(one).distance(place(other));
+        assert!(far < 0.1, "{k}: {far} m apart, {one:?} {other:?}");
+        // None got into it.
+        let inside = lean.inverse() * (place(other) - Vec3::new(0.0, 0.5, 0.0));
+        assert!((inside.abs() - size).max_element() > 0.2, "{k} is inside at {inside}");
+    }
+}
+
+#[test]
+fn a_heap_stays_on_hills_and_is_the_same_every_time() {
+    let run = || {
+        let mut world = gpu(4000);
+        // A bowl with bumps.
+        let hills =
+            |x: f32, z: f32| 0.04 * (x * x + z * z) + 0.3 * (1.7 * x).sin() * (1.3 * z).cos();
+        world.add(Body::fixed(), Collider::new(surface(36, 0.5, hills))).unwrap();
+        let bodies: Vec<_> = (0..300u32)
+            .map(|k| {
+                let (x, y, z) = (k % 6, k / 36, k / 6 % 6);
+                let place = Vec3::new(x as f32 - 2.5, 2.0 + 0.8 * y as f32, z as f32 - 2.5);
+                let shape = match k % 3 {
+                    0 => common::ball(0.25),
+                    1 => cuboid(0.3, 0.2, 0.25),
+                    _ => Collider::new(Shape::capsule(0.2, 0.2).unwrap()),
+                };
+                world
+                    .add(Body::dynamic().position(place + 0.05 * Vec3::Z * (k % 7) as f32), shape)
+                    .unwrap()
+            })
+            .collect();
+        let states = go(&mut world, 6.0);
+        for body in &bodies {
+            let state = &states[body.index as usize];
+            let at = place(state);
+            // The radius that fits into each shape, less the slope.
+            assert!(at.y > hills(at.x, at.z) + 0.1, "fell through: {state:?}");
+            assert!(at.x.abs() < 8.0 && at.z.abs() < 8.0, "out: {state:?}");
+        }
+        bodies.iter().map(|body| states[body.index as usize]).collect::<Vec<_>>()
+    };
+    assert!(run() == run(), "two runs differ");
+}
+
+#[test]
+fn fast_bodies_dont_pass_a_mesh() {
+    for speed in [20.0, 100.0, 400.0] {
+        let mut world = weightless(1000);
+        world.add(Body::fixed(), Collider::new(surface(16, 0.5, |_, _| 0.0))).unwrap();
+        let shapes = [
+            common::ball(0.1),
+            cuboid(0.1, 0.1, 0.1),
+            Collider::new(Shape::capsule(0.2, 0.1).unwrap()),
+        ];
+        let shots: Vec<_> = (0..12u32)
+            .map(|k| {
+                let start = Vec3::new(k as f32 * 0.57 - 3.0, 3.0, 0.13 * k as f32 - 1.0);
+                let turn = Quat::from_scaled_axis(Vec3::new(0.3 * k as f32, 0.2, 0.1));
+                let shot = Body::dynamic()
+                    .position(start)
+                    .rotation(turn)
+                    .velocity(Vec3::new(0.0, -speed, 0.0));
+                world.add(shot, shapes[k as usize % 3].clone()).unwrap()
+            })
+            .collect();
+        let states = go(&mut world, 0.5);
+        for (k, shot) in shots.iter().enumerate() {
+            let state = &states[shot.index as usize];
+            assert!(place(state).y > 0.05, "{k} at {speed} m/s: {state:?}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_reports_and_goes_as_a_whole() {
+    let mut world = gpu(1000);
+    let ground = Collider::new(surface(10, 0.5, |_, _| 0.0)).events(true);
+    let ground = world.add(Body::fixed(), ground).unwrap();
+    let body = world.add(at(0.1, 0.4, 0.1).mass(2.0), cuboid(0.7, 0.4, 0.7)).unwrap();
+    let mut log = Vec::new();
+    watch(&mut world, 20, |step, event| log.push((step, event)));
+    for (at, (step, event)) in log.iter().enumerate() {
+        let contact = match event {
+            GpuEvent::ContactBegan(contact) if at == 0 => contact,
+            GpuEvent::ContactStayed(contact) if at > 0 => contact,
+            other => panic!("{at}: {other:?}"),
+        };
+        assert_eq!(contact.bodies, [body, ground]);
+        // One report for all triangles, with the whole weight.
+        if *step > 10 {
+            close(contact.impulse, 2.0 * 9.81 * STEP, 0.02);
+            assert!(contact.point.distance(Vec3::new(0.1, 0.0, 0.1)) < 0.03, "{contact:?}");
+        }
+    }
+    assert_eq!(log.len(), 20, "{log:?}");
+    world.remove(ground).unwrap();
+    let states = go(&mut world, 1.0);
+    assert!(place(&states[body.index as usize]).y < -4.0, "it still stands on nothing");
+    // Its places are free again.
+    let again = Collider::new(surface(20, 0.5, |_, _| -10.0));
+    world.add(Body::fixed(), again).unwrap();
+}
+
+/// Where a body gets that flies slowly at a mesh, and is stopped by it.
+fn stopped_by(mesh: Shape, body: Body, shape: Collider) -> Vec3 {
+    let mut world = weightless(1000);
+    world.add(Body::fixed(), Collider::new(mesh)).unwrap();
+    let body = world.add(body, shape).unwrap();
+    place(&go(&mut world, 1.0)[body.index as usize])
+}
+
+#[test]
+fn meshes_stop_bodies_at_rims_ridges_and_from_below() {
+    let sheet = || surface(4, 0.5, |_, _| 0.0);
+    let boxed = || cuboid(0.2, 0.2, 0.2);
+    // From the side against the rim, which is at x = 1.
+    let from_side = || Body::dynamic().velocity(Vec3::new(-3.0, 0.0, 0.0));
+    for (shape, size) in [(common::ball(0.2), 0.2), (boxed(), 0.2)] {
+        let body = from_side().position(Vec3::new(2.0, 0.0, 0.0));
+        close(stopped_by(sheet(), body, shape).x, 1.0 + size, 0.01);
+    }
+    // Beside the middle it turns away, though never into the sheet.
+    let body = from_side().position(Vec3::new(2.0, 0.0, 0.1));
+    let x = stopped_by(sheet(), body, boxed()).x;
+    assert!((1.19..1.5).contains(&x), "it got to {x}");
+    // From below.
+
+    for shape in [common::ball(0.2), boxed()] {
+        let body = at(0.1, -1.0, 0.1).velocity(Vec3::new(0.0, 3.0, 0.0));
+        // A box can turn away again, as it does from other boxes.
+        let y = stopped_by(sheet(), body, shape).y;
+        assert!((-0.6..-0.19).contains(&y), "it got to {y}");
+    }
+    // An edge of a box across a sharp ridge along Z. It is twice as deep
+    // everywhere else, so that nothing but the two edges can touch.
+    let roof = || surface(2, 1.0, |x, _| -3.0 * x.abs());
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let turned = Quat::from_rotation_x(std::f32::consts::FRAC_PI_4);
+    let body = at(0.0, 1.0, 0.25).rotation(turned).velocity(Vec3::new(0.0, -3.0, 0.0));
+    close(stopped_by(roof(), body, boxed()).y, 0.4 * half, 0.01);
+}
+
+#[test]
+fn a_box_rests_on_spikes_under_its_face() {
+    let mut world = gpu(1000);
+    // Steep peaks 1 m apart, narrower than the box.
+    let peak = |x: f32, z: f32| {
+        let odd = |v: f32| (v / 0.5).round() as i32 % 2 != 0;
+        if odd(x) && odd(z) { 0.5 } else { -0.5 }
+    };
+    world.add(Body::fixed(), Collider::new(surface(8, 0.5, peak))).unwrap();
+    let body = world.add(at(0.0, 0.8, 0.0), cuboid(0.75, 0.2, 0.75)).unwrap();
+    let state = go(&mut world, 3.0)[body.index as usize];
+    close(place(&state).y, 0.7, 0.004);
+    assert!(state.is_sleeping(), "{state:?}");
+}
+
+#[test]
+fn a_box_rests_on_the_tips_of_round_cones() {
+    // Four cones with many sides, so that no two of them bend much.
+    for (sides, lean) in [(3u32, 0.0), (3, 0.5), (4, 0.4), (6, 0.0), (6, 0.5), (24, 0.0), (24, 0.4)]
+    {
+        let mut world = gpu(1000);
+        let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+        for (x, z) in [(0.55, 0.5), (0.55, -0.5), (-0.55, 0.5), (-0.55, -0.5)] {
+            let x = x - lean * f32::signum(x);
+            let tip = vertices.len() as u32;
+            vertices.push(Vec3::new(x + lean * x.signum(), 1.0, z));
+            for k in 0..sides {
+                let angle = (k as f32 + 0.3) * std::f32::consts::TAU / sides as f32;
+                vertices.push(Vec3::new(x + 0.2 * angle.cos(), 0.0, z + 0.2 * angle.sin()));
+                triangles.push([tip, tip + 1 + (k + 1) % sides, tip + 1 + k]);
+            }
+        }
+        let cones = Collider::new(Shape::mesh(vertices, triangles).unwrap());
+        world.add(Body::fixed(), cones).unwrap();
+        let body = world.add(at(0.0, 1.3, 0.0), cuboid(0.75, 0.2, 0.75)).unwrap();
+        let state = go(&mut world, 3.0)[body.index as usize];
+        assert!(state.is_sleeping(), "{sides} sides, {lean}: {state:?}");
+        close(place(&state).y, 1.2, 0.004);
+    }
+}
+
+#[test]
+fn bodies_rest_under_a_ceiling_of_triangles() {
+    let mut world = gpu(1000);
+    world.add(Body::fixed(), Collider::new(surface(12, 0.5, |_, _| 0.0))).unwrap();
+    let lying = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let shapes = [
+        (Quat::IDENTITY, cuboid(0.4, 0.2, 0.6)),
+        (lying, Collider::new(Shape::capsule(0.6, 0.2).unwrap())),
+        (Quat::IDENTITY, common::ball(0.2)),
+    ];
+    let bodies: Vec<_> = (0..)
+        .zip(shapes)
+        .map(|(k, (turn, shape))| {
+            let body = at(1.7 * k as f32 - 1.6, -0.3, 0.1).rotation(turn).gravity_scale(-1.0);
+            world.add(body, shape).unwrap()
+        })
+        .collect();
+    let states = go(&mut world, 3.0);
+    for (k, body) in bodies.iter().enumerate() {
+        let state = &states[body.index as usize];
+        close(place(state).y, -0.2, 0.003);
+        assert!(state.is_sleeping(), "{k}: {state:?}");
+    }
+}
+
+#[test]
+fn a_capsule_leaves_a_mesh_on_the_side_of_its_middle() {
+    for middle in [0.3f32, -0.3] {
+        let mut world = weightless(1000);
+        world.add(Body::fixed(), Collider::new(surface(4, 0.5, |_, _| 0.0))).unwrap();
+        let shape = Collider::new(Shape::capsule(0.6, 0.1).unwrap());
+        let body = world.add(at(0.1, middle, 0.15), shape).unwrap();
+        let state = go(&mut world, 1.0)[body.index as usize];
+        assert!(place(&state).y * middle.signum() > 0.65, "from {middle}: {state:?}");
+    }
+}

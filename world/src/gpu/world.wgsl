@@ -22,6 +22,10 @@ struct World {
     // Seconds until a slow body sleeps.
     sleep_delay: f32,
     touch_capacity: u32,
+    // The tree of triangles in `large`: where it starts, and its nodes.
+    tree: u32,
+    tree_nodes: u32,
+    padding: vec2<u32>,
 }
 
 const DYNAMIC: u32 = 1u;
@@ -150,7 +154,7 @@ struct Status {
 @group(0) @binding(23) var<storage, read_write> touches: Touches;
 @group(1) @binding(0) var<uniform> pass_number: vec4<u32>;
 
-const NEIGHBORS: u32 = 48u;
+const NEIGHBORS: u32 = 96u;
 const NO_COLOR: u32 = 255u;
 // The color of a body in a sensor. Such a pair has no row.
 const SENSED: u32 = 254u;
@@ -173,8 +177,11 @@ fn moves(state: State) -> bool {
 
 fn solid_at(id: u32, center: vec3<f32>, rotation: vec4<f32>) -> Solid {
     let shape = shapes[id];
+    if (shape.kind == TRIANGLE) {
+        return Solid(TRIANGLE, center, mat3x3<f32>(shape.offset, shape.own.xyz, shape.moments), shape.size, 0.0, shape.turn.xyz);
+    }
     return Solid(shape.kind, center + rotate(rotation, shape.offset),
-        matrix(times(rotation, shape.turn)), shape.size, shape.radius);
+        matrix(times(rotation, shape.turn)), shape.size, shape.radius, vec3<f32>(0.0));
 }
 
 fn solid(id: u32) -> Solid { return solid_at(id, states[id].center, states[id].rotation); }
@@ -185,6 +192,11 @@ fn bounds(id: u32) -> Bounds {
     let s = solid(id);
     if (s.kind == HALF_SPACE) { return Bounds(s.center, vec3<f32>(1.0e30)); }
     let m = s.axes;
+    if (s.kind == TRIANGLE) {
+        let low = min(m[0], min(m[1], m[2]));
+        let high = max(m[0], max(m[1], m[2]));
+        return Bounds(s.center + 0.5 * (low + high), 0.5 * (high - low));
+    }
     var half = vec3<f32>(s.radius);
     if (s.kind == CUBOID) {
         half += abs(m[0]) * s.size.x + abs(m[1]) * s.size.y + abs(m[2]) * s.size.z;
@@ -291,8 +303,30 @@ fn reach_of(i: u32, j: u32) -> vec2<f32> {
     return vec2<f32>(closing, min(REACH, 0.5 * size) + min(closing, 0.25 * size));
 }
 
+// The most that `reach_of` gives for something that doesn't move.
+fn reach_alone(i: u32) -> f32 {
+    let size = size_if_dynamic(i);
+    let state = states[i];
+    let closing = world.dt * (length(state.velocity.xyz) + length(state.spin.xyz) * shapes[i].outer);
+    return min(REACH, 0.5 * size) + min(closing, 0.25 * size);
+}
+
 fn boxes_meet(a: Bounds, b: Bounds, reach: f32) -> bool {
     return all(abs(b.center - a.center) <= a.half + b.half + reach);
+}
+
+// Each node has the corners of its box, the triangle or NONE, and where to
+// go on if the box is not hit. Returns the next node.
+struct Found { next: u32, triangle: u32, }
+
+fn visit(node: u32, box: Bounds) -> Found {
+    let at = world.tree + 8u * node;
+    let low = vec3<f32>(bitcast<f32>(large[at]), bitcast<f32>(large[at + 1u]), bitcast<f32>(large[at + 2u]));
+    let high = vec3<f32>(bitcast<f32>(large[at + 4u]), bitcast<f32>(large[at + 5u]), bitcast<f32>(large[at + 6u]));
+    if (any(box.center + box.half < low) || any(box.center - box.half > high)) {
+        return Found(large[at + 7u], NONE);
+    }
+    return Found(node + 1u, large[at + 3u]);
 }
 
 @compute @workgroup_size(64)
@@ -316,6 +350,14 @@ fn find_neighbors(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 if (!boxes_meet(own, bounds(j), reach_of(i, j).y)) { continue; }
             }
+            insert(i, &count, j);
+        }
+        let wide = Bounds(own.center, own.half + reach_alone(i));
+        for (var node = 0u; node < world.tree_nodes;) {
+            let found = visit(node, wide);
+            node = found.next;
+            let j = found.triangle;
+            if (j == NONE || !may_touch(i, j) || !boxes_meet(own, bounds(j), reach_of(i, j).y)) { continue; }
             insert(i, &count, j);
         }
         if (!has(i, LARGE)) {
@@ -745,6 +787,15 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let inner = shapes[i].inner;
     let far = length(path.shift);
+    if (far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
+        let box = Bounds(states[i].center + 0.5 * path.shift, 0.5 * abs(path.shift) + shapes[i].outer + SLOP);
+        for (var node = 0u; node < world.tree_nodes;) {
+            let found = visit(node, box);
+            node = found.next;
+            let j = found.triangle;
+            if (j != NONE && !has(j, SENSOR) && may_touch(i, j)) { share = min(share, first_hit(i, path, j, share)); }
+        }
+    }
     if (!has(i, LARGE) && far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
         // All cells near the way. One is passed at most every half cell.
         let stops = u32(min(ceil(2.0 * far / world.cell), 256.0));

@@ -150,6 +150,16 @@ impl Shape {
         &self.0
     }
 
+    /// The vertices and triangles of a mesh or a height field.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn triangles(&self) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
+        if let Some(field) = self.0.as_heightfield() {
+            return Some(field.to_trimesh());
+        }
+        let mesh = self.0.as_trimesh()?;
+        Some((mesh.vertices().to_vec(), mesh.indices().to_vec()))
+    }
+
     pub(crate) fn bounds(&self, pose: &Pose) -> Aabb {
         let bounds = self.0.compute_aabb(pose);
         // The search tree needs finite boxes.
