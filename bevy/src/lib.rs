@@ -27,6 +27,8 @@
 //! between its last two poses.
 
 mod components;
+#[cfg(feature = "debug")]
+mod debug;
 #[cfg(feature = "render")]
 mod draw;
 mod events;
@@ -34,6 +36,8 @@ mod physics;
 mod sync;
 
 pub use components::*;
+#[cfg(feature = "debug")]
+pub use debug::PhysicsGizmos;
 #[cfg(feature = "render")]
 pub use draw::{FromPhysics, PhysicsMaterial, physics_material};
 pub use events::*;
@@ -44,6 +48,8 @@ use bevy::prelude::*;
 
 /// Everything that most games need.
 pub mod prelude {
+    #[cfg(feature = "debug")]
+    pub use crate::PhysicsGizmos;
     pub use crate::{
         BodyOptions, Character, CharacterState, Collider, ContactBegan, ContactEnded,
         ContactStayed, Joint, JointBroke, Matter, Physics, PhysicsPlugin, PhysicsSystems,
@@ -135,6 +141,10 @@ impl Plugin for PhysicsPlugin {
         #[cfg(feature = "render")]
         if app.is_plugin_added::<bevy::pbr::PbrPlugin>() {
             draw::build(app);
+        }
+        #[cfg(feature = "debug")]
+        if app.is_plugin_added::<bevy::gizmos::GizmoPlugin>() {
+            debug::build(app);
         }
     }
 

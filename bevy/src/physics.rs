@@ -24,8 +24,8 @@ pub struct Physics {
     pub(crate) joint_names: HashMap<JointHandle, Entity>,
     /// Counts them.
     pub(crate) steps: u32,
-    /// Fixed bodies of colliders without one.
-    pub(crate) lone: bevy::ecs::entity::EntityHashSet,
+    /// The scale of colliders without a body, which got a fixed one.
+    pub(crate) lone: EntityHashMap<Vec3>,
 }
 
 /// Which colliders a query sees.

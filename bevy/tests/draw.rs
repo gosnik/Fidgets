@@ -237,3 +237,113 @@ fn matter_is_drawn_from_both_processors() {
         }
     }
 }
+
+#[cfg(feature = "debug")]
+#[test]
+fn lines_show_colliders_and_joints() {
+    let _one = ONE.lock().unwrap_or_else(|lock| lock.into_inner());
+    let mut app = app(Processor::Cpu, STEP);
+    let red = Color::srgb(1.0, 0.0, 0.0);
+    let blue = Color::srgb(0.0, 0.0, 1.0);
+    let mut spawn = |x: f32, collider: Collider| {
+        let there = Transform::from_xyz(x, 0.0, 0.0);
+        app.world_mut().spawn((RigidBody::Dynamic, collider, there)).id()
+    };
+    let cone = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].map(|corner| corner - 0.25);
+    let bodies = [
+        spawn(-2.0, Collider::ball(1.0)),
+        spawn(2.0, Collider::cuboid(2.0, 1.0, 1.0)),
+        spawn(20.0, Collider::hull(&cone).unwrap()),
+    ];
+    let kind = JointKind::Distance { limits: [0.0, 10.0], spring: None };
+    let frames = [Pose::IDENTITY, Pose::translation(0.0, 0.0, 3.0)];
+    app.world_mut().spawn(Joint::new(kind, [bodies[0], bodies[1]], frames));
+    for on in [false, true] {
+        let mut store = app.world_mut().resource_mut::<GizmoConfigStore>();
+        let (config, look) = store.config_mut::<PhysicsGizmos>();
+        config.enabled = on;
+        (look.on_cpu, look.joints) = (Some(red), Some(blue));
+        app.update();
+        app.update();
+        let picture = picture(&mut app);
+        save("lines_Cpu", &picture);
+        let bounds = |channel: usize| {
+            let mut bounds = Rect::EMPTY;
+            for (at, pixel) in picture.iter().enumerate() {
+                let rest = (0..3).filter(|&k| k != channel).map(|k| pixel[k]).max().unwrap();
+                if pixel[channel] > 100 && rest < pixel[channel] / 2 {
+                    let there = UVec2::new(at as u32 % SIZE.x, at as u32 / SIZE.x).as_vec2();
+                    bounds = bounds.union_point((there + 0.5) / SIZE.x as f32 * 8.0 - 4.0);
+                }
+            }
+            bounds
+        };
+        if !on {
+            assert!(bounds(0).is_empty() && bounds(2).is_empty());
+            continue;
+        }
+        let (bodies, joint) = (bounds(0), bounds(2));
+        assert!(bodies.min.distance(Vec2::new(-3.0, -1.0)) < 0.08, "{bodies:?}");
+        assert!(bodies.max.distance(Vec2::new(3.0, 1.0)) < 0.08, "{bodies:?}");
+        assert!(joint.min.distance(Vec2::new(-2.0, 0.0)) < 0.08, "{joint:?}");
+        assert!(joint.max.distance(Vec2::new(2.0, 3.0)) < 0.08, "{joint:?}");
+    }
+}
+
+/// Faces are as bright as they are turned to the light, and what jumps isn't
+/// drawn on its way.
+#[test]
+fn light_and_jumps_are_the_same_from_both_processors() {
+    let _one = ONE.lock().unwrap_or_else(|lock| lock.into_inner());
+    let found = [Processor::Cpu, Processor::Gpu].map(|processor| {
+        let mut app = app(processor, STEP);
+        app.world_mut().spawn((
+            DirectionalLight { illuminance: 1200.0, ..default() },
+            Transform::from_xyz(3.0, 2.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        let red = material(&mut app, unlit(Color::srgb(1.0, 0.0, 0.0)));
+        let green = StandardMaterial {
+            base_color: Color::srgb(0.0, 1.0, 0.0),
+            perceptual_roughness: 1.0,
+            reflectance: 0.0,
+            ..default()
+        };
+        let green = material(&mut app, physics_material(green));
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let meshes = [meshes.add(Cuboid::default()), meshes.add(Sphere::new(0.5))].map(Mesh3d);
+        let [boxy, round] = meshes;
+        let body = (RigidBody::Dynamic, Collider::cuboid(1.0, 1.0, 1.0));
+        // Stretched, so that its normals don't point away from its center.
+        app.world_mut().spawn((
+            body.clone(),
+            round,
+            green,
+            Velocity::angular(Vec3::Z * 1.5),
+            Transform::from_xyz(2.0, 0.0, 0.0).with_scale(Vec3::new(1.0, 1.5, 2.0)),
+        ));
+        let jumper = (body, boxy, red, Transform::from_xyz(-3.0, 0.0, -3.0));
+        let jumper = app.world_mut().spawn(jumper).id();
+        for _ in 0..24 {
+            app.update();
+        }
+        app.world_mut().get_mut::<Transform>(jumper).unwrap().translation.z = 3.0;
+        app.update();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(STEP / 2));
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        let there = physics.world().is_on_gpu(physics.body_handle(jumper).unwrap());
+        assert_eq!(there, processor == Processor::Gpu);
+        let picture = picture(&mut app);
+        save(&format!("light_{processor:?}"), &picture);
+        let jumped = blob(&picture, 0).0;
+        assert!(jumped.distance(Vec2::new(-3.0, 3.0)) < 0.02, "{processor:?}: {jumped}");
+        picture
+    });
+    let shades: Vec<u8> =
+        found[0].iter().filter(|p| p[0] < 50 && p[1] > 60).map(|p| p[1]).collect();
+    let (dark, bright) = (shades.iter().min().unwrap(), shades.iter().max().unwrap());
+    assert!(bright - dark > 40, "from {dark} to {bright}");
+    let far = |(cpu, gpu): &(&[u8; 4], &[u8; 4])| (0..3).any(|k| cpu[k].abs_diff(gpu[k]) > 3);
+    let differ = found[0].iter().zip(&found[1]).filter(far).count();
+    assert!(differ < 20, "{differ} pixels differ");
+}

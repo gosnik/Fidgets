@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Physics for Bevy: rigid bodies, joints, sand, slime and soft bodies on CPU and GPU"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["bevy", "physics", "gamedev", "gpu"]
+categories = ["game-engines", "simulation"]
 
 [workspace]
 

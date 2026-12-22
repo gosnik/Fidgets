@@ -2663,6 +2663,7 @@ dependencies = [
  "glam",
  "parry3d",
  "thiserror 2.0.21",
+ "web-time",
  "wgpu",
  "wide",
 ]

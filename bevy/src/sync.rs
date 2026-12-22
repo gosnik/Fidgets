@@ -34,7 +34,7 @@ impl Physics {
             // It may have gone with its body.
             let _ = self.world.remove_collider(collider);
         }
-        if self.lone.contains(&entity) {
+        if self.lone.contains_key(&entity) {
             self.forget_body(entity);
         }
     }
@@ -156,7 +156,8 @@ pub(crate) fn enter(
     // Bodies.
     for (entity, kind) in &fresh.kinds {
         let Ok((_, options, velocity)) = all.bodies.get(entity) else { continue };
-        if let Some(body) = physics.bodies.get(&entity).filter(|_| !physics.lone.contains(&entity))
+        if let Some(body) =
+            physics.bodies.get(&entity).filter(|_| !physics.lone.contains_key(&entity))
         {
             if let Err(error) = physics.world.set_kind(*body, (*kind).into()) {
                 complain("body", entity, error);
@@ -209,7 +210,7 @@ pub(crate) fn enter(
     again.extend(&fresh.colliders);
     again.extend(fresh.parts.iter().filter(|entity| {
         // Alone, it moves as a body does.
-        !physics.lone.contains(entity)
+        !physics.lone.contains_key(entity)
     }));
     for entity in again {
         let Ok(collider) = all.colliders.get(entity) else { continue };
@@ -228,7 +229,7 @@ pub(crate) fn enter(
                 if let Some(body) = body {
                     physics.bodies.insert(entity, body);
                     physics.body_names.insert(body, entity);
-                    physics.lone.insert(entity);
+                    physics.lone.insert(entity, global.scale());
                 }
                 body
             }
@@ -303,6 +304,9 @@ pub(crate) fn enter(
         match added {
             Ok(matter) => {
                 physics.matter.insert(entity, matter);
+                #[cfg(not(feature = "render"))]
+                let _ = unwatched;
+                #[cfg(feature = "render")]
                 if unwatched {
                     let _ = physics.world.watch_points(matter, false);
                 }
@@ -343,10 +347,10 @@ pub(crate) fn follow_transforms(
         if global.scale().distance(motion.scale) > 1.0e-5 * motion.scale.length() {
             motion.scale = global.scale();
             // The shapes have to be made anew.
-            let mut own = std::iter::once(entity).chain(parts.iter_descendants(entity));
-            while let Some(mut collider) = own.next().and_then(|part| colliders.get_mut(part).ok())
-            {
-                collider.set_changed();
+            for part in std::iter::once(entity).chain(parts.iter_descendants(entity)) {
+                if let Ok(mut collider) = colliders.get_mut(part) {
+                    collider.set_changed();
+                }
             }
         }
         let old = physics.world.body(body).map_or(motion.now, |body| body.pose());
@@ -368,10 +372,15 @@ pub(crate) fn follow_transforms(
         }
     }
     for entity in &lone {
-        if physics.lone.contains(&entity)
+        if let Some(&scale) = physics.lone.get(&entity)
             && let Some(body) = physics.body_handle(entity)
             && let Ok(global) = places.compute_global_transform(entity)
         {
+            if global.scale().distance(scale) > 1.0e-5 * scale.length()
+                && let Ok(mut collider) = colliders.get_mut(entity)
+            {
+                collider.set_changed();
+            }
             let _ = physics.world.set_pose(body, pose(&global));
         }
     }

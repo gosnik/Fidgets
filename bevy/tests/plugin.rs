@@ -389,6 +389,24 @@ fn a_larger_scale_makes_a_larger_shape() {
     let ratio = physics(&app).body(ball).unwrap().mass() / mass;
     assert!((ratio - 8.0).abs() < 1.0e-3, "{ratio}");
     assert_eq!(app.world().get::<Transform>(ball).unwrap().scale, Vec3::splat(2.0));
+
+    // Also of colliders further down, whatever else hangs there, and of those
+    // that have no body.
+    let far = Vec3::new(50.0, 0.0, 0.0);
+    let body = spawn(&mut app, (RigidBody::Fixed, Transform::from_translation(far)));
+    app.world_mut().spawn((Transform::default(), ChildOf(body)));
+    let part = app.world_mut().spawn((Collider::ball(0.5), ChildOf(body))).id();
+    let alone = spawn(&mut app, (Collider::ball(0.5), Transform::from_translation(2.0 * far)));
+    run(&mut app, 2);
+    for (scaled, hit, at) in [(body, part, far), (alone, alone, 2.0 * far)] {
+        app.world_mut().get_mut::<Transform>(scaled).unwrap().scale = Vec3::splat(3.0);
+        run(&mut app, 2);
+        let from = at + 10.0 * Vec3::Y;
+        let found = physics(&app).cast_ray(from, -Vec3::Y, 20.0, &Seen::default());
+        let found = found.unwrap().unwrap();
+        assert_eq!(found.collider, hit);
+        assert!((found.distance - 8.5).abs() < 1.0e-3, "{found:?}");
+    }
 }
 
 #[test]
@@ -525,4 +543,36 @@ fn levels_come_from_meshes() {
     run(&mut app, 65);
     // Nothing caught it where two triangles meet.
     near(place(&app, body), Vec3::new(1.0, 0.2, 0.3), 0.02);
+}
+
+#[test]
+fn a_collider_joins_the_body_that_comes_later() {
+    let mut app = floating();
+    let parent = spawn(&mut app, Transform::from_xyz(0.0, 5.0, 0.0));
+    let part = app.world_mut().spawn((Collider::ball(0.5), ChildOf(parent))).id();
+    run(&mut app, 2);
+    assert_eq!(physics(&app).body(part).unwrap().mass(), 0.0);
+    app.world_mut().entity_mut(parent).insert(RigidBody::Dynamic);
+    run(&mut app, 2);
+    let physics = physics(&app);
+    assert!(physics.body(parent).unwrap().mass() > 100.0);
+    assert!(physics.body(part).is_none(), "it stood alone before");
+    assert_eq!(physics.world().bodies().count(), 1);
+}
+
+#[test]
+fn bodies_below_a_scaled_entity_are_where_the_physics_says() {
+    let mut app = floating();
+    let turn = Quat::from_rotation_z(0.5);
+    let place = Transform::from_xyz(1.0, 2.0, 3.0).with_rotation(turn).with_scale(Vec3::splat(2.0));
+    let parent = spawn(&mut app, place);
+    let velocity = Velocity::linear(Vec3::new(3.0, 1.0, 0.0));
+    let body =
+        (RigidBody::Dynamic, Collider::ball(0.5), velocity, Transform::from_xyz(1.0, 0.0, 0.0));
+    let body = app.world_mut().spawn((body, NoInterpolation, ChildOf(parent))).id();
+    run(&mut app, 64);
+    let there = physics(&app).body(body).unwrap().pose().translation;
+    near(there, place.transform_point(Vec3::X) + velocity.linear, 0.05);
+    let drawn = *app.world().get::<Transform>(body).unwrap();
+    near(place.transform_point(drawn.translation), there, 1.0e-4);
 }

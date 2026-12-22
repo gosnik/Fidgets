@@ -389,6 +389,16 @@ pub(crate) fn start(app: &mut App, options: Option<GpuOptions>) {
     let drawing = Drawing::new(&device, &queue);
     if let Some(options) = options.filter(|_| able) {
         let pipelines = Arc::new(Pipelines::new(&device));
+        // A driver may take seconds for these, once on each machine. No frame
+        // should wait for that.
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::spawn({
+            let pipelines = pipelines.clone();
+            move || {
+                pipelines.prepare_matter();
+                pipelines.prepare_hulls();
+            }
+        });
         let mut physics = world.resource_mut::<Physics>();
         if let Err(error) = physics.world.use_gpu(&device, &queue, &pipelines, options) {
             error!("the physics can't use the GPU: {error}");

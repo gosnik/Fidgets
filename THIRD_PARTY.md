@@ -71,6 +71,12 @@ this repository. The app links it if its feature `box3d` is on, and then has to
 come with its notice. [`world/THIRD_PARTY.md`](world/THIRD_PARTY.md) tells which
 two decisions of the new engine came from reading its source.
 
+## PCG
+
+`bevy/src/draw.wesl` spreads numbers with a function by Melissa O'Neill
+([PCG](https://www.pcg-random.org), MIT or Apache-2.0), written anew here from
+its published constants.
+
 ## The archived C++ app
 
 [`archive/`](archive/README.md) downloads Sokol (zlib) and Dear ImGui (MIT) to

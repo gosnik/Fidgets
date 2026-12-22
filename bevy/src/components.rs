@@ -310,6 +310,13 @@ impl Matter {
         Self::Slime(slime, fidgets::fill_box(-0.5 * size, 0.5 * size, slime.spacing))
     }
 
+    pub fn point_count(&self) -> usize {
+        match self {
+            Self::Grains(_, points) | Self::Slime(_, points) => points.len(),
+            Self::Soft(soft) => soft.nodes.len(),
+        }
+    }
+
     pub fn soft(soft: fidgets::Soft) -> Self {
         Self::Soft(Box::new(soft))
     }

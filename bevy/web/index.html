@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Fidgets - a level</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #9ebfe0; font-family: sans-serif; }
+      canvas { display: block; outline: none; }
+      #status { position: absolute; inset: 45% 0 auto; text-align: center; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="level"></canvas>
+    <div id="status">Loading…</div>
+    <script type="module">
+      const status = document.getElementById('status');
+      // A browser that just started may need a moment to find one.
+      let adapter;
+      for (let tries = 0; navigator.gpu && !adapter && tries < 20; ++tries) {
+        if (tries) await new Promise((resolve) => setTimeout(resolve, 250));
+        adapter = await navigator.gpu.requestAdapter();
+      }
+      if (!adapter) {
+        status.textContent = 'This page needs a browser with WebGPU.';
+      } else {
+        const {default: start} = await import('./level.js');
+        // Bevy leaves its start function by an exception.
+        await start().catch((error) => {
+          if (!String(error).includes('Using exceptions for control flow')) {
+            status.textContent = String(error);
+            throw error;
+          }
+        });
+        status.remove();
+      }
+    </script>
+  </body>
+</html>
