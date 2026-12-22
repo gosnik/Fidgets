@@ -35,6 +35,20 @@ fn entry(delta: Vec3, velocity: Vec3, radius: f32) -> Option<f32> {
 /// Sweep a point against a capsule. Add the moving sphere's radius to
 /// `radius` for sphere queries. Equal endpoints give a sphere.
 pub fn sweep(p: Vec3, v: Vec3, a: Vec3, b: Vec3, radius: f32, dt: f32) -> Option<Hit> {
+    // A NaN horizon otherwise passes the `time > dt` check below and leaks a
+    // nonsensical immediate contact into the solver. Negative radii are not a
+    // meaningful Minkowski expansion either.
+    if !p.is_finite()
+        || !v.is_finite()
+        || !a.is_finite()
+        || !b.is_finite()
+        || !radius.is_finite()
+        || radius < 0.
+        || !dt.is_finite()
+        || dt < 0.
+    {
+        return None;
+    }
     let axis = b - a;
     let unit = axis.normalize_or_zero();
     let nearest = |q: Vec3| a + unit * (q - a).dot(unit).clamp(0., axis.length());
@@ -137,6 +151,15 @@ mod tests {
         assert!(cast(Vec3::Y).is_none());
         let h = cast(-Vec3::Y).unwrap();
         assert_eq!(h.rebound(-Vec3::Y, Vec3::Y * 2., 1.), Vec3::Y * 5.);
+    }
+
+    #[test]
+    fn rejects_invalid_sweep_parameters() {
+        let valid = (Vec3::Y, -Vec3::Y, Vec3::ZERO, Vec3::X, 0.5, 1.);
+        assert!(sweep(valid.0, valid.1, valid.2, valid.3, -0.5, valid.5).is_none());
+        assert!(sweep(valid.0, valid.1, valid.2, valid.3, valid.4, -1.).is_none());
+        assert!(sweep(valid.0, valid.1, valid.2, valid.3, valid.4, f32::NAN).is_none());
+        assert!(sweep(Vec3::NAN, valid.1, valid.2, valid.3, valid.4, valid.5).is_none());
     }
 }
 

@@ -10,6 +10,37 @@ pub struct Ball {
 }
 
 impl Ball {
+    /// Resolve this ball against a surface with prescribed velocity at the
+    /// contact point. This is useful for flippers, conveyor belts and other
+    /// kinematic pinball hardware: `surface_velocity` is the velocity at the
+    /// point returned by a sweep, rather than the body's centre velocity.
+    ///
+    /// `normal` points from the surface toward the ball. The return value is
+    /// the positive normal closing speed before the impulse. A separating
+    /// contact leaves the ball unchanged and returns zero.
+    pub fn collide_surface(
+        &mut self,
+        normal: Vec3,
+        surface_velocity: Vec3,
+        restitution: f32,
+        friction: f32,
+    ) -> f32 {
+        if !surface_velocity.is_finite() {
+            return 0.;
+        }
+        // Resolve in the surface frame using the same inertia and friction
+        // as a stationary plane. Preserve separating velocities exactly.
+        let before = self.velocity;
+        self.velocity -= surface_velocity;
+        let closing = self.collide(None, normal, restitution, friction);
+        if closing > 0. {
+            self.velocity += surface_velocity;
+        } else {
+            self.velocity = before;
+        }
+        closing
+    }
+
     /// Resolves this ball against an equal-mass ball or a static plane.
     ///
     /// `normal` points from `other` (or the plane) toward `self`. The return
@@ -79,7 +110,7 @@ impl Ball {
         let other_contact_velocity = other_velocity + other_spin.cross(other_arm);
         let relative = self_contact_velocity - other_contact_velocity;
         let closing = -relative.dot(normal);
-        if closing <= 0. {
+        if !closing.is_finite() || closing <= 0. {
             return 0.;
         }
 
@@ -254,5 +285,19 @@ mod tests {
         ball.collide(None, Vec3::Y, 0., 1.);
         assert!(ball.velocity.is_finite() && ball.spin.is_finite());
         assert_eq!(ball.spin, Vec3::ZERO);
+    }
+
+    #[test]
+    fn moving_surface_transfers_motor_speed_and_spin() {
+        let mut ball = Ball {
+            velocity: -Vec3::Y,
+            radius: 1.,
+            ..Default::default()
+        };
+        let closing = ball.collide_surface(Vec3::Y, Vec3::new(3., 1., 0.), 0., 10.);
+        assert_eq!(closing, 2.);
+        let contact = ball.velocity + ball.spin.cross(-Vec3::Y);
+        assert!(contact.distance(Vec3::new(3., 1., 0.)) < 1e-6);
+        assert!(ball.spin.z > 0.);
     }
 }

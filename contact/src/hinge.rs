@@ -27,6 +27,18 @@ impl Hinge {
 
     fn query(self, p: Vec3, v: Vec3, radius: f32, dt: f32, tip_only: bool) -> Option<(Hit, Vec3)> {
         let Self { pivot, arm, omega } = self;
+        if !pivot.is_finite()
+            || !arm.is_finite()
+            || !omega.is_finite()
+            || !p.is_finite()
+            || !v.is_finite()
+            || !radius.is_finite()
+            || radius < 0.
+            || !dt.is_finite()
+            || dt < 0.
+        {
+            return None;
+        }
         let tip_speed = omega.cross(arm).length();
         if tip_speed == 0. {
             let start = if tip_only { pivot + arm } else { pivot };
@@ -165,5 +177,16 @@ mod tests {
         assert!(ARM.sweep(p, Vec3::ZERO, 0.25, 0.2).is_none());
         let (hit, _) = ARM.sweep(p, Vec3::ZERO, 0.25, 2.).unwrap();
         assert!((hit.time - (2. - 2. * 0.25_f32.atan() / PI)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn malformed_queries_do_not_report_a_contact() {
+        assert!(ARM.sweep(Vec3::Y, Vec3::ZERO, -0.1, 1.).is_none());
+        assert!(ARM.sweep(Vec3::Y, Vec3::ZERO, 0.1, f32::NAN).is_none());
+        let broken = Hinge {
+            omega: Vec3::NAN,
+            ..ARM
+        };
+        assert!(broken.sweep(Vec3::Y, Vec3::ZERO, 0.1, 1.).is_none());
     }
 }
