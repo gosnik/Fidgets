@@ -443,3 +443,81 @@ fn large_color_finish(@builtin(global_invocation_id) id: vec3<u32>) {
     put(stage.output, id.x, color);
     put(stage.output + stage.count, id.x, id.x);
 }
+
+// --- Rows of small worlds ------------------------------------------------------
+// `rows` starts with the first row of every body in color order. Two words per
+// row follow: the point with its side, and the bodies of both sides.
+// `active_points` holds a count and then every point once.
+var<workgroup> row_shift: array<u32, SORT_BLOCK>;
+
+fn active_points(pair: u32) -> u32 {
+    var points = 0u;
+    while (points < MANIFOLD_LANES && robot_contacts[pair * MANIFOLD_LANES + points].ids.z != 0u) { points += 1u; }
+    return points;
+}
+
+@compute @workgroup_size(256)
+fn large_rows(@builtin(local_invocation_index) lane: u32) {
+    // An entry per pair and side, sorted by body, with the unused ones last.
+    let entries = select(0u, 2u * pair_count(), live());
+    let run = (entries + SORT_BLOCK - 1u) / SORT_BLOCK;
+    let first = min(lane * run, entries);
+    let end = min(first + run, entries);
+    let keys = stage.incidence - 2u * stage.pair_capacity;
+    var total = 0u;
+    for (var at = first; at < end; at += 1u) {
+        put(stage.row_scratch, at, total);
+        if (table(keys, at) < params.body_count) { total += active_points(table(stage.incidence, at) / 2u); }
+    }
+    sums[lane] = total;
+    local_scan(lane);
+    let before = sums[lane] - total;
+    for (var at = first; at < end; at += 1u) { put(stage.row_scratch, at, before + table(stage.row_scratch, at)); }
+    if (lane == SORT_BLOCK - 1u) { put(stage.row_scratch, entries, sums[lane]); }
+    storageBarrier();
+    workgroupBarrier();
+
+    var id = 0u;
+    var start = 0u;
+    var count = 0u;
+    if (lane < params.body_count) {
+        id = table(stage.color_order + 16u + params.body_count, lane);
+        start = table(stage.row_scratch, table(stage.body_ranges, 2u * id));
+        count = table(stage.row_scratch, table(stage.body_ranges, 2u * id + 1u)) - start;
+    }
+    sums[lane] = count;
+    local_scan(lane);
+    if (lane < params.body_count) {
+        put(stage.rows, lane, sums[lane] - count);
+        row_shift[id] = sums[lane] - count - start;
+    }
+    if (lane == SORT_BLOCK - 1u) { put(stage.rows, params.body_count, sums[lane]); }
+    workgroupBarrier();
+
+    let rows = stage.rows + params.body_count + 1u;
+    for (var at = first; at < end; at += 1u) {
+        let body = table(keys, at);
+        if (body >= params.body_count) { break; }
+        let entry = table(stage.incidence, at);
+        let point = (entry / 2u) * MANIFOLD_LANES;
+        let row = row_shift[body] + table(stage.row_scratch, at);
+        let ends = (pair_body(entry / 2u, 0u) & 0xffffu) | (pair_body(entry / 2u, 1u) << 16u);
+        for (var k = 0u; k < active_points(entry / 2u); k += 1u) {
+            put(rows, 2u * (row + k), ((point + k) << 1u) | (entry % 2u));
+            put(rows, 2u * (row + k) + 1u, ends);
+        }
+    }
+
+    total = 0u;
+    for (var pair = first / 2u; pair < end / 2u; pair += 1u) { total += active_points(pair); }
+    sums[lane] = total;
+    local_scan(lane);
+    var slot = 1u + sums[lane] - total;
+    for (var pair = first / 2u; pair < end / 2u; pair += 1u) {
+        for (var k = 0u; k < active_points(pair); k += 1u) {
+            put(stage.active_points, slot, pair * MANIFOLD_LANES + k);
+            slot += 1u;
+        }
+    }
+    if (lane == SORT_BLOCK - 1u) { put(stage.active_points, 0u, sums[lane]); }
+}

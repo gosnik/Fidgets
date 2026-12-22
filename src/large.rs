@@ -25,6 +25,8 @@ const DIGITS: usize = 16;
 const SHORT_SCAN: usize = 32_768;
 const MORTON_BITS: u32 = 24;
 const TREE_ARITY: usize = 4;
+/// Worlds of up to this many bodies run many short stages in one workgroup.
+const SMALL: usize = 256;
 const NO_COLOR: u32 = 15;
 const ACCEPTED_HEADER: usize = 4;
 
@@ -110,6 +112,7 @@ pub(crate) struct LargePipelines {
     color_start: wgpu::ComputePipeline,
     color_round: wgpu::ComputePipeline,
     color_finish: wgpu::ComputePipeline,
+    rows: wgpu::ComputePipeline,
     prepare: [wgpu::ComputePipeline; 2],
     prepare_terrain: [wgpu::ComputePipeline; 2],
     solve: [SolvePipelines; 2],
@@ -121,6 +124,7 @@ struct SolvePipelines {
     stage_joints: wgpu::ComputePipeline,
     solve_color: wgpu::ComputePipeline,
     solve_serial: wgpu::ComputePipeline,
+    iterate: wgpu::ComputePipeline,
     joint_duals: wgpu::ComputePipeline,
     contact_duals: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
@@ -190,6 +194,7 @@ impl LargePipelines {
                 stage_joints: stage("large_stage_joints"),
                 solve_color: stage("large_solve_color"),
                 solve_serial: stage("large_solve_serial"),
+                iterate: stage("large_iterate"),
                 joint_duals: stage("large_joint_duals"),
                 contact_duals: stage("large_contact_duals"),
                 finalize: stage("large_finalize"),
@@ -215,6 +220,7 @@ impl LargePipelines {
             color_start: graph("large_color_start"),
             color_round: graph("large_color_round"),
             color_finish: graph("large_color_finish"),
+            rows: graph("large_rows"),
             prepare: extended(&prepare_module, "robot_prepare"),
             prepare_terrain: extended(&terrain_module, "robot_prepare"),
             solve,
@@ -254,7 +260,9 @@ struct StageRecord {
     color_scratch: u32,
     color_order: u32,
     coupled: u32,
-    padding: [u32; 3],
+    rows: u32,
+    active_points: u32,
+    row_scratch: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -321,7 +329,11 @@ pub(crate) struct LargeGraph {
     graph: Vec<Step>,
     /// Activity stages follow this many steps of `graph`.
     prepare_steps: usize,
+    /// Lists what `iteration` reads in a small world.
+    rows: Vec<Step>,
     iteration: Vec<Step>,
+    /// All iterations at once.
+    all_iterations: Option<Vec<Step>>,
     iterations: u32,
     finish: Vec<Step>,
     publish: Vec<Step>,
@@ -495,6 +507,17 @@ impl LargeGraph {
             0
         };
 
+        let small = bodies <= SMALL && inputs.joint_slots <= 4 * SMALL && colliders <= 4 * SMALL;
+        let [rows, active_points, row_scratch] = if small {
+            [
+                reserve(&mut end, bodies + 1 + 2 * MANIFOLD_CAPACITY * entries),
+                reserve(&mut end, 1 + MANIFOLD_CAPACITY * pair_capacity),
+                reserve(&mut end, entries + 1),
+            ]
+        } else {
+            [0; 3]
+        };
+
         let bytes = 4 * (ADJACENCY_WORD + end) as u64;
         if bytes > binding {
             return Err(Error::DeviceLimits);
@@ -533,6 +556,9 @@ impl LargeGraph {
             color_scratch: color_word as u32,
             color_order: color_order as u32,
             coupled: coupled as u32,
+            rows: rows as u32,
+            active_points: active_points as u32,
+            row_scratch: row_scratch as u32,
             ..Default::default()
         };
         let mut plan = Plan {
@@ -596,16 +622,27 @@ impl LargeGraph {
         plan.step(&solve.stage_joints, groups(inputs.joint_slots), [0; 4]);
         graph.extend(plan.take());
 
-        for color in 0..PARALLEL_COLORS {
-            plan.step(&solve.solve_color, Size::Color(color as u32), [color, 0, 0, 0]);
+        let mut rows = Vec::new();
+        let mut all_iterations = None;
+        if small {
+            plan.step(&pipelines.rows, Size::Groups(1), [0; 4]);
+            rows = plan.take();
+            let turns = inputs.iterations as usize;
+            plan.step(&solve.iterate, Size::Groups(1), [0, 0, turns, 0]);
+            all_iterations = Some(plan.take());
+            plan.step(&solve.iterate, Size::Groups(1), [0, 0, 1, 0]);
+        } else {
+            for color in 0..PARALLEL_COLORS {
+                plan.step(&solve.solve_color, Size::Color(color as u32), [color, 0, 0, 0]);
+            }
+            plan.step(
+                &solve.solve_serial,
+                Size::Color(PARALLEL_COLORS as u32),
+                [PARALLEL_COLORS, 0, 0, 0],
+            );
+            plan.step(&solve.joint_duals, groups(inputs.joint_slots), [0; 4]);
+            plan.step(&solve.contact_duals, Size::Pairs, [0; 4]);
         }
-        plan.step(
-            &solve.solve_serial,
-            Size::Color(PARALLEL_COLORS as u32),
-            [PARALLEL_COLORS, 0, 0, 0],
-        );
-        plan.step(&solve.joint_duals, groups(inputs.joint_slots), [0; 4]);
-        plan.step(&solve.contact_duals, Size::Pairs, [0; 4]);
         let iteration = plan.take();
         plan.step(&solve.finalize, groups(bodies.max(inputs.joint_slots)), [0; 4]);
         let finish = plan.take();
@@ -673,7 +710,9 @@ impl LargeGraph {
             broad,
             graph,
             prepare_steps,
+            rows,
             iteration,
+            all_iterations,
             iterations: inputs.iterations,
             finish,
             publish,
@@ -712,9 +751,7 @@ impl LargeGraph {
         activity: &[&Stage],
     ) {
         self.begin(pass, groups, activity);
-        for _ in 0..self.iterations {
-            self.run(pass, &self.iteration);
-        }
+        self.iterate(pass, groups, None::<fn(&mut wgpu::ComputePass<'_>)>);
         self.finish(pass, groups);
     }
 
@@ -746,20 +783,31 @@ impl LargeGraph {
         // A contact preparation fault leaves nothing to solve.
         self.pair_args.run(pass);
         bind(pass);
+        self.run(pass, &self.rows);
     }
 
     /// The iterations of [`solve`](Self::solve). `terms` runs before each one
-    /// and may bind groups of its own.
+    /// and may bind groups of its own. Without it the terms stay as they are.
     pub(crate) fn iterate(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         groups: [&wgpu::BindGroup; 2],
-        terms: impl Fn(&mut wgpu::ComputePass<'_>),
+        terms: Option<impl Fn(&mut wgpu::ComputePass<'_>)>,
     ) {
-        for _ in 0..self.iterations {
-            terms(pass);
+        let bind = |pass: &mut wgpu::ComputePass<'_>| {
             pass.set_bind_group(0, groups[0], &[]);
             pass.set_bind_group(1, groups[1], &[]);
+        };
+        if let (None, Some(all)) = (&terms, &self.all_iterations) {
+            bind(pass);
+            self.run(pass, all);
+            return;
+        }
+        for _ in 0..self.iterations {
+            if let Some(terms) = &terms {
+                terms(pass);
+            }
+            bind(pass);
             self.run(pass, &self.iteration);
         }
     }

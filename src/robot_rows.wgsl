@@ -49,9 +49,12 @@ fn solve_contact_body(id: u32) -> Body {
 }
 
 fn evaluate_contact(contact: RobotContactRecord, is_b: bool) -> ContactRows {
+    return evaluate_contact_between(contact, robot_colliders[contact.ids.x + 1u].ids.x,
+        robot_colliders[contact.ids.y + 1u].ids.x, is_b);
+}
+
+fn evaluate_contact_between(contact: RobotContactRecord, a_id: u32, b_id: u32, is_b: bool) -> ContactRows {
     var rows: ContactRows;
-    let a_id = robot_colliders[contact.ids.x + 1u].ids.x;
-    let b_id = robot_colliders[contact.ids.y + 1u].ids.x;
     let a = solve_contact_body(a_id);
     let b = solve_contact_body(b_id);
     let geometry = rotated_contact_geometry(contact, a, b,

@@ -320,6 +320,8 @@ pub struct CoupledWorld {
     contacts: wgpu::Buffer,
     attachments: wgpu::Buffer,
     grabs: wgpu::Buffer,
+    /// Bodies that a spring pulls.
+    grabbed: std::collections::BTreeSet<usize>,
     dispatches: wgpu::Buffer,
     groups: Vec<wgpu::BindGroup>,
     restarts: u32,
@@ -569,6 +571,7 @@ impl CoupledWorld {
             contacts,
             attachments: attachment_buffer,
             grabs,
+            grabbed: Default::default(),
             dispatches,
             groups,
             restarts: 0,
@@ -717,6 +720,11 @@ impl CoupledWorld {
         let record = [lane(target.to_array(), stiffness), lane(local.to_array(), 0.0)];
         let queue = &self.context.base.queue;
         queue.write_buffer(&self.grabs, 32 * body as u64, bytemuck::bytes_of(&record));
+        if stiffness > 0.0 {
+            self.grabbed.insert(body);
+        } else {
+            self.grabbed.remove(&body);
+        }
         Ok(())
     }
 
@@ -953,7 +961,14 @@ impl CoupledWorld {
                 run(pass, Stage::AttachmentLook, attachments);
             }
             if bodies > 0 {
-                large.iterate(pass, groups, |pass| run(pass, Stage::Bodies, bodies));
+                let terms = |pass: &mut wgpu::ComputePass<'_>| run(pass, Stage::Bodies, bodies);
+                // Only these terms depend on where the bodies are.
+                if triangles > 0 || attachments > 0 || !self.grabbed.is_empty() {
+                    large.iterate(pass, groups, Some(terms));
+                } else {
+                    terms(pass);
+                    large.iterate(pass, groups, None::<fn(&mut wgpu::ComputePass<'_>)>);
+                }
             }
             mark(pass, "body iterations");
             let Some(soft) = &self.soft else { continue };

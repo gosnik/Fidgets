@@ -10,7 +10,9 @@ struct LargeStage {
     nodes: u32, node_levels: u32, histogram: u32, blocks: u32,
     incidence: u32, body_ranges: u32, color_scratch: u32, color_order: u32,
     // Terms that a coupled world adds to every body, or zero.
-    coupled: u32, padding_a: u32, padding_b: u32, padding_c: u32,
+    coupled: u32,
+    // Contact points by body in color order, and once each. Small worlds only.
+    rows: u32, active_points: u32, row_scratch: u32,
 }
 struct LargeSchedule {
     colors: u32, rounds: u32, dirty: atomic<u32>, work_dirty: atomic<u32>,

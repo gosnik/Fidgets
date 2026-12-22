@@ -45,17 +45,7 @@ fn add_coupled(id: u32, block: ptr<function, RobotBlock>) {
 }
 
 fn solve_body(id: u32) {
-    let trial = candidates[id];
-    var block = robot_block(trial, robot_scratch.targets[id], params.dt);
-    for (var arc = robot_scratch.adjacency[id]; arc < robot_scratch.adjacency[id + 1u]; arc += 1u) {
-        let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
-        if (EXTENDED_WORLD && robot_joints[joint_id].ids.z != CONSTRAINT_REVOLUTE) {
-            assemble_constraint(joint_id, robot_joints[joint_id], id, &block);
-            continue;
-        }
-        robot_joint_assemble(robot_joints[joint_id], robot_scratch.joint_initial[joint_id],
-            load_multipliers(joint_id), robot_scratch.joint_duals[joint_id].effort.x, id, &block);
-    }
+    var block = start_block(id);
     for (var i = table(stage.body_ranges, 2u * id); i < table(stage.body_ranges, 2u * id + 1u); i += 1u) {
         let entry = table(stage.incidence, i);
         let first = (entry / 2u) * ROBOT_MANIFOLD_CAPACITY;
@@ -64,9 +54,7 @@ fn solve_body(id: u32) {
             add_contact_rows(&block, evaluate_contact(robot_contacts[point], entry % 2u == 1u));
         }
     }
-    if (stage.coupled != 0u) { add_coupled(id, &block); }
-    let proposal = robot_primal(trial, block);
-    if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
+    finish_block(id, &block);
 }
 
 fn color_member(index: u32) -> u32 {
@@ -93,24 +81,116 @@ fn large_solve_serial() {
     }
 }
 
-@compute @workgroup_size(64)
-fn large_joint_duals(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (!live() || id.x >= stage.joints) { return; }
-    let joint = robot_joints[id.x];
+fn update_joint(index: u32) {
+    let joint = robot_joints[index];
     if (EXTENDED_WORLD && joint.ids.z != CONSTRAINT_REVOLUTE) {
-        update_constraint(id.x, joint);
+        update_constraint(index, joint);
     } else if (joint.ids.x != ROBOT_STATIC_BODY) {
-        store_multipliers(id.x, robot_joint_dual(joint, robot_scratch.joint_initial[id.x], load_multipliers(id.x)));
+        store_multipliers(index, robot_joint_dual(joint, robot_scratch.joint_initial[index], load_multipliers(index)));
+    }
+}
+fn update_manifold(pair: u32) {
+    let first = pair * ROBOT_MANIFOLD_CAPACITY;
+    for (var point = first; point < first + ROBOT_MANIFOLD_CAPACITY; point += 1u) {
+        if (robot_contacts[point].ids.z == 0u) { break; }
+        update_contact(point);
     }
 }
 
 @compute @workgroup_size(64)
+fn large_joint_duals(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (live() && id.x < stage.joints) { update_joint(id.x); }
+}
+
+@compute @workgroup_size(64)
 fn large_contact_duals(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (!live() || id.x >= pair_count()) { return; }
-    let first = id.x * ROBOT_MANIFOLD_CAPACITY;
-    for (var point = first; point < first + ROBOT_MANIFOLD_CAPACITY; point += 1u) {
-        if (robot_contacts[point].ids.z == 0u) { break; }
-        update_contact(point);
+    if (live() && id.x < pair_count()) { update_manifold(id.x); }
+}
+
+// All of an iteration for small worlds, `count` times. One workgroup takes a
+// color after the other, which is much shorter than waiting for that many
+// dispatches. The lanes share the contacts of a color, listed by large_rows,
+// and each body adds its own in the order of solve_body.
+const LANES: u32 = 128u;
+struct Iteration { starts: array<u32, 10>, points: u32, live: bool, }
+var<workgroup> iteration: Iteration;
+var<workgroup> row_starts: array<u32, 257>;
+var<workgroup> staged_rows: array<ContactRows, LANES>;
+
+fn row_body(id: u32) -> u32 { return select(id, ROBOT_STATIC_BODY, id == 0xffffu); }
+fn start_block(id: u32) -> RobotBlock {
+    var block = robot_block(candidates[id], robot_scratch.targets[id], params.dt);
+    for (var arc = robot_scratch.adjacency[id]; arc < robot_scratch.adjacency[id + 1u]; arc += 1u) {
+        let joint_id = robot_arc(arc).x & ~ROBOT_JOINT_ARC;
+        if (EXTENDED_WORLD && robot_joints[joint_id].ids.z != CONSTRAINT_REVOLUTE) {
+            assemble_constraint(joint_id, robot_joints[joint_id], id, &block);
+            continue;
+        }
+        robot_joint_assemble(robot_joints[joint_id], robot_scratch.joint_initial[joint_id],
+            load_multipliers(joint_id), robot_scratch.joint_duals[joint_id].effort.x, id, &block);
+    }
+    return block;
+}
+fn finish_block(id: u32, block: ptr<function, RobotBlock>) {
+    if (stage.coupled != 0u) { add_coupled(id, block); }
+    let proposal = robot_primal(candidates[id], *block);
+    if (proposal.valid) { candidates[id] = proposal.body; } else { atomicMax(&status.fault, 1u); }
+}
+
+@compute @workgroup_size(LANES)
+fn large_iterate(@builtin(local_invocation_index) lane: u32) {
+    if (lane == 0u) {
+        iteration.live = live();
+        iteration.points = table(stage.active_points, 0u);
+        for (var color = 0u; color <= SERIAL_COLOR + 1u; color += 1u) {
+            iteration.starts[color] = table(stage.color_order, color);
+        }
+    }
+    for (var at = lane; at <= params.body_count; at += LANES) { row_starts[at] = table(stage.rows, at); }
+    let run = workgroupUniformLoad(&iteration);
+    if (!run.live) { return; }
+    let members = stage.color_order + 16u + params.body_count;
+    let rows = stage.rows + params.body_count + 1u;
+    for (var turn = 0u; turn < stage.count; turn += 1u) {
+        for (var color = 0u; color <= SERIAL_COLOR; color += 1u) {
+            let end = run.starts[color + 1u];
+            // The bodies of the last class may touch.
+            let width = select(LANES, 1u, color == SERIAL_COLOR);
+            for (var first = run.starts[color]; first < end; first += width) {
+                let last = min(first + width, end);
+                let owner = first + lane < last;
+                var id = 0u;
+                var block: RobotBlock;
+                if (owner) {
+                    id = table(members, first + lane);
+                    block = start_block(id);
+                }
+                let rows_end = workgroupUniformLoad(&row_starts[last]);
+                for (var batch = workgroupUniformLoad(&row_starts[first]); batch < rows_end; batch += LANES) {
+                    if (batch + lane < rows_end) {
+                        let item = table(rows, 2u * (batch + lane));
+                        let ends = table(rows, 2u * (batch + lane) + 1u);
+                        staged_rows[lane] = evaluate_contact_between(robot_contacts[item >> 1u],
+                            row_body(ends & 0xffffu), row_body(ends >> 16u), (item & 1u) != 0u);
+                    }
+                    workgroupBarrier();
+                    if (owner) {
+                        let to = min(batch + LANES, row_starts[first + lane + 1u]);
+                        for (var row = max(batch, row_starts[first + lane]); row < to; row += 1u) {
+                            add_contact_rows(&block, staged_rows[row - batch]);
+                        }
+                    }
+                    workgroupBarrier();
+                }
+                if (owner) { finish_block(id, &block); }
+                storageBarrier();
+            }
+        }
+        for (var joint = lane; joint < stage.joints; joint += LANES) { update_joint(joint); }
+        for (var point = lane; point < run.points; point += LANES) {
+            update_contact(table(stage.active_points, 1u + point));
+        }
+        storageBarrier();
     }
 }
 
