@@ -4,6 +4,7 @@
 //! Catto describes in "Solver2D" (<https://box2d.org/posts/2024/02/solver2d/>).
 //! Four manifolds are solved at once, one per lane.
 
+use crate::seams::Seams;
 use crate::{
     Pose, Vec3,
     body::{BodyHandle, ColliderHandle, ColliderState, RigidBody},
@@ -124,10 +125,14 @@ impl Contact {
                 self.manifolds.clear();
             }
         }
-        if !laid && round != [false; 2] {
+        // So do balls on meshes, where they touch the next triangle early.
+        let meshes = [&a.desc.shape.1, &b.desc.shape.1].map(Option::as_deref);
+        let on_mesh = meshes.iter().any(Option::is_some)
+            && (first.as_ball().is_some() || second.as_ball().is_some());
+        if !laid && (on_mesh || round != [false; 2]) {
             for manifold in &mut self.manifolds {
-                if round[0] != round[1] {
-                    straighten(manifold, &relative, first, second);
+                if on_mesh || round[0] != round[1] {
+                    straighten(manifold, &relative, [first, second], meshes);
                 }
                 measure(manifold, &relative);
             }
@@ -137,6 +142,25 @@ impl Contact {
         for manifold in &mut self.manifolds {
             let frame = manifold.subshape_pos1().map_or(a.pose, |part| a.pose * *part);
             manifold.data = keep(manifold, reach, 2.0 * slop);
+            // Meshes push only along the directions that belong to a triangle.
+            let turn = relative.rotation;
+            let (n1, n2) = (manifold.local_n1, manifold.local_n2);
+            let deepest = manifold.points.iter().min_by(|a, b| a.dist.total_cmp(&b.dist));
+            let (p1, p2) = deepest.map_or_else(Default::default, |at| (at.local_p1, at.local_p2));
+
+            if let Some(seams) = &a.desc.shape.1 {
+                match seams.push_along(manifold.subshape1, p1, n1) {
+                    Some(out) => {
+                        (manifold.local_n1, manifold.local_n2) = (out, turn.inverse() * -out)
+                    }
+                    None => manifold.data.count = 0,
+                }
+            } else if let Some(seams) = &b.desc.shape.1 {
+                match seams.push_along(manifold.subshape2, p2, n2) {
+                    Some(out) => (manifold.local_n1, manifold.local_n2) = (turn * -out, out),
+                    None => manifold.data.count = 0,
+                }
+            }
             // Edges of boxes that lie side by side diagonally would only
             // keep the solver busy.
             let on_face = |normal: Vec3| normal.abs().max_element() > 0.999;
@@ -961,10 +985,23 @@ fn side_radius(shape: &dyn Shape, height: Real) -> Option<Real> {
 /// and the points on them are sometimes far from where the shape touches.
 /// That keeps a cylinder rolling on level ground, or makes it hop. Where the
 /// other shape is flat, its side tells the normal and the points exactly.
-fn straighten(manifold: &mut Manifold, relative: &Pose, first: &dyn Shape, second: &dyn Shape) {
+fn straighten(
+    manifold: &mut Manifold,
+    relative: &Pose,
+    [first, second]: [&dyn Shape; 2],
+    seams: [Option<&Seams>; 2],
+) {
     let mut flat = [None; 2];
     with_part(first, manifold.subshape1, &mut |part| flat[0] = flat_side(part, manifold.local_n1));
     with_part(second, manifold.subshape2, &mut |part| flat[1] = flat_side(part, manifold.local_n2));
+    if let Some(point) = manifold.points.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) {
+        if let Some(seams) = seams[0] {
+            flat[0] = seams.flat(manifold.subshape1, point.local_p1, manifold.local_n1);
+        }
+        if let Some(seams) = seams[1] {
+            flat[1] = seams.flat(manifold.subshape2, point.local_p2, manifold.local_n2);
+        }
+    }
     let side = match flat {
         [Some(_), None] => 0,
         [None, Some(_)] => 1,
@@ -978,6 +1015,21 @@ fn straighten(manifold: &mut Manifold, relative: &Pose, first: &dyn Shape, secon
     let old = if side == 0 { manifold.local_n2 } else { manifold.local_n1 };
     let new = on_round.rotation.inverse() * -along;
     [manifold.local_n1, manifold.local_n2] = if side == 0 { [normal, new] } else { [new, normal] };
+    // The lowest point of a ball is known.
+    let mut radius = None;
+    let (shape, part) =
+        if side == 0 { (second, manifold.subshape2) } else { (first, manifold.subshape1) };
+    with_part(shape, part, &mut |part| radius = part.as_ball().map(|ball| ball.radius));
+    if let Some(radius) = radius {
+        for point in &mut manifold.points {
+            let place = on_flat.inverse() * (on_round * (radius * new));
+            let old = if side == 0 { point.local_p1 } else { point.local_p2 };
+            let place = place - normal * (place - old).dot(normal);
+            [point.local_p1, point.local_p2] =
+                if side == 0 { [place, radius * new] } else { [radius * new, place] };
+        }
+        return;
+    }
     // All curved shapes are built around Y. Turn the points about it as far
     // as the normal turned.
     let around = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
@@ -985,8 +1037,7 @@ fn straighten(manifold: &mut Manifold, relative: &Pose, first: &dyn Shape, secon
     // Whether it lies on its side, or else stands on a rim or an end.
     let lies = after.length() > 0.8;
     let on_rim = before.length() > 0.1 && after.length() > 0.1;
-    let shape = if side == 0 { second } else { first };
-    let part = if side == 0 { manifold.subshape2 } else { manifold.subshape1 };
+
     for point in &mut manifold.points {
         let place = if side == 0 { point.local_p2 } else { point.local_p1 };
         let mut radius = around(place).length();

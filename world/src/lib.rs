@@ -28,6 +28,7 @@ pub mod gpu;
 mod joint;
 mod near;
 mod query;
+mod seams;
 mod shape;
 mod slots;
 mod solver;

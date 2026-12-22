@@ -845,3 +845,28 @@ fn a_capsule_leaves_a_mesh_on_the_side_of_its_middle() {
         assert!(place(&state).y * middle.signum() > 0.65, "from {middle}: {state:?}");
     }
 }
+
+#[test]
+fn balls_roll_over_a_row_of_corners() {
+    for speed_now in [2.0, 20.0, 60.0] {
+        let mut world = with(Settings { sleep: None, ..Settings::default() }, 1000);
+        let flat = |cells| surface(cells, 2.0, |_, _| 0.0);
+        // Three plates, one after the other.
+        for x in [0.0, 24.0, 48.0] {
+            let plate = Body::fixed().position(Vec3::new(x, 0.0, 0.0));
+            world.add(plate, Collider::new(flat(12))).unwrap();
+        }
+        let body = at(-10.0, 0.3, 0.0).velocity(Vec3::new(speed_now, 0.0, 0.0)).spin(Vec3::new(
+            0.0,
+            0.0,
+            -speed_now / 0.3,
+        ));
+        let ball = world.add(body, common::ball(0.3)).unwrap();
+        for _ in 0..(68.0 / speed_now * 60.0).min(300.0) as u32 {
+            world.step(STEP).unwrap();
+            let state = world.read_states()[ball.index as usize];
+            close(place(&state).y, 0.3, 1.0e-3);
+            assert!((speed(&state).x / speed_now - 1.0).abs() < 0.005, "{state:?}");
+        }
+    }
+}

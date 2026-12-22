@@ -1,5 +1,6 @@
 //! Collision shapes.
 
+use crate::seams::Seams;
 use crate::{Error, Pose, Vec3};
 use parry3d::{
     bounding_volume::Aabb,
@@ -8,10 +9,15 @@ use parry3d::{
     shape::{HeightField, HeightFieldFlags, SharedShape, TriMesh, TriMeshFlags},
     utils::Array2,
 };
+use std::sync::Arc;
 
 /// A shape that any number of colliders can share. Cheap to clone.
 #[derive(Clone)]
-pub struct Shape(pub(crate) SharedShape);
+pub struct Shape(
+    pub(crate) SharedShape,
+    /// For meshes.
+    pub(crate) Option<Arc<Seams>>,
+);
 
 impl std::fmt::Debug for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,34 +34,38 @@ fn check(valid: bool, message: &'static str) -> Result<(), Error> {
 }
 
 impl Shape {
+    fn plain(shape: SharedShape) -> Self {
+        Self(shape, None)
+    }
+
     pub fn ball(radius: f32) -> Result<Self, Error> {
         check(positive(radius), "a ball needs a positive radius")?;
-        Ok(Self(SharedShape::ball(radius)))
+        Ok(Self::plain(SharedShape::ball(radius)))
     }
 
     /// A box, by half its edge lengths.
     pub fn cuboid(half_size: Vec3) -> Result<Self, Error> {
         check(half_size.to_array().into_iter().all(positive), "a box needs a positive size")?;
-        Ok(Self(SharedShape::cuboid(half_size.x, half_size.y, half_size.z)))
+        Ok(Self::plain(SharedShape::cuboid(half_size.x, half_size.y, half_size.z)))
     }
 
     /// A cylinder along Y with round ends, by half the length between the
     /// centers of its ends.
     pub fn capsule(half_length: f32, radius: f32) -> Result<Self, Error> {
         check(positive(half_length) && positive(radius), "a capsule needs a positive size")?;
-        Ok(Self(SharedShape::capsule_y(half_length, radius)))
+        Ok(Self::plain(SharedShape::capsule_y(half_length, radius)))
     }
 
     /// A cylinder along Y.
     pub fn cylinder(half_height: f32, radius: f32) -> Result<Self, Error> {
         check(positive(half_height) && positive(radius), "a cylinder needs a positive size")?;
-        Ok(Self(SharedShape::cylinder(half_height, radius)))
+        Ok(Self::plain(SharedShape::cylinder(half_height, radius)))
     }
 
     /// A cone along Y with its tip up.
     pub fn cone(half_height: f32, radius: f32) -> Result<Self, Error> {
         check(positive(half_height) && positive(radius), "a cone needs a positive size")?;
-        Ok(Self(SharedShape::cone(half_height, radius)))
+        Ok(Self::plain(SharedShape::cone(half_height, radius)))
     }
 
     /// The smallest convex shape around the points.
@@ -78,7 +88,7 @@ impl Shape {
         let height = points.iter().map(|p| (*p - a).dot(normal).abs()).fold(0.0, f32::max);
         check(height > 1.0e-4 * a.distance(b), flat)?;
         let hull = SharedShape::convex_hull(points).ok_or(Error::InvalidInput(flat))?;
-        Ok(Self(hull))
+        Ok(Self::plain(hull))
     }
 
     /// Several convex shapes that move as one.
@@ -88,7 +98,7 @@ impl Shape {
             parts.iter().all(|(pose, part)| pose.is_finite() && part.0.is_convex()),
             "the parts of a compound must be convex",
         )?;
-        Ok(Self(SharedShape::compound(
+        Ok(Self::plain(SharedShape::compound(
             parts.iter().map(|(pose, part)| (*pose, part.0.clone())).collect(),
         )))
     }
@@ -97,11 +107,13 @@ impl Shape {
     /// don't move by forces.
     pub fn half_space(up: Vec3) -> Result<Self, Error> {
         let up = up.try_normalize().ok_or(Error::InvalidInput("a half-space needs a direction"))?;
-        Ok(Self(SharedShape::halfspace(up)))
+        Ok(Self::plain(SharedShape::halfspace(up)))
     }
 
     /// A surface of triangles that stops bodies from both sides. Shapes slide
-    /// over the edges between triangles without catching. Only for bodies that don't move by forces.
+    /// over the edges between triangles without catching if all triangles have
+    /// their corners in the same order. Only for bodies that don't move by
+    /// forces.
     pub fn mesh(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, Error> {
         check(vertices.iter().all(|vertex| vertex.is_finite()), "a mesh vertex is not finite")?;
         check(
@@ -109,12 +121,14 @@ impl Shape {
                 && triangles.iter().flatten().all(|&at| (at as usize) < vertices.len()),
             "a mesh needs triangles between its vertices",
         )?;
-        let flags = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED
-            | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES
-            | TriMeshFlags::DELETE_DUPLICATE_TRIANGLES;
+        // Parry could look after the inner edges as well, but then nothing
+        // stops at the rim.
+        let flags =
+            TriMeshFlags::DELETE_DEGENERATE_TRIANGLES | TriMeshFlags::DELETE_DUPLICATE_TRIANGLES;
         let mesh = TriMesh::with_flags(vertices, triangles, flags)
             .map_err(|_| Error::InvalidInput("the triangles don't form a surface"))?;
-        Ok(Self(SharedShape::new(mesh)))
+        let seams = Seams::new(mesh.vertices(), mesh.indices());
+        Ok(Self(SharedShape::new(mesh), Some(Arc::new(seams))))
     }
 
     /// Terrain around the origin, `size` wide along X and Z, from `rows` lines
@@ -135,7 +149,7 @@ impl Shape {
             Vector::new(size[0], 1.0, size[1]),
             HeightFieldFlags::FIX_INTERNAL_EDGES,
         );
-        Ok(Self(SharedShape::new(field)))
+        Ok(Self::plain(SharedShape::new(field)))
     }
 
     /// Whether bodies that move by forces can have this shape.

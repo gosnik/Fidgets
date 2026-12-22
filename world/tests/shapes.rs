@@ -176,3 +176,145 @@ fn shapes_without_a_volume_are_refused() {
     let body = world.add_body(Body::dynamic()).unwrap();
     assert!(world.add_collider(body, Collider::new(grid(2, 1.0))).is_err());
 }
+
+/// A surface over a grid of squares, `size` wide each, around the origin.
+fn surface(cells: u32, size: f32, height: impl Fn(f32, f32) -> f32) -> Shape {
+    let place = |at: u32| size * (at as f32 - 0.5 * cells as f32);
+    let side = cells + 1;
+    let vertices = (0..side * side)
+        .map(|at| (place(at / side), place(at % side)))
+        .map(|(x, z)| Vec3::new(x, height(x, z), z))
+        .collect();
+    let squares = (0..cells * cells).map(|at| at / cells * side + at % cells);
+    let triangles =
+        squares.flat_map(|a| [[a, a + 1, a + side], [a + 1, a + side + 1, a + side]]).collect();
+    Shape::mesh(vertices, triangles).unwrap()
+}
+
+#[test]
+fn meshes_stop_bodies_at_their_rims_and_from_below() {
+    let run = |body: Body, shape: Collider| {
+        let mut world = floating();
+        add(&mut world, Body::fixed(), Collider::new(surface(4, 0.5, |_, _| 0.0)));
+        let body = add(&mut world, body, shape);
+        for _ in 0..60 {
+            world.step(STEP).unwrap();
+        }
+        position(&world, body)
+    };
+    for z in [0.0, 0.1, 0.25] {
+        for shape in [ball(0.2), cuboid(0.2, 0.2, 0.2)] {
+            let from_side = at(2.0, 0.0, z).velocity(Vec3::new(-3.0, 0.0, 0.0));
+            let x = run(from_side, shape.clone()).x;
+            assert!((1.19..1.7).contains(&x), "{z}: it got to {x}");
+            let from_below = at(z, -1.0, z).velocity(Vec3::new(0.0, 3.0, 0.0));
+            let y = run(from_below, shape).y;
+            assert!((-0.7..-0.19).contains(&y), "{z}: it got to {y}");
+        }
+    }
+}
+
+#[test]
+fn nothing_trips_over_the_seams_of_a_mesh() {
+    slide_over_seams(true);
+    slide_over_seams(false);
+}
+
+fn slide_over_seams(ground_first: bool) {
+    let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+    let flat = Collider::new(surface(40, 0.61, |_, _| 0.0)).friction(0.0);
+    if ground_first {
+        add(&mut world, Body::fixed(), flat.clone());
+    }
+    let velocity = Vec3::new(5.0, 0.0, 0.7);
+    let shapes = [
+        ball(0.3),
+        cuboid(0.3, 0.3, 0.3),
+        cuboid(0.9, 0.3, 0.2),
+        Collider::new(Shape::capsule(0.4, 0.3).unwrap()),
+        Collider::new(Shape::cylinder(0.3, 0.4).unwrap()),
+    ];
+    let sliders: Vec<_> = (0..)
+        .zip(shapes)
+        .map(|(k, shape)| {
+            let turn = if k == 3 { Quat::from_rotation_x(1.5707964) } else { Quat::IDENTITY };
+            let body = at(-11.0, 0.3, 2.0 * k as f32 - 5.0).rotation(turn).velocity(velocity);
+            add(&mut world, body, shape.friction(0.0))
+        })
+        .collect();
+    if !ground_first {
+        add(&mut world, Body::fixed(), flat);
+    }
+    for _ in 0..240 {
+        world.step(STEP).unwrap();
+        for (k, &body) in sliders.iter().enumerate() {
+            let state = world.body(body).unwrap();
+            assert!(state.velocity().distance(velocity) < 0.01, "{k}: {}", state.velocity());
+            assert!(state.spin().length() < 0.02, "{k}: {}", state.spin());
+            close(state.pose().translation.y, 0.3, 0.003);
+        }
+    }
+}
+
+#[test]
+fn a_box_rests_on_the_tips_of_cones() {
+    let cases = [(3u32, 0.0), (3, 0.5), (6, 0.5), (24, 0.0), (24, 0.4)];
+    // The triangles can face either way, and either body can come first.
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    for ((sides, lean), (flipped, last)) in
+        cases.into_iter().flat_map(|case| ways.map(|way| (case, way)))
+    {
+        let mut world = world();
+        let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+        for (x, z) in [(0.55f32, 0.5), (0.55, -0.5), (-0.55, 0.5), (-0.55, -0.5)] {
+            let tip = vertices.len() as u32;
+            vertices.push(Vec3::new(x, 1.0, z));
+            for k in 0..sides {
+                let angle = (k as f32 + 0.3) * std::f32::consts::TAU / sides as f32;
+                let foot = x - lean * x.signum() + 0.2 * angle.cos();
+                vertices.push(Vec3::new(foot, 0.0, z + 0.2 * angle.sin()));
+                let (a, b) = (tip + 1 + (k + 1) % sides, tip + 1 + k);
+                triangles.push(if flipped { [tip, b, a] } else { [tip, a, b] });
+            }
+        }
+        let cones = Collider::new(Shape::mesh(vertices, triangles).unwrap());
+        let falling = (at(0.0, 1.3, 0.0), cuboid(0.75, 0.2, 0.75));
+        let body = if last {
+            let body = add(&mut world, falling.0, falling.1);
+            add(&mut world, Body::fixed(), cones);
+            body
+        } else {
+            add(&mut world, Body::fixed(), cones);
+            add(&mut world, falling.0, falling.1)
+        };
+        for _ in 0..180 {
+            world.step(STEP).unwrap();
+        }
+        close(position(&world, body).y, 1.2, 0.004);
+        assert!(
+            world.body(body).unwrap().is_sleeping(),
+            "{sides} sides, {lean}, {flipped}, {last}"
+        );
+    }
+}
+
+#[test]
+fn balls_roll_over_a_row_of_corners() {
+    for speed in [2.0, 20.0, 60.0] {
+        let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+        add(&mut world, Body::fixed(), Collider::new(surface(160, 2.0, |_, _| 0.0)));
+        let body = at(-155.0, 0.3, 0.0).velocity(Vec3::new(speed, 0.0, 0.0)).spin(Vec3::new(
+            0.0,
+            0.0,
+            -speed / 0.3,
+        ));
+        let ball = add(&mut world, body, ball(0.3));
+        for _ in 0..300 {
+            world.step(STEP).unwrap();
+            close(position(&world, ball).y, 0.3, 5.0e-5);
+        }
+        let end = world.body(ball).unwrap().velocity();
+        close(end.x / speed, 1.0, 1.0e-4);
+        close(end.z / speed, 0.0, 1.0e-4);
+    }
+}

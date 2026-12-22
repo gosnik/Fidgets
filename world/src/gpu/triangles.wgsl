@@ -55,7 +55,9 @@ fn may_push(t: Solid, f: Facet, out: vec3<f32>) -> bool {
         if (ends < count) { continue; }
         let beyond = dot(out, f.sides[k]);
         if (beyond <= 1.0e-3) { continue; }
-        if (atan2(beyond, dot(out, up)) <= bends[k] + 0.02) { continue; }
+        // Less than what snaps to the normal, as a corner can tilt more than
+        // this along each of its edges.
+        if (atan2(beyond, dot(out, up)) <= bends[k] + 0.005) { continue; }
         // A corner that sticks out also pushes between its faces.
         
         if (count > 1u || bends[k] <= 0.02 || dot(out, up) < cos(min(tip + 0.02, 3.14))) { return false; }
