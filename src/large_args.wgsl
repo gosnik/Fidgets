@@ -7,7 +7,12 @@ struct LargeStatus { fault: u32, completed_steps: u32, }
 // schedule word, digit starts, blocks per digit, body count
 @group(0) @binding(3) var<uniform> layout_words: vec4<u32>;
 
-const SERIAL_COLOR: u32 = 8u;
+const USUAL_COLORS: u32 = 8u;
+const SERIAL_COLOR: u32 = 14u;
+const COLOR_BATCH: u32 = 4u;
+const COLOR_LANES: u32 = 32u * COLOR_BATCH;
+// Most contacts of a body that one lane takes by itself.
+const FEW_ROWS: u32 = 12u;
 fn groups(count: u32, size: u32) -> vec4<u32> { return vec4<u32>((count + size - 1u) / size, 1u, 1u, 0u); }
 
 @compute @workgroup_size(1)
@@ -18,6 +23,11 @@ fn large_pair_args() {
 @compute @workgroup_size(1)
 fn large_color_args() {
     var colors = 0u;
+    var rest = 0u;
+    let crowded = scratch[layout_words.x + 6u] > FEW_ROWS;
+    scratch[layout_words.x + 6u] = 0u;
+    scratch[layout_words.x + 7u] = u32(crowded);
+    let batch = select(COLOR_LANES, COLOR_BATCH, crowded);
     for (var color = 0u; color <= SERIAL_COLOR; color += 1u) {
         // The scanned histogram of the color sort holds each class's start.
         let start = scratch[layout_words.y + color * layout_words.z];
@@ -27,8 +37,9 @@ fn large_color_args() {
         var count = end - start;
         if (count != 0u) { colors = color + 1u; }
         if (status.fault != 0u) { count = 0u; }
-        // The serial class runs in one invocation.
-        args[1u + color] = groups(select(count, min(count, 1u), color == SERIAL_COLOR), 64u);
+        // One workgroup takes the rare colors.
+        if (color < USUAL_COLORS) { args[1u + color] = groups(count, batch); } else { rest += count; }
     }
+    args[1u + USUAL_COLORS] = groups(min(rest, 1u), 1u);
     if (status.fault == 0u) { scratch[layout_words.x] = colors; }
 }

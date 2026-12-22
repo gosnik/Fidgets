@@ -17,7 +17,10 @@ pub(crate) const MAX_BODIES: usize = 65_536;
 pub(crate) const MAX_JOINTS: usize = 32_768;
 const MAX_COLLIDERS: usize = 131_072;
 const MANIFOLD_CAPACITY: usize = 8;
-const PARALLEL_COLORS: usize = 8;
+/// Colors with a dispatch of their own.
+const USUAL_COLORS: usize = 8;
+/// Bodies that one workgroup solves.
+const COLOR_BATCH: usize = 4;
 /// An odd count leaves the final colors where the next interval starts.
 const COLOR_ROUNDS: usize = 15;
 const SORT_BLOCK: usize = 256;
@@ -113,6 +116,9 @@ pub(crate) struct LargePipelines {
     color_start: wgpu::ComputePipeline,
     color_round: wgpu::ComputePipeline,
     color_finish: wgpu::ComputePipeline,
+    count_rows: wgpu::ComputePipeline,
+    body_rows: wgpu::ComputePipeline,
+    write_rows: wgpu::ComputePipeline,
     small_broad: wgpu::ComputePipeline,
     small_graph: wgpu::ComputePipeline,
     prepare: [wgpu::ComputePipeline; 2],
@@ -125,7 +131,7 @@ pub(crate) struct LargePipelines {
 struct SolvePipelines {
     stage_joints: wgpu::ComputePipeline,
     solve_color: wgpu::ComputePipeline,
-    solve_serial: wgpu::ComputePipeline,
+    solve_rest: wgpu::ComputePipeline,
     iterate: wgpu::ComputePipeline,
     joint_duals: wgpu::ComputePipeline,
     contact_duals: wgpu::ComputePipeline,
@@ -195,7 +201,7 @@ impl LargePipelines {
             SolvePipelines {
                 stage_joints: stage("large_stage_joints"),
                 solve_color: stage("large_solve_color"),
-                solve_serial: stage("large_solve_serial"),
+                solve_rest: stage("large_solve_rest"),
                 iterate: stage("large_iterate"),
                 joint_duals: stage("large_joint_duals"),
                 contact_duals: stage("large_contact_duals"),
@@ -222,6 +228,9 @@ impl LargePipelines {
             color_start: graph("large_color_start"),
             color_round: graph("large_color_round"),
             color_finish: graph("large_color_finish"),
+            count_rows: graph("large_count_rows"),
+            body_rows: graph("large_body_rows"),
+            write_rows: graph("large_write_rows"),
             small_broad: graph("large_small_broad"),
             small_graph: graph("large_small_graph"),
             prepare: extended(&prepare_module, "robot_prepare"),
@@ -510,15 +519,10 @@ impl LargeGraph {
         };
 
         let small = bodies <= SMALL && inputs.joint_slots <= 4 * SMALL && colliders <= 2 * SMALL;
-        let [rows, active_points, row_scratch] = if small {
-            [
-                reserve(&mut end, bodies + 1 + MANIFOLD_CAPACITY * entries),
-                reserve(&mut end, 1 + MANIFOLD_CAPACITY * pair_capacity),
-                reserve(&mut end, entries + 1),
-            ]
-        } else {
-            [0; 3]
-        };
+        let rows = reserve(&mut end, bodies + 1 + MANIFOLD_CAPACITY * entries);
+        let row_scratch = reserve(&mut end, entries + 1);
+        let points = if small { 1 + MANIFOLD_CAPACITY * pair_capacity } else { 0 };
+        let active_points = reserve(&mut end, points);
 
         let bytes = 4 * (ADJACENCY_WORD + end) as u64;
         if bytes > binding {
@@ -628,6 +632,14 @@ impl LargeGraph {
                 let end = plan.sort(color_keys, color_order + 16, bodies, 4);
                 debug_assert_eq!(end, color_order + 16);
             }
+            if colliders > 0 {
+                plan.step(&pipelines.count_rows, Size::Pairs, [0; 4]);
+            }
+            plan.step(&pipelines.body_rows, groups(bodies + 1), [0; 4]);
+            plan.scan(rows, bodies + 1);
+            if colliders > 0 {
+                plan.step(&pipelines.write_rows, Size::Pairs, [0; 4]);
+            }
         }
         let solve = &pipelines.solve[extended];
         plan.step(&solve.stage_joints, groups(inputs.joint_slots), [0; 4]);
@@ -640,15 +652,13 @@ impl LargeGraph {
             all_iterations = Some(plan.take());
             plan.step(&solve.iterate, Size::Groups(1), [0, 0, 1, 0]);
         } else {
-            for color in 0..PARALLEL_COLORS {
+            for color in 0..USUAL_COLORS {
                 plan.step(&solve.solve_color, Size::Color(color as u32), [color, 0, 0, 0]);
             }
-            plan.step(
-                &solve.solve_serial,
-                Size::Color(PARALLEL_COLORS as u32),
-                [PARALLEL_COLORS, 0, 0, 0],
-            );
-            plan.step(&solve.joint_duals, groups(inputs.joint_slots), [0; 4]);
+            plan.step(&solve.solve_rest, Size::Color(USUAL_COLORS as u32), [0; 4]);
+            if inputs.joint_slots > 0 {
+                plan.step(&solve.joint_duals, groups(inputs.joint_slots), [0; 4]);
+            }
             plan.step(&solve.contact_duals, Size::Pairs, [0; 4]);
         }
         let iteration = plan.take();
@@ -679,7 +689,7 @@ impl LargeGraph {
         let args = allocate(
             device,
             "Fidgets large-graph dispatch sizes",
-            16 * (2 + PARALLEL_COLORS) as u64,
+            16 * (2 + USUAL_COLORS) as u64,
             Usage::STORAGE | Usage::INDIRECT,
         );
         let args_layout = upload(
@@ -739,8 +749,8 @@ impl LargeGraph {
                     pass.dispatch_workgroups(self.pair_capacity.div_ceil(64) as u32, 1, 1);
                 }
                 Size::Color(color) if self.direct => {
-                    let bodies = if color == PARALLEL_COLORS as u32 { 1 } else { self.body_count };
-                    pass.dispatch_workgroups(bodies.div_ceil(64) as u32, 1, 1);
+                    let bodies = if color == USUAL_COLORS as u32 { 1 } else { self.body_count };
+                    pass.dispatch_workgroups(bodies.div_ceil(COLOR_BATCH) as u32, 1, 1);
                 }
                 Size::Pairs => pass.dispatch_workgroups_indirect(&self.args, 0),
                 Size::Color(color) => {

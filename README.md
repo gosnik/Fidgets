@@ -408,8 +408,9 @@ An exhausted color budget rejects the complete step. Topology filters and a GPU
 bounding-sphere cull precede the narrow phase. Larger worlds sort collider
 centers along a Morton curve, fit a four-way tree of bounds over them and match
 the pairs found with the accepted ones to keep contact history. The solver
-runs eight parallel colors, then solves the bodies that found none in
-sequence. With up to 256 bodies on this path, as in most coupled worlds, one
+runs up to 14 parallel colors, then solves the bodies that found none in
+sequence. Where bodies have many contacts, a workgroup takes four of them and
+evaluates their contacts side by side. With up to 256 bodies on this path, as in most coupled worlds, one
 workgroup takes the stages one after the other instead of a dispatch for each,
 with the same results. Revolute duals start cold each
 interval unless a scene enables warm starting. Some feature contacts, including

@@ -11,12 +11,13 @@ struct LargeStage {
     incidence: u32, body_ranges: u32, color_scratch: u32, color_order: u32,
     // Terms that a coupled world adds to every body, or zero.
     coupled: u32,
-    // Contact points by body in color order, and once each. Small worlds only.
+    // Contact points by body, in color order in small worlds, and once each
+    // there.
     rows: u32, active_points: u32, row_scratch: u32,
 }
 struct LargeSchedule {
     colors: u32, rounds: u32, dirty: atomic<u32>, work_dirty: atomic<u32>,
-    pairs: u32, needed_pairs: u32, padding: vec2<u32>,
+    pairs: u32, needed_pairs: u32, most_rows: atomic<u32>, crowded: u32,
 }
 struct RobotScratch {
     targets: array<Body, 65536>,
@@ -33,9 +34,13 @@ struct StoredMultipliers { minus_lower: vec4<f32>, plus_upper: vec4<f32>, effort
 
 const MANIFOLD_LANES: u32 = 8u;
 // Color classes. The serial class takes bodies that found no parallel color.
-const PARALLEL_COLORS: u32 = 8u;
-const SERIAL_COLOR: u32 = 8u;
+const PARALLEL_COLORS: u32 = 14u;
+const USUAL_COLORS: u32 = 8u;
+const SERIAL_COLOR: u32 = 14u;
 const NO_COLOR: u32 = 15u;
+// Bodies that a workgroup solves side by side.
+const COLOR_BATCH: u32 = 4u;
+const COLOR_LANES: u32 = 32u * COLOR_BATCH;
 const ACCEPTED_HEADER: u32 = 4u;
 
 fn robot_arc(index: u32) -> vec2<u32> {

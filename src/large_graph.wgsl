@@ -528,7 +528,11 @@ fn large_color_start(@builtin(global_invocation_id) id: vec3<u32>) {
 fn first_color(id: u32, colors: u32) -> u32 {
     if (!live() || !solved_body(id)) { return NO_COLOR; }
     let color = table(colors, id);
-    if (color >= PARALLEL_COLORS || neighborhood(colors, id, color).clash) { return NO_COLOR; }
+    if (color >= PARALLEL_COLORS) { return NO_COLOR; }
+    let around = neighborhood(colors, id, color);
+    // Leave the high colors of a dense moment once a lower one is free.
+    let crowded = color >= USUAL_COLORS && countTrailingZeros(~around.used) < color;
+    if (around.clash || crowded) { return NO_COLOR; }
     return color;
 }
 
@@ -565,6 +569,42 @@ fn active_points(pair: u32) -> u32 {
     var points = 0u;
     while (points < MANIFOLD_LANES && robot_contacts[pair * MANIFOLD_LANES + points].ids.z != 0u) { points += 1u; }
     return points;
+}
+
+// The rows of larger worlds: first where the rows of each body start, in body
+// order, and then the rows. Entry counts come first, in the order of incidence.
+fn incident_body(at: u32) -> u32 {
+    if (!live() || at >= 2u * pair_count()) { return NO_KEY; }
+    return table(stage.incidence - 2u * stage.pair_capacity, at);
+}
+
+@compute @workgroup_size(128)
+fn large_count_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (incident_body(id.x) >= params.body_count) { return; }
+    put(stage.row_scratch, id.x, active_points(table(stage.incidence, id.x) / 2u));
+}
+
+@compute @workgroup_size(64)
+fn large_body_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x > params.body_count) { return; }
+    var rows = 0u;
+    if (live() && id.x < params.body_count) {
+        let end = table(stage.body_ranges, 2u * id.x + 1u);
+        for (var at = table(stage.body_ranges, 2u * id.x); at < end; at += 1u) { rows += table(stage.row_scratch, at); }
+        atomicMax(&robot_scratch.schedule.most_rows, rows);
+    }
+    put(stage.rows, id.x, rows);
+}
+
+@compute @workgroup_size(128)
+fn large_write_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+    let body = incident_body(id.x);
+    if (body >= params.body_count) { return; }
+    var row = stage.rows + params.body_count + 1u + table(stage.rows, body);
+    for (var at = table(stage.body_ranges, 2u * body); at < id.x; at += 1u) { row += table(stage.row_scratch, at); }
+    let entry = table(stage.incidence, id.x);
+    let point = (entry / 2u) * MANIFOLD_LANES;
+    for (var k = 0u; k < table(stage.row_scratch, id.x); k += 1u) { put(row, k, ((point + k) << 1u) | (entry % 2u)); }
 }
 
 // Color the bodies like the stages above, but only until every one has its
