@@ -456,6 +456,7 @@ impl Grains {
         }
         for (_, body) in around.bodies.iter() {
             let motion = dt * (body.velocity.length() + body.spin.length() * body.radius);
+            let Err(fault) = Self::check_travel(limits, motion, smallest) else { continue };
             // Only motion that can reach a grain matters.
             let reachable = !motion.is_finite()
                 || self.slots.iter().any(|(_, grain)| {
@@ -469,7 +470,7 @@ impl Grains {
                         && (body.position - state.position).length_squared() <= reach * reach
                 });
             if reachable {
-                Self::check_travel(limits, motion, smallest)?;
+                return Err(fault);
             }
         }
         for (_, mesh) in around.meshes.iter() {
@@ -503,6 +504,21 @@ impl Grains {
         let mut cells: Vec<_> =
             self.slots.iter().map(|(slot, grain)| (cell(grain.state.position), slot)).collect();
         cells.sort_unstable();
+        // Far bodies count as visited, but only near ones are looked at.
+        let all = around.bodies.slots.iter().count() as u32;
+        let grains = self.slots.iter().map(|(_, grain)| grain.state.position);
+        let [low, high] = grains
+            .fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[low, high], p| [low.min(p), high.max(p)]);
+        let near: Vec<_> = around
+            .bodies
+            .slots
+            .iter()
+            .filter(|(_, body)| {
+                let reach = 1.001 * (largest + body.radius + COLLISION_MARGIN);
+                let gap = body.position - body.position.clamp(low, high);
+                !(gap.length_squared() > reach * reach)
+            })
+            .collect();
         for (index, a) in self.slots.iter() {
             let state = &a.state;
             let at = cell(state.position);
@@ -541,8 +557,11 @@ impl Grains {
                     }
                 }
             }
-            for (slot, body) in around.bodies.slots.iter() {
-                count_visit(statistics, limits)?;
+            statistics.boundary_visits = statistics.boundary_visits.saturating_add(all);
+            if statistics.boundary_visits > limits.boundary_visits {
+                return exhausted("too many grain boundary tests");
+            }
+            for &(slot, body) in &near {
                 if !a.filter.allows(body.filter) {
                     continue;
                 }
@@ -878,6 +897,7 @@ impl Grains {
         }
         for (_, body) in around.bodies.iter().filter(|(_, body)| body.mass > 0.0) {
             let motion = (body.position - body.initial.0).length();
+            let Err(fault) = Self::check_travel(limits, motion, smallest) else { continue };
             let reachable = !motion.is_finite()
                 || self.slots.iter().any(|(_, grain)| {
                     let radius = grain.state.radius;
@@ -886,7 +906,7 @@ impl Grains {
                         && (body.initial.0 - grain.state.position).length_squared() <= reach * reach
                 });
             if reachable {
-                Self::check_travel(limits, motion, smallest)?;
+                return Err(fault);
             }
         }
         for (_, mesh) in around.meshes.iter() {

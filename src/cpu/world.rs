@@ -1477,8 +1477,9 @@ impl PhysicsWorld {
         statistics.bodies = order.len();
         statistics.candidates = 0;
         let key = |a: u32, b: u32| (a.min(b), a.max(b));
-        let joined: HashSet<_> =
+        let mut joined: Vec<_> =
             forces.iter().filter_map(|force| Some(key(force.a?, force.b))).collect();
+        joined.sort_unstable();
         let mut found = Vec::new();
         for (index, &(slot_a, a)) in order.iter().enumerate() {
             self.rigid_tree.query(&bounds[index], &mut found);
@@ -1492,7 +1493,7 @@ impl PhysicsWorld {
                 let reach = a.radius + b.radius;
                 if awake == [false; 2]
                     || (a.position - b.position).length_squared() > reach * reach
-                    || joined.contains(&key(slot_a, slot_b))
+                    || joined.binary_search(&key(slot_a, slot_b)).is_ok()
                     || collide(a, b).is_none()
                 {
                     continue;
@@ -1664,21 +1665,34 @@ impl PhysicsWorld {
             });
             Ok(())
         };
-        let mut visit = || {
-            statistics.visits += 1;
+        // Far bodies count as visited, but only near ones are looked at.
+        let mut visit = |count: usize| {
+            statistics.visits += count;
             if statistics.visits > MAX_MATERIAL_VISITS {
                 return Err(Fault::Fatal(Error::InvalidInput("too many material contact tests")));
             }
             Ok(())
         };
-        for (index, node) in (0..).zip(&material.nodes) {
-            if node.mass <= 0.0 {
-                continue;
-            }
-            let point = material.grid().node_position(index);
-            let bodies = self.state.bodies.slots.iter();
-            for (slot, body) in bodies.filter(|(_, body)| filter.allows(body.filter)) {
-                visit()?;
+        let used = material.used.start as u32..material.used.end as u32;
+        let nodes: Vec<_> = used
+            .filter(|&index| material.nodes[index as usize].mass > 0.0)
+            .map(|index| (index, material.grid().node_position(index)))
+            .collect();
+        let [low, high] =
+            nodes.iter().fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[low, high], (_, p)| {
+                [low.min(*p), high.max(*p)]
+            });
+        let bodies = self.state.bodies.slots.iter();
+        let mut bodies: Vec<_> = bodies.filter(|(_, body)| filter.allows(body.filter)).collect();
+        let body_count = bodies.len();
+        bodies.retain(|(_, body)| {
+            let reach = 1.001 * (body.radius + 0.5 * spacing);
+            let gap = body.position - body.position.clamp(low, high);
+            !(gap.length_squared() > reach * reach)
+        });
+        for (index, point) in nodes {
+            visit(body_count)?;
+            for &(slot, body) in &bodies {
                 let reach = body.radius + 0.5 * spacing;
                 if (point - body.position).length_squared() <= reach * reach {
                     let surface = surface_distance(body, point);
@@ -1687,7 +1701,7 @@ impl PhysicsWorld {
             }
             let grains = self.state.grains.slots.iter();
             for (slot, grain) in grains.filter(|(_, grain)| filter.allows(grain.filter)) {
-                visit()?;
+                visit(1)?;
                 let delta = point - grain.state.position;
                 let radius = delta.length();
                 let normal = if radius > 1e-8 { delta / radius } else { Vec3::Z };

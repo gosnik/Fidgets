@@ -1,0 +1,3 @@
+# Every browser with WebGL2 that is still updated has these instructions.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

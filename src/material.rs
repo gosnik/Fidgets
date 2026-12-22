@@ -67,7 +67,7 @@ pub struct MaterialSnapshot {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct PointRecord {
+pub(crate) struct PointRecord {
     position_mass: [f32; 4],
     velocity_rest: [f32; 4],
     affine: [[f32; 4]; 3],
@@ -93,7 +93,7 @@ struct Params {
 }
 
 impl PointRecord {
-    fn pack(p: &MpmPoint) -> Self {
+    pub(crate) fn pack(p: &MpmPoint) -> Self {
         let columns = |m: &Mat3, [a, b, c]: [f32; 3]| {
             [(0, a), (1, b), (2, c)].map(|(i, w)| lane(m.column(i).to_array(), w))
         };

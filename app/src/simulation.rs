@@ -78,6 +78,8 @@ pub enum Play {
 pub struct Simulation {
     pub setup: Setup,
     pub play: Play,
+    /// Where the skin of a material is made if its scene runs on the CPU.
+    skin: Option<GpuContext>,
 }
 
 fn rig(index: usize) -> Option<Rig> {
@@ -102,6 +104,12 @@ fn rig(index: usize) -> Option<Rig> {
 /// Whether a scene can run in Box3D, which knows rigid bodies only.
 pub fn suits_box3d(index: usize) -> bool {
     index < 15 && rig(index).is_some()
+}
+
+/// The coupled scenes other than the playground are small. A step takes the CPU
+/// far less time than the GPU needs to start its many passes one after another.
+pub fn faster_on_cpu(index: usize) -> bool {
+    (17..=23).contains(&index)
 }
 
 impl Simulation {
@@ -131,7 +139,24 @@ impl Simulation {
                 None => Play::Device(Box::new(Device::new(index, robot, &setup.profile)?)),
             },
         };
-        Ok(Self { setup, play })
+        Ok(Self { setup, play, skin: None })
+    }
+
+    /// Run a scene where it is fastest. A material still gets its skin.
+    pub fn fastest(mut setup: Setup) -> Result<Self, Error> {
+        let gpu = setup.gpu.take_if(|_| faster_on_cpu(setup.index));
+        let mut simulation = Self::new(setup)?;
+        simulation.skin = gpu.map(|gpu| gpu.base);
+        simulation.add_skin();
+        Ok(simulation)
+    }
+
+    fn add_skin(&mut self) {
+        if let (Some(context), Play::Device(device)) = (&self.skin, &mut self.play) {
+            if let Err(error) = device.add_skin(context) {
+                log::warn!("drawing the material as balls: {error}");
+            }
+        }
     }
 
     /// Start over, with the current settings of rigid toys.
@@ -140,7 +165,8 @@ impl Simulation {
             toy.reset();
             return Ok(());
         }
-        *self = Self::new(self.setup.clone())?;
+        self.play = Self::new(self.setup.clone())?.play;
+        self.add_skin();
         Ok(())
     }
 

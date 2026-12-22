@@ -15,6 +15,7 @@ A browser takes the same options in the address, as in ?scene=3.
   --lattice-shape 0..9  shape of the elastic lattice, also --shape
   --physics avbd|box3d  solver of the rigid toys (box3d needs that feature)
   --compute on|off      off runs everything on the CPU
+  --solver fastest|gpu  gpu runs the scenes 17 to 23 on the GPU, too, but not 21
   --renderer webgl2     do not use WebGPU (browser only)
   --audit-frames N      report timings of N frames, then quit
 
@@ -31,6 +32,8 @@ pub struct Options {
     pub lattice: LatticeShape,
     pub box3d: bool,
     pub compute: bool,
+    /// Prefer the GPU, also for scenes that are faster on the CPU.
+    pub gpu_solver: bool,
     pub webgl: bool,
     pub audit_frames: Option<u32>,
     pub profile: Profile,
@@ -43,6 +46,7 @@ impl Default for Options {
             lattice: LatticeShape::Cube,
             box3d: false,
             compute: true,
+            gpu_solver: false,
             webgl: false,
             audit_frames: None,
             profile: Profile::default(),
@@ -83,6 +87,7 @@ impl Options {
                 }
             }
             "compute" => self.compute = choice(["on", "off"])? == 0,
+            "solver" => self.gpu_solver = choice(["fastest", "gpu"])? == 1,
             "renderer" => self.webgl = choice(["webgpu", "webgl2"])? == 1,
             "audit-frames" => self.audit_frames = Some(number(1, 100_000)? as u32),
             "iterations" => profile.iterations = number(1, 40)? as u32,

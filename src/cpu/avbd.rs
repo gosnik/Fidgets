@@ -13,8 +13,8 @@
 use super::{
     collide::collide,
     math::{
-        combine, friction_disk, rotate, rotation_between, skew, solve6, tangent, transform, turned,
-        Columns, Mat3, Quat, Vec3, Vec3A,
+        combine, friction_disk, lanes, rotate, rotation_between, skew, solve6, tangent, transform,
+        turned, Columns, Mat3, Quat, Vec3, Vec3A,
     },
     rotation::{
         inertia_multiply, inverse_inertia_multiply, predict_rotation, rotation_error, world_inertia,
@@ -236,7 +236,7 @@ impl System {
 
     /// Add a scalar force along one direction.
     fn add_scalar(&mut self, linear: Vec3, angular: Vec3, stiffness: f32, force: f32) {
-        let [l, a] = [linear, angular].map(Vec3A::from);
+        let (l, a) = (Vec3A::from(linear), Vec3A::from(angular));
         self.force += l * force;
         self.torque += a * force;
         for axis in 0..3 {
@@ -324,7 +324,8 @@ impl Joint {
                 (true, Some(a)) => rotate(a.rotation, self.anchors[0]),
                 _ => -rotate(b.rotation, self.anchors[1]),
             };
-            let [linear, angular] = [Mat3::diagonal(side), skew(-arm)].map(|m| m.0.map(Vec3A::from));
+            let linear = lanes(&Mat3::diagonal(side));
+            let angular = lanes(&skew(-arm));
             system.add_rows(&linear, &angular, self.linear_penalty, force);
             let bound = geometric_stiffness(arm, force);
             for axis in 0..3 {
@@ -434,7 +435,7 @@ impl Mount {
         let damping = self.damping / dt;
         let force = shear * self.shear + (point - initial) * damping;
         let side = self.shear + damping;
-        let [linear, angular] = [Mat3::IDENTITY, skew(-arm)].map(|m| m.0.map(Vec3A::from));
+        let (linear, angular) = (lanes(&Mat3::IDENTITY), lanes(&skew(-arm)));
         system.add_rows(&linear, &angular, Vec3::new(side, side, damping), force);
     }
 }
@@ -540,21 +541,18 @@ impl Manifold {
         !self.contacts.is_empty()
     }
 
-    fn primal(&self, tuning: &Tuning, a: &Rigid, b: &Rigid, on_a: bool, system: &mut System) {
-        let side = usize::from(!on_a);
-        let touch = Touch::new(self, tuning, a, b);
+    fn primal(&self, touch: &Touch, spots: &[Spot], side: usize, system: &mut System) {
         let linear = touch.linear[side].rows();
-        for contact in &self.contacts {
-            let row = touch.evaluate(contact);
-            let angular = row.angular[side].rows();
+        for (contact, spot) in self.contacts.iter().zip(spots) {
+            let row = touch.evaluate(contact, spot);
+            let angular = spot.angular[side].rows();
             system.add_rows(&linear, &angular, contact.penalty, row.force);
         }
     }
 
-    fn dual(&mut self, tuning: &Tuning, a: &Rigid, b: &Rigid) {
-        let touch = Touch::new(self, tuning, a, b);
-        for contact in &mut self.contacts {
-            let Row { error, force, sliding, .. } = touch.evaluate(contact);
+    fn dual(&mut self, tuning: &Tuning, touch: &Touch, spots: &[Spot]) {
+        for (contact, spot) in self.contacts.iter_mut().zip(spots) {
+            let Row { error, force, sliding } = touch.evaluate(contact, spot);
             contact.lambda = force;
             let ramp = |axis: usize, penalty: &mut Vec3| {
                 penalty[axis] =
@@ -572,51 +570,73 @@ impl Manifold {
     }
 }
 
-/// What the contacts of a manifold share.
+/// What the contacts of a manifold share during a step.
+#[derive(Clone, Debug, Default)]
 struct Touch {
     /// Of both bodies. Rows are the directions of the basis.
     linear: [Columns; 2],
     /// What the moves of the bodies add to the error.
     shifts: [Vec3A; 2],
-    turns: [Vec3; 2],
-    rotations: [Quat; 2],
-    /// Share of the first error that is left to correct.
-    keep: f32,
     friction: f32,
+    /// Range of its contacts in the list of spots.
+    spots: [u32; 2],
+}
+
+/// The parts of a contact that change only when one of its bodies moves.
+#[derive(Clone, Debug)]
+struct Spot {
+    /// What is left to correct of the first error.
+    start: Vec3A,
+    /// Jacobians for turning the bodies.
+    angular: [Columns; 2],
+    /// What the turns of the bodies add to the error.
+    turns: [Vec3A; 2],
 }
 
 impl Touch {
-    #[inline(always)]
-    fn new(manifold: &Manifold, tuning: &Tuning, a: &Rigid, b: &Rigid) -> Self {
+    /// Append the contacts of a manifold. Both sides need [`Touch::follow`] next.
+    fn new(manifold: &Manifold, tuning: &Tuning, spots: &mut Vec<Spot>) -> Self {
         let basis = Columns::new(&manifold.basis);
-        let linear = [basis, Columns(basis.0.map(|column| -column))];
-        let bodies = [a, b];
+        let [x, y, z] = basis.0;
+        let first = spots.len() as u32;
+        spots.extend(manifold.contacts.iter().map(|contact| Spot {
+            start: Vec3A::from(contact.start) * (1.0 - tuning.alpha),
+            angular: Default::default(),
+            turns: Default::default(),
+        }));
         Self {
-            linear,
-            shifts: [0, 1].map(|side| {
-                linear[side] * (bodies[side].position - bodies[side].initial.0).into()
-            }),
-            turns: bodies.map(|body| rotation_between(body.rotation, body.initial.1)),
-            rotations: bodies.map(|body| body.rotation),
-            keep: 1.0 - tuning.alpha,
+            linear: [basis, Columns([-x, -y, -z])],
+            shifts: Default::default(),
             friction: manifold.friction,
+            spots: [first, spots.len() as u32],
         }
     }
 
-    /// Jacobians, force and unclamped slip data of a contact.
+    fn range(&self) -> std::ops::Range<usize> {
+        self.spots[0] as usize..self.spots[1] as usize
+    }
+
+    /// Update one side after its body moved.
     #[inline(always)]
-    fn evaluate(&self, contact: &Contact) -> Row {
-        let angular = [0, 1].map(|side| {
-            let arm = rotate(self.rotations[side], contact.anchors[side]);
-            let [x, y, z] = self.linear[side].0;
+    fn follow(&mut self, side: usize, body: &Rigid, contacts: &[Contact], spots: &mut [Spot]) {
+        let linear = &self.linear[side];
+        self.shifts[side] = *linear * Vec3A::from(body.position - body.initial.0);
+        let turn = Vec3A::from(rotation_between(body.rotation, body.initial.1));
+        let [x, y, z] = linear.0;
+        for (contact, spot) in contacts.iter().zip(spots) {
+            let arm = rotate(body.rotation, contact.anchors[side]);
             // Crosses the arm with every row.
-            Columns([z * arm.y - y * arm.z, x * arm.z - z * arm.x, y * arm.x - x * arm.y])
-        });
-        let error = Vec3A::from(contact.start) * self.keep
-            + self.shifts[0]
-            + self.shifts[1]
-            + angular[0] * self.turns[0].into()
-            + angular[1] * self.turns[1].into();
+            let angular =
+                Columns([z * arm.y - y * arm.z, x * arm.z - z * arm.x, y * arm.x - x * arm.y]);
+            spot.angular[side] = angular;
+            spot.turns[side] = angular * turn;
+        }
+    }
+
+    /// Error, force and unclamped slip data of a contact.
+    #[inline(always)]
+    fn evaluate(&self, contact: &Contact, spot: &Spot) -> Row {
+        let error = spot.start + self.shifts[0] + self.shifts[1] + spot.turns[0] + spot.turns[1];
         let force = Vec3A::from(contact.penalty) * error + Vec3A::from(contact.lambda);
         let (error, mut force) = (Vec3::from(error), Vec3::from(force));
         force.x = force.x.min(0.0);
@@ -627,12 +647,11 @@ impl Touch {
             force.y *= bound / slip;
             force.z *= bound / slip;
         }
-        Row { angular, error, force, sliding }
+        Row { error, force, sliding }
     }
 }
 
 struct Row {
-    angular: [Columns; 2],
     error: Vec3,
     force: Vec3,
     sliding: bool,
@@ -791,7 +810,6 @@ impl Force {
                 }
             }
             (ForceKind::Gear(gear), Some(a)) => gear.primal(tuning, a, b, on_a, system),
-            (ForceKind::Manifold(manifold), Some(a)) => manifold.primal(tuning, a, b, on_a, system),
             (ForceKind::Surface(surface), _) => surface.primal(b, system),
             _ => {}
         }
@@ -802,7 +820,6 @@ impl Force {
         match (&mut self.kind, a) {
             (ForceKind::Joint(joint), a) => joint.dual(tuning, a, b),
             (ForceKind::Gear(gear), Some(a)) => gear.dual(tuning, a, b),
-            (ForceKind::Manifold(manifold), Some(a)) => manifold.dual(tuning, a, b),
             _ => {}
         }
     }
@@ -890,9 +907,14 @@ pub(crate) struct RigidStep<'a> {
     pub bodies: &'a mut Bodies,
     pub forces: &'a mut Vec<Force>,
     /// Active dynamic bodies in solver order, with their forces.
-    incidence: Vec<(u32, Inertia, Vec<u32>)>,
+    incidence: Vec<(u32, Inertia, [u32; 2])>,
+    /// Forces on the bodies: the index and which end the body is.
+    links: Vec<(u32, u32)>,
     /// Whether each force takes part.
     active: Vec<bool>,
+    /// For every force. Those of other kinds than manifolds are empty.
+    touches: Vec<Touch>,
+    spots: Vec<Spot>,
     correction: [f32; 2],
 }
 
@@ -924,7 +946,10 @@ impl<'a> RigidStep<'a> {
             bodies,
             forces,
             incidence: Vec::new(),
+            links: Vec::new(),
             active: Vec::new(),
+            touches: Vec::new(),
+            spots: Vec::new(),
             correction: [0.0; 2],
         };
         step.refresh(awake);
@@ -933,13 +958,30 @@ impl<'a> RigidStep<'a> {
 
     /// Rebuild the incidence lists after the forces changed.
     pub fn refresh(&mut self, awake: &dyn Fn(u32) -> bool) {
-        let mut lists = vec![Vec::new(); self.bodies.slots.len()];
         self.active =
             self.forces.iter().map(|force| force_active(force, self.bodies, awake)).collect();
-        for (index, force) in self.forces.iter().enumerate().rev().filter(|(i, _)| self.active[*i])
-        {
+        // Where the links of each slot start, then where they end.
+        let mut ends = vec![0u32; self.bodies.slots.len() + 1];
+        let count = self.forces.len() as u32;
+        let active =
+            || (0..count).zip(&*self.forces).zip(&self.active).filter(|(_, active)| **active);
+        for ((_, force), _) in active() {
             for slot in [Some(force.b), force.a].into_iter().flatten() {
-                lists[slot as usize].push(index as u32);
+                ends[slot as usize + 1] += 1;
+            }
+        }
+        for slot in 1..ends.len() {
+            ends[slot] += ends[slot - 1];
+        }
+        let starts = ends.clone();
+        self.links.clear();
+        self.links.resize(ends[self.bodies.slots.len()] as usize, (0, 0));
+        for ((index, force), _) in active().rev() {
+            for (slot, side) in [(Some(force.b), 1), (force.a, 0)] {
+                let Some(slot) = slot else { continue };
+                let end = &mut ends[slot as usize];
+                self.links[*end as usize] = (index, side);
+                *end += 1;
             }
         }
         self.incidence = self
@@ -947,19 +989,42 @@ impl<'a> RigidStep<'a> {
             .iter()
             .filter(|(slot, body)| body.mass > 0.0 && awake(*slot))
             .map(|(slot, body)| {
-                (slot, Inertia::new(body, self.dt), std::mem::take(&mut lists[slot as usize]))
+                let links = [starts[slot as usize], ends[slot as usize]];
+                (slot, Inertia::new(body, self.dt), links)
             })
             .collect();
+        self.spots.clear();
+        self.touches.clear();
+        for (force, active) in self.forces.iter().zip(&self.active) {
+            let touch = match (&force.kind, force.a) {
+                (ForceKind::Manifold(manifold), Some(a)) if *active => {
+                    let mut touch = Touch::new(manifold, &self.tuning, &mut self.spots);
+                    let spots = &mut self.spots[touch.range()];
+                    for (side, slot) in [a, force.b].into_iter().enumerate() {
+                        touch.follow(side, self.bodies.get(slot), &manifold.contacts, spots);
+                    }
+                    touch
+                }
+                _ => Touch::default(),
+            };
+            self.touches.push(touch);
+        }
     }
 
     pub fn iterate(&mut self) {
         self.correction = [0.0; 2];
-        for (slot, inertia, forces) in &self.incidence {
+        for (slot, inertia, links) in &self.incidence {
+            let links = &self.links[links[0] as usize..links[1] as usize];
             let body = self.bodies.get(*slot);
             let mut system = System::new(body, inertia);
-            for &force in forces {
-                let force = &self.forces[force as usize];
-                force.primal(&self.tuning, self.dt, self.bodies, *slot, &mut system);
+            for &(index, side) in links {
+                let force = &self.forces[index as usize];
+                if let ForceKind::Manifold(manifold) = &force.kind {
+                    let touch = &self.touches[index as usize];
+                    manifold.primal(touch, &self.spots[touch.range()], side as usize, &mut system);
+                } else {
+                    force.primal(&self.tuning, self.dt, self.bodies, *slot, &mut system);
+                }
             }
             let System { linear, angular, cross, force, torque } = system;
             let [shift, turn] = solve6(&linear, &angular, &cross, [-force, -torque]);
@@ -968,12 +1033,24 @@ impl<'a> RigidStep<'a> {
             if turn.length_squared() > 0.0 {
                 body.rotation = turned(body.rotation, turn);
             }
+            for &(index, side) in links {
+                if let ForceKind::Manifold(manifold) = &self.forces[index as usize].kind {
+                    let touch = &mut self.touches[index as usize];
+                    let spots = &mut self.spots[touch.range()];
+                    touch.follow(side as usize, body, &manifold.contacts, spots);
+                }
+            }
             let [linear, angular] = &mut self.correction;
             *linear = linear.max(shift.length());
             *angular = angular.max(turn.length());
         }
-        for (force, _) in self.forces.iter_mut().zip(&self.active).filter(|(_, active)| **active) {
-            force.dual(&self.tuning, self.bodies);
+        let forces = self.forces.iter_mut().zip(&self.active).zip(&self.touches);
+        for ((force, _), touch) in forces.filter(|((_, active), _)| **active) {
+            if let ForceKind::Manifold(manifold) = &mut force.kind {
+                manifold.dual(&self.tuning, touch, &self.spots[touch.range()]);
+            } else {
+                force.dual(&self.tuning, self.bodies);
+            }
         }
     }
 

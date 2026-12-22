@@ -1018,7 +1018,7 @@ impl Toy {
         let start = Instant::now();
         self.pending += elapsed;
         let mut steps = 0;
-        while steps < 16 && self.pending + 1e-13 >= PLAYGROUND_STEP {
+        while steps < 34 && self.pending + 1e-13 >= PLAYGROUND_STEP {
             self.pointer.advance(&mut self.world, PLAYGROUND_STEP as f32)?;
             self.world.step()?;
             self.pending = (self.pending - PLAYGROUND_STEP).max(0.0);

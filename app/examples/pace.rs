@@ -1,6 +1,6 @@
 //! Whether scenes keep up with real time, and what their frames cost:
 //!
-//! `cargo run --release --example pace -- [gpu|cpu] [WIDTHxHEIGHT] [SCENE...]`
+//! `cargo run --release --example pace -- [fastest|gpu|cpu] [WIDTHxHEIGHT] [SCENE...]`
 //!
 //! Plays like a 60 Hz screen, off screen. The device finishes the physics and the
 //! picture of each frame, so that both can be timed.
@@ -16,16 +16,19 @@ use fidgets_app::{
 use fidgets_physics::cpu::LatticeShape;
 
 const FRAME: Duration = Duration::from_nanos(16_666_667);
-const WARMUP: usize = 60;
-const FRAMES: usize = 300;
+/// The playground takes two seconds to settle.
+const WARMUP: usize = 150;
+const FRAMES: usize = 240;
 
 fn main() {
     let mut size = [1100u32, 800];
     let mut on_gpu = true;
+    let mut build: fn(Setup) -> _ = Simulation::fastest;
     let mut scenes = Vec::new();
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
-            "gpu" => on_gpu = true,
+            "fastest" => build = Simulation::fastest,
+            "gpu" => build = Simulation::new,
             "cpu" => on_gpu = false,
             text => match text.split_once('x') {
                 Some((x, y)) => size = [x, y].map(|side| side.parse().expect("a size")),
@@ -61,7 +64,7 @@ fn main() {
             box3d: false,
             profile: Profile::default(),
         };
-        let mut simulation = Simulation::new(setup).unwrap();
+        let mut simulation = build(setup).unwrap();
         if index == 9 {
             simulation.nudge().unwrap();
         }

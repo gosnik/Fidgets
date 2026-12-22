@@ -222,24 +222,23 @@ pub(crate) struct Columns(pub [Vec3A; 3]);
 
 impl Columns {
     pub fn new(m: &Mat3) -> Self {
-        Self([0, 1, 2].map(|column| m.column(column).into()))
+        let [a, b, c] = &m.0;
+        Self([Vec3A::new(a.x, b.x, c.x), Vec3A::new(a.y, b.y, c.y), Vec3A::new(a.z, b.z, c.z)])
     }
 
     #[inline(always)]
     pub fn rows(&self) -> [Vec3A; 3] {
-        let [x, y, z] = self.0.map(|column| column.to_array());
-        [0, 1, 2].map(|row| Vec3A::new(x[row], y[row], z[row]))
+        let [x, y, z] = &self.0;
+        [Vec3A::new(x.x, y.x, z.x), Vec3A::new(x.y, y.y, z.y), Vec3A::new(x.z, y.z, z.z)]
     }
 
     /// Add the transpose of `left` times `right`, both given by their rows.
     #[inline(always)]
     pub fn add_product(&mut self, left: &[Vec3A; 3], right: &[Vec3A; 3]) {
-        let right = right.map(|row| row.to_array());
-        for (column, sum) in self.0.iter_mut().enumerate() {
-            *sum += left[0] * right[0][column]
-                + left[1] * right[1][column]
-                + left[2] * right[2][column];
-        }
+        let [a, b, c] = right;
+        self.0[0] += left[0] * a.x + left[1] * b.x + left[2] * c.x;
+        self.0[1] += left[0] * a.y + left[1] * b.y + left[2] * c.y;
+        self.0[2] += left[0] * a.z + left[1] * b.z + left[2] * c.z;
     }
 }
 
@@ -257,6 +256,13 @@ impl Mul<Vec3A> for Columns {
     fn mul(self, v: Vec3A) -> Vec3A {
         combine(&self.0, v.into())
     }
+}
+
+/// Rows in SIMD lanes.
+#[inline(always)]
+pub(crate) fn lanes(m: &Mat3) -> [Vec3A; 3] {
+    let [a, b, c] = m.0;
+    [a.into(), b.into(), c.into()]
 }
 
 /// Sum of three vectors with a weight each.

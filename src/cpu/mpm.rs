@@ -1,6 +1,8 @@
 //! Viscoelastic material points on a grid (APIC/MPM), ported from
 //! `solvers/mpm.cpp` and `coupling/mpm_rigid_contact.cpp`.
 
+use std::ops::Range;
+
 use super::{
     avbd::Rigid,
     collide::nearest_face,
@@ -210,6 +212,8 @@ pub struct MpmBody {
     grid: MpmGrid,
     pub(crate) points: Vec<MpmPoint>,
     pub(crate) nodes: Vec<MpmNode>,
+    /// The nodes that can have mass. All others are zero.
+    pub(crate) used: Range<usize>,
     dt: f32,
 }
 
@@ -222,7 +226,7 @@ impl MpmBody {
         };
         build().map_err(Error::InvalidInput)?;
         let nodes = vec![MpmNode::default(); grid.node_count() as usize];
-        Ok(Self { grid, points, nodes, dt: 0.0 })
+        Ok(Self { grid, points, nodes, used: 0..0, dt: 0.0 })
     }
 
     pub fn grid(&self) -> &MpmGrid {
@@ -257,13 +261,19 @@ impl MpmBody {
             "timestep exceeds the material's stability bound",
         )?;
         self.dt = dt;
-        self.nodes.fill(MpmNode::default());
+        self.nodes[std::mem::take(&mut self.used)].fill(MpmNode::default());
+        let mut used = usize::MAX..0;
         let factor = 4.0 / (self.grid.spacing * self.grid.spacing);
         for p in &self.points {
             let stress = (p.strain - Mat3::IDENTITY) * p.material.shear_modulus
                 + Mat3::IDENTITY * (p.material.lame_lambda * p.volume_ratio.ln());
             let affine = p.affine * p.mass - stress * (dt * factor * p.rest_volume);
-            for sample in self.grid.stencil(p.position)? {
+            let stencil = self.grid.stencil(p.position)?;
+            // The samples ascend.
+            used.start = used.start.min(stencil[0].node as usize);
+            used.end = used.end.max(stencil[26].node as usize + 1);
+            self.used = used.clone();
+            for sample in stencil {
                 let node = &mut self.nodes[sample.node as usize];
                 node.mass += sample.weight * p.mass;
                 // Holds momentum until the grid update.
@@ -275,7 +285,7 @@ impl MpmBody {
 
     pub(crate) fn update_grid(&mut self, acceleration: Vec3) -> Check {
         check(finite(acceleration), "nonfinite material acceleration")?;
-        for node in &mut self.nodes {
+        for node in &mut self.nodes[self.used.clone()] {
             check(node.mass.is_finite() && finite(node.velocity), "material grid overflowed")?;
             node.velocity = if node.mass > 0.0 {
                 node.velocity / node.mass + acceleration * self.dt

@@ -7,9 +7,10 @@ use fidgets_physics::{
         PointerRay, PointerSettings, Quat, Shape, StepFailure, Vec3, WorldPointer,
     },
     scene::{Scene, SceneConstraint, SceneInstance},
-    CoupledPointer, CoupledView, Error, Impulse, RobotGpuContext, SceneWorld, SurfaceMesher,
-    Viewer,
+    CoupledPointer, CoupledView, Error, GpuContext, Impulse, RobotGpuContext, SceneWorld,
+    SurfaceMesher, Viewer,
 };
+use web_time::Instant;
 
 use crate::{
     draw::{palette, Drawing, BALL, BLOCK, BOWL, GLOSSY, PLASTIC, TABLE, WOOD},
@@ -135,6 +136,11 @@ const RECOVERY: u32 = 3;
 /// Views without a rejection until steps get longer again.
 const CALM: u32 = 30;
 
+/// Simulated time per frame that every scene may take.
+const CATCH_UP: f64 = 0.034;
+/// Seconds that the steps of a frame may take on the CPU.
+const FRAME_SHARE: f64 = 0.012;
+
 struct Gpu {
     world: SceneWorld,
     /// Halvings of the step since a rejection, and good views since then.
@@ -149,6 +155,7 @@ struct Gpu {
 struct Host {
     instance: SceneInstance,
     pointer: WorldPointer,
+    skin: Option<SurfaceMesher>,
 }
 
 enum Engine {
@@ -225,11 +232,9 @@ impl Device {
         // Its many small steps wait for each other on the GPU, which makes it
         // several times slower there.
         let gpu = gpu.filter(|_| index != 21);
-        let budget = match (gpu, index) {
-            (Some(_), 22) => 2,
-            (Some(_), 23) => 8,
-            _ => scene.world.max_substeps,
-        };
+        // Room to catch up after a slow frame. Some scenes ask for less than
+        // real time needs.
+        let budget = scene.world.max_substeps.max((CATCH_UP / scene.world.timestep) as u32);
         let engine = if let Some(context) = gpu {
             let mut world = SceneWorld::new(context, &scene)?;
             let skin = world.world.material().map(|material| {
@@ -248,7 +253,7 @@ impl Device {
         } else {
             scene.world.max_step_halvings = 6;
             let instance = scene.instantiate()?;
-            Engine::Host(Box::new(Host { instance, pointer: WorldPointer::new() }))
+            Engine::Host(Box::new(Host { instance, pointer: WorldPointer::new(), skin: None }))
         };
         Ok(Self {
             index,
@@ -262,6 +267,19 @@ impl Device {
             first_step: false,
             fault: None,
         })
+    }
+
+    /// Draw the material of a scene on the CPU with a skin that the GPU makes.
+    pub fn add_skin(&mut self, context: &GpuContext) -> Result<(), Error> {
+        let Engine::Host(host) = &mut self.engine else { return Ok(()) };
+        let SceneInstance { world, materials, .. } = &host.instance;
+        if let Some(material) = materials.first().and_then(|id| world.mpm(*id)) {
+            let grid = surface_grid(self.index, material.grid());
+            let mut skin = SurfaceMesher::from_points(context, material.points(), grid, 120_000)?;
+            skin.update();
+            host.skin = Some(skin);
+        }
+        Ok(())
     }
 
     pub fn is_gpu(&self) -> bool {
@@ -307,10 +325,10 @@ impl Device {
             self.pending += elapsed;
             steps = ((self.pending / dt + 1e-10) as u32).min(self.budget);
             self.pending = (self.pending - f64::from(steps) * dt).max(0.0);
-            self.simulated += f64::from(steps) * dt;
         }
         match &mut self.engine {
             Engine::Gpu(gpu) => {
+                self.simulated += f64::from(steps) * dt;
                 if steps > 0 {
                     let time = steps as f32 * dt as f32;
                     gpu.pointer.advance(&mut gpu.world.world, time)?;
@@ -329,9 +347,22 @@ impl Device {
                 }
             }
             Engine::Host(host) => {
-                for _ in 0..steps {
+                let start = Instant::now();
+                for left in (0..steps).rev() {
                     host.pointer.advance(&mut host.instance.world, dt as f32)?;
                     host.instance.world.step()?;
+                    self.simulated += dt;
+                    if start.elapsed().as_secs_f64() >= FRAME_SHARE {
+                        // Keep the picture moving on slow machines.
+                        self.pending += f64::from(left) * dt;
+                        break;
+                    }
+                }
+                let SceneInstance { world, materials, .. } = &host.instance;
+                let material = materials.first().and_then(|id| world.mpm(*id));
+                if let (true, Some(skin), Some(material)) = (steps > 0, &mut host.skin, material) {
+                    skin.set_points(material.points())?;
+                    skin.update();
                 }
             }
         }
@@ -441,13 +472,19 @@ impl Device {
         }
     }
 
+    fn skin(&self) -> Option<&SurfaceMesher> {
+        match &self.engine {
+            Engine::Gpu(gpu) => gpu.skin.as_ref(),
+            Engine::Host(host) => host.skin.as_ref(),
+        }
+    }
+
     pub fn has_gpu_material(&self) -> bool {
-        matches!(&self.engine, Engine::Gpu(gpu) if gpu.skin.is_some())
+        self.skin().is_some()
     }
 
     pub fn material_skin(&self, translucent: bool) -> Option<MaterialSkin<'_>> {
-        let Engine::Gpu(gpu) = &self.engine else { return None };
-        gpu.skin.as_ref().map(|skin| MaterialSkin {
+        self.skin().map(|skin| MaterialSkin {
             vertices: skin.vertex_buffer(),
             draw: skin.draw_buffer(),
             translucent,
@@ -493,6 +530,7 @@ impl Device {
                 let meshes = meshes.iter().filter_map(|id| world.mesh(*id));
                 let grains = grains.iter().filter_map(|id| world.grain(*id));
                 let points = materials.iter().filter_map(|id| world.mpm(*id));
+                let points = points.filter(|_| host.skin.is_none());
                 Shown {
                     bodies: bodies.iter().map(|id| pose(*id)).collect(),
                     meshes: meshes
@@ -677,7 +715,6 @@ fn inertia(body: &BodyDesc) -> (f32, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidgets_physics::GpuContext;
 
     #[test]
     fn retry_goes_on_from_the_last_accepted_step() {

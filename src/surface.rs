@@ -4,8 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::BufferUsages as Usage;
 
 use crate::{
-    cpu::{MaterialSurface, SurfaceVertex, Vec3},
+    cpu::{MaterialSurface, MpmPoint, SurfaceVertex, Vec3},
     kernel::{dispatch, fixed_scale, read_ranges, unpack_records, Kernels, Scans},
+    material::PointRecord,
     robot::{allocate, upload},
     world::{lane, xyz},
     Error, GpuContext, MaterialWorld,
@@ -65,6 +66,8 @@ pub struct SurfaceMesher {
     status: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     scans: Scans,
+    /// Points that come from the CPU.
+    points: Option<wgpu::Buffer>,
 }
 
 impl SurfaceMesher {
@@ -75,9 +78,53 @@ impl SurfaceMesher {
         surface: MaterialSurface,
         max_triangles: u32,
     ) -> Result<Self, Error> {
+        let count = world.point_count() as u32;
+        let points = (world.accepted_buffer(), count, world.largest_volume());
+        Self::build(world.context(), points, surface, max_triangles)
+    }
+
+    /// For a material that is simulated on the CPU. Pass its points to
+    /// [`SurfaceMesher::set_points`] when they have moved.
+    pub fn from_points(
+        context: &GpuContext,
+        points: &[MpmPoint],
+        surface: MaterialSurface,
+        max_triangles: u32,
+    ) -> Result<Self, Error> {
+        if points.is_empty() {
+            return Err(Error::InvalidInput("a surface needs points"));
+        }
+        let records: Vec<_> = points.iter().map(PointRecord::pack).collect();
+        let usage = Usage::STORAGE | Usage::COPY_DST;
+        let buffer = upload(&context.device, "Fidgets surface points", &records, usage);
+        let volume = points.iter().fold(1.0e-30, |volume, point| point.rest_volume.max(volume));
+        let points = (&buffer, points.len() as u32, volume);
+        let mesher = Self::build(context, points, surface, max_triangles)?;
+        Ok(Self { points: Some(buffer), ..mesher })
+    }
+
+    /// Move the points of a mesher from [`SurfaceMesher::from_points`].
+    pub fn set_points(&mut self, points: &[MpmPoint]) -> Result<(), Error> {
+        let Some(buffer) = &self.points else {
+            return Err(Error::InvalidInput("the points of this surface are on the GPU"));
+        };
+        if points.len() != self.counts[3] as usize {
+            return Err(Error::InvalidInput("a surface keeps its number of points"));
+        }
+        let records: Vec<_> = points.iter().map(PointRecord::pack).collect();
+        self.context.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&records));
+        Ok(())
+    }
+
+    fn build(
+        context: &GpuContext,
+        (buffer, points, largest_volume): (&wgpu::Buffer, u32, f32),
+        surface: MaterialSurface,
+        max_triangles: u32,
+    ) -> Result<Self, Error> {
         surface.validate()?;
         let MaterialSurface { grid, radius, level } = surface;
-        let context = world.context().clone();
+        let context = context.clone();
         let device = &context.device;
         let limits = device.limits();
         let nodes = grid.node_count();
@@ -93,10 +140,10 @@ impl SurfaceMesher {
             return Err(Error::DeviceLimits);
         }
         let storage = Usage::STORAGE | Usage::COPY_SRC;
-        let buffer = |label, size| allocate(device, label, size, storage);
-        let sums = buffer("Fidgets surface sums", 32 * u64::from(nodes));
-        let field = buffer("Fidgets surface field", 16 * u64::from(nodes));
-        let index = buffer("Fidgets surface cells", 4 * u64::from(cells));
+        let lanes = |label, size| allocate(device, label, size, storage);
+        let sums = lanes("Fidgets surface sums", 32 * u64::from(nodes));
+        let field = lanes("Fidgets surface field", 16 * u64::from(nodes));
+        let index = lanes("Fidgets surface cells", 4 * u64::from(cells));
         let usage = storage | Usage::VERTEX;
         let vertices = allocate(device, "Fidgets surface vertices", vertex_bytes, usage);
         let usage = storage | Usage::INDIRECT;
@@ -104,8 +151,7 @@ impl SurfaceMesher {
         let [x, y, z] = grid.size;
         let normalization = surface.normalization();
         // Volume ratios stay below five, and many points may overlap.
-        let peak = world.largest_volume() * 5.0 * normalization;
-        let points = world.point_count() as u32;
+        let peak = largest_volume * 5.0 * normalization;
         let counts = [nodes, cells, max_triangles, points];
         let params = Params {
             origin_spacing: lane(grid.origin.to_array(), grid.spacing),
@@ -121,12 +167,10 @@ impl SurfaceMesher {
         };
         let uniform = upload(device, "Fidgets surface settings", &[params], Usage::UNIFORM);
         let kernels = &context.surface().kernels;
-        let bindings = kernels.bind(
-            device,
-            &[world.accepted_buffer(), &sums, &field, &index, &vertices, &status, &uniform],
-        );
+        let bindings =
+            kernels.bind(device, &[buffer, &sums, &field, &index, &vertices, &status, &uniform]);
         let scans = Scans::new(device, kernels, &[[0, cells, 0]]);
-        Ok(Self { context, counts, vertices, status, bindings, scans })
+        Ok(Self { context, counts, vertices, status, bindings, scans, points: None })
     }
 
     /// Queue an extraction from the accepted points.

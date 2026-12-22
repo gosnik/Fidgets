@@ -15,7 +15,7 @@ use crate::{
     geometry::OrbitCamera,
     options::Options,
     render::Renderer,
-    simulation::{Gpu, Play, Setup, Simulation},
+    simulation::{faster_on_cpu, Gpu, Play, Setup, Simulation},
     toy::Toy,
 };
 
@@ -205,7 +205,8 @@ impl FidgetsApp {
         self.tilt = [0.0; 2];
         self.audio.reset();
         let start = Instant::now();
-        self.simulation = Simulation::new(self.setup()).map_err(|error| error.to_string());
+        let build = if self.options.gpu_solver { Simulation::new } else { Simulation::fastest };
+        self.simulation = build(self.setup()).map_err(|error| error.to_string());
         match &self.simulation {
             Ok(_) => log::info!("{} took {:?}", catalogue::name(self.scene), start.elapsed()),
             Err(error) => log::error!("{}: {error}", catalogue::name(self.scene)),
@@ -449,6 +450,14 @@ impl FidgetsApp {
             let mut gpu = self.gpu_lattice;
             if ui.checkbox(&mut gpu, "GPU XPBD").changed() {
                 self.gpu_lattice = gpu;
+                self.rebuild();
+            }
+        }
+        // The steps of scene 21 are too short for the GPU.
+        let choice = faster_on_cpu(self.scene) && self.scene != 21;
+        if choice && matches!(self.compute, Compute::Ready(_)) {
+            let label = "GPU solver (slower for a scene of this size)";
+            if ui.checkbox(&mut self.options.gpu_solver, label).changed() {
                 self.rebuild();
             }
         }
