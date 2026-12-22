@@ -220,7 +220,7 @@ struct Axis { normal: vec3<f32>, gap: f32, kind: u32, a: u32, b: u32, }
 // The direction along which two cuboids are the farthest apart. Faces go
 // before edges, and those of the first before those of the second, unless
 // another one is clearly better.
-fn apart_cuboids(a: Solid, b: Solid) -> Axis {
+fn apart_cuboids(a: Solid, b: Solid, for_contact: bool) -> Axis {
     let between = b.center - a.center;
     let slack = 0.01 * min(min(a.size.x, min(a.size.y, a.size.z)), min(b.size.x, min(b.size.y, b.size.z)));
     var best = Axis(vec3<f32>(0.0, 1.0, 0.0), -1.0e30, 0u, 0u, 0u);
@@ -251,7 +251,10 @@ fn apart_cuboids(a: Solid, b: Solid) -> Axis {
             if (gap > edge.gap) { edge = Axis(normal * select(-1.0, 1.0, far >= 0.0), gap, 2u, i, j); }
         }
     }
-    if (edge.gap > best.gap + 2.0 * slack) { best = edge; }
+    // An edge that lies almost flat on a face touches it all along. The ends of
+    // a long body tell this apart, but not the part where both meet.
+    let flat = for_contact && dot(edge.normal, best.normal) > 0.9998;
+    if (edge.gap > best.gap + 2.0 * slack && !flat) { best = edge; }
     return best;
 }
 
@@ -294,7 +297,7 @@ fn cut(polygon: ptr<function, array<vec3<f32>, 8>>, count: u32, normal: vec3<f32
 
 fn touch_cuboids(a: Solid, b: Solid, reach: f32, closing: f32) -> Manifold {
     var m: Manifold;
-    let best = apart_cuboids(a, b);
+    let best = apart_cuboids(a, b, true);
     m.normal = best.normal;
     if (best.gap > reach) { return m; }
     if (best.kind == 2u) {
@@ -406,7 +409,7 @@ fn apart(a: Solid, b: Solid) -> Apart {
         let found = beside(b, a);
         return Apart(a.axes * found.normal, found.gap);
     }
-    let found = apart_cuboids(a, b);
+    let found = apart_cuboids(a, b, false);
     return Apart(found.normal, found.gap);
 }
 

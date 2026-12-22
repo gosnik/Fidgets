@@ -192,6 +192,16 @@ impl JointLive {
         Self::default()
     }
 
+    pub fn warm(angle: f32, point: Vec3, turn: Vec3, rows: [[f32; 3]; 6]) -> Self {
+        Self {
+            angle,
+            point: point.to_array(),
+            turn: turn.to_array(),
+            rows: rows.map(|[drive, low, high]| [drive, low, high, 0.0]),
+            ..Self::default()
+        }
+    }
+
     /// For a place that holds no joint.
     pub fn none() -> Self {
         Self { broken: 1, ..Self::default() }

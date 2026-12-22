@@ -3,6 +3,7 @@
 use super::{
     hull::{self, Hull, Hulls},
     joint::{self, JOINT, JointLive, JointShape},
+    matter,
     readback::Readback,
     solve::{
         COLORS, GpuMotion, GpuSettings, Numbers, Row, SimBody, Solve, group, layout, storage,
@@ -26,10 +27,10 @@ use std::{
 };
 use wgpu::BufferUsages as Usage;
 
-const DYNAMIC: u32 = 1;
+pub(super) const DYNAMIC: u32 = 1;
 const LARGE: u32 = 2;
 const CONTINUOUS: u32 = 4;
-const PRESENT: u32 = 8;
+pub(super) const PRESENT: u32 = 8;
 const ROUND: u32 = 16;
 const CENTERED: u32 = 32;
 const CAN_SLEEP: u32 = 64;
@@ -38,6 +39,7 @@ const EVENTS: u32 = 256;
 const KINEMATIC: u32 = 512;
 const PART: u32 = 1024;
 const LOOSE: u32 = 2048;
+const GHOST: u32 = 4096;
 
 /// The numbers of some shapes in shapes.wgsl.
 const HALF_SPACE: u32 = 3;
@@ -152,6 +154,30 @@ pub struct GpuStatus {
     pub stopped: u32,
     pub(crate) late: u32,
     pub asleep: u32,
+    /// Shapes that points of matter may touch.
+    pub touches: u32,
+    /// Shapes near a point, neighbors of a point, and parts of the grid of
+    /// slime that found no place. Matter can sink into things when these aren't
+    /// zero.
+    pub lost_touches: u32,
+    pub lost_links: u32,
+    pub lost_blocks: u32,
+    /// Points whose motion was no number any more, and which went back.
+    pub broken_points: u32,
+    /// Pieces of matter that sleep.
+    pub asleep_pieces: u32,
+    /// How often neighbors of points were sought in this step.
+    pub searches: u32,
+    pub(crate) cycles: u32,
+    /// How often slime was too stiff for the work that was planned. The next
+    /// steps do more.
+    pub strained: u32,
+    /// Bodies that moved further than a quarter of a cell.
+    pub fast: u32,
+    /// Fast bodies beyond the first 2,048. In flight they only notice what is
+    /// near the start of either.
+    pub lost_fast: u32,
+    unused: u32,
 }
 
 /// How much fits in a [`GpuWorld`].
@@ -167,6 +193,14 @@ pub struct Capacity {
     pub touches: u32,
     /// 448 bytes each.
     pub joints: u32,
+    /// Points of sand, slime and soft bodies, 700 bytes each.
+    pub points: u32,
+    /// Those of them that are slime, 400 bytes more.
+    pub slime: u32,
+    /// Tetrahedra and springs of soft bodies, 132 bytes each.
+    pub elements: u32,
+    /// Points held by bodies or in the world.
+    pub pins: u32,
 }
 
 impl Capacity {
@@ -179,7 +213,16 @@ impl Capacity {
             contacts: times(7),
             touches: times(1),
             joints: bodies.saturating_add(64),
+            points: 0,
+            slime: 0,
+            elements: 0,
+            pins: 0,
         }
+    }
+
+    /// With room for this many points of matter, whatever it is.
+    pub fn with_points(self, points: u32) -> Self {
+        Self { points, slime: points, elements: points.saturating_mul(6), pins: 1024, ..self }
     }
 }
 
@@ -196,6 +239,12 @@ pub struct GpuBody {
 pub struct GpuJoint {
     index: u32,
     generation: u32,
+}
+
+impl GpuJoint {
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
 }
 
 /// What a joint does, read back from the GPU.
@@ -257,9 +306,9 @@ struct Touch {
     impulse: f32,
     sensed: u32,
     point: [f32; 3],
-    padding: u32,
+    shape_a: u32,
     normal: [f32; 3],
-    more_padding: u32,
+    shape_b: u32,
 }
 
 /// `Touch::sensed` for a joint that broke.
@@ -271,11 +320,38 @@ const TOUCHES_START: u64 = 16;
 /// What touched in the last step that arrived, and whether in a sensor.
 type Touching = BTreeSet<([GpuBody; 2], bool)>;
 
+/// Two shapes that touch, with the numbers of their colliders on each body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Met {
+    pub bodies: [GpuBody; 2],
+    pub colliders: [u32; 2],
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub impulse: f32,
+}
+
+/// What touched in a step, or some of it if not all had room.
+#[derive(Clone, Debug)]
+pub(crate) struct Report {
+    pub complete: bool,
+    pub met: Vec<Met>,
+}
+
+/// Who moves a body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Role {
+    /// The GPU, or nobody.
+    Own,
+    /// The CPU by forces, and the GPU has to follow. Shapes that it doesn't
+    /// know may be rough.
+    Ghost,
+}
+
 /// A stage and the bindings that it uses.
-struct Stage {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    bindings: &'static [u32],
+pub(super) struct Stage {
+    pub pipeline: wgpu::ComputePipeline,
+    pub layout: wgpu::BindGroupLayout,
+    pub bindings: &'static [u32],
 }
 
 /// What all worlds on a device share.
@@ -283,7 +359,8 @@ pub struct Pipelines {
     device: wgpu::Device,
     /// `find_contacts` and `sweep` for worlds with hulls, once there is one.
     with_hulls: OnceLock<[Stage; 2]>,
-    numbers: Numbers,
+    with_matter: OnceLock<matter::Stages>,
+    pub(super) numbers: Numbers,
     solve: Solve,
     place: Stage,
     fill_cells: Stage,
@@ -306,18 +383,20 @@ pub struct Pipelines {
     list_touches: Stage,
     ready_joints: Stage,
     wake_joined: Stage,
-    stop_joined: Stage,
+    list_fast: Stage,
+    halt: Stage,
     report_joints: Stage,
-    scan: [wgpu::ComputePipeline; 3],
-    scan_layout: wgpu::BindGroupLayout,
+    pub(super) guide: [Stage; 5],
+    pub(super) scan: [wgpu::ComputePipeline; 3],
+    pub(super) scan_layout: wgpu::BindGroupLayout,
 }
 
 // The bindings of world.wgsl.
-const PARAMS: u32 = 0;
-const SHAPES: u32 = 1;
-const STATES: u32 = 2;
-const CELLS: u32 = 3;
-const MEMBERS: u32 = 4;
+pub(super) const PARAMS: u32 = 0;
+pub(super) const SHAPES: u32 = 1;
+pub(super) const STATES: u32 = 2;
+pub(super) const CELLS: u32 = 3;
+pub(super) const MEMBERS: u32 = 4;
 const NEIGHBOR_LISTS: u32 = 5;
 const STARTS: u32 = 6;
 const PAIRS: u32 = 7;
@@ -330,16 +409,19 @@ const TALLY: u32 = 13;
 const ORDER: u32 = 14;
 const COLOR_RANGES: u32 = 15;
 const SIZES: u32 = 16;
-const BODIES: u32 = 17;
-const MOTIONS: u32 = 18;
-const STATUS: u32 = 19;
-const LARGE_LIST: u32 = 20;
+pub(super) const BODIES: u32 = 17;
+pub(super) const MOTIONS: u32 = 18;
+pub(super) const STATUS: u32 = 19;
+pub(super) const LARGE_LIST: u32 = 20;
 const SHARES: u32 = 21;
-const COMPANY: u32 = 22;
+pub(super) const COMPANY: u32 = 22;
 const TOUCHES: u32 = 23;
 const JOINTS: u32 = 24;
 const JOINED: u32 = 25;
-const HULLS: u32 = 26;
+pub(super) const HULLS: u32 = 26;
+pub(super) const ORDERS: u32 = 27;
+pub(super) const ECHOES: u32 = 28;
+pub(super) const MET: u32 = 29;
 
 const FIND_CONTACTS: &[u32] =
     &[PARAMS, SHAPES, STATES, PAIRS, ROWS, OLD_STARTS, OLD_PAIRS, OLD_ROWS, STATUS];
@@ -354,19 +436,22 @@ fn binding(number: u32) -> (u32, wgpu::BindingType) {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
-        SHAPES | OLD_STARTS | OLD_PAIRS | OLD_ROWS | LARGE_LIST | JOINED => storage(true),
+        matter::MATTER => uniform(false, matter::PARAMS_SIZE),
+        matter::OLD_CONTACTS | matter::ELEMENT_ORDER => storage(true),
+        SHAPES | OLD_STARTS | OLD_PAIRS | OLD_ROWS | LARGE_LIST | JOINED | ORDERS => storage(true),
         _ => storage(false),
     };
     (number, kind)
 }
 
-fn world_module(device: &wgpu::Device, hulls: &str) -> wgpu::ShaderModule {
+pub(super) fn world_module(device: &wgpu::Device, hulls: &str) -> wgpu::ShaderModule {
     let source = format!(
-        "const COLORS: u32 = {COLORS}u;\n{}{}{}{hulls}{}",
+        "const COLORS: u32 = {COLORS}u;\n{}{}{}{hulls}{}{}",
         include_str!("types.wgsl"),
         include_str!("shapes.wgsl"),
         include_str!("triangles.wgsl"),
-        include_str!("world.wgsl")
+        include_str!("world.wgsl"),
+        include_str!("guide.wgsl")
     );
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Fidgets world"),
@@ -396,7 +481,7 @@ fn pipeline(
 }
 
 impl Stage {
-    fn new(
+    pub fn new(
         device: &wgpu::Device,
         numbers: &Numbers,
         module: &wgpu::ShaderModule,
@@ -418,6 +503,16 @@ impl Pipelines {
     /// machine. Any thread can call this.
     pub fn prepare_hulls(&self) {
         self.with_hulls();
+    }
+
+    /// Get ready for sand, slime and soft bodies, like
+    /// [`prepare_hulls`](Self::prepare_hulls).
+    pub fn prepare_matter(&self) {
+        self.with_matter();
+    }
+
+    pub(super) fn with_matter(&self) -> &matter::Stages {
+        self.with_matter.get_or_init(|| matter::Stages::new(&self.device, &self.numbers))
     }
 
     /// The stages that know hulls.
@@ -486,13 +581,24 @@ impl Pipelines {
             sweep: stage("sweep", SWEEP),
             list_touches: stage(
                 "list_touches",
-                &[PARAMS, SHAPES, STATES, PAIRS, ROWS, STATUS, TOUCHES],
+                &[PARAMS, SHAPES, STATES, PAIRS, ROWS, MOTIONS, STATUS, TOUCHES],
             ),
             ready_joints: stage("ready_joints", &[PARAMS, STATES, BODIES, COMPANY, JOINTS]),
             wake_joined: stage("wake_joined", &[PARAMS, SHAPES, COMPANY, JOINTS]),
-            stop_joined: stage("stop_joined", &[PARAMS, SHAPES, SHARES, JOINTS]),
+            list_fast: stage("list_fast", &[PARAMS, SHAPES, CELLS, MEMBERS, MOTIONS, STATUS]),
+            halt: stage("halt", &[PARAMS, SHAPES, STATES, BODIES, MOTIONS, STATUS, SHARES, JOINED]),
             report_joints: stage("report_joints", &[PARAMS, TOUCHES, JOINTS]),
-            finish: stage("finish", &[PARAMS, SHAPES, STATES, MOTIONS, STATUS, SHARES, COMPANY]),
+            finish: stage("finish", &[PARAMS, SHAPES, STATES, MOTIONS, STATUS, COMPANY]),
+            guide: [
+                stage("guide", &[PARAMS, SHAPES, STATES, ORDERS, ECHOES]),
+                stage("burden", &[PARAMS, BODIES, ORDERS, MET]),
+                stage("meet", &[PARAMS, SHAPES, PAIRS, ROWS, STATUS, MET]),
+                stage("meet_joined", &[PARAMS, SHAPES, JOINTS, MET]),
+                stage(
+                    "echo_ghosts",
+                    &[PARAMS, BODIES, MOTIONS, SHARES, JOINED, ORDERS, ECHOES, MET],
+                ),
+            ],
             scan: ["sum_blocks", "sum_sums", "spread_sums"]
                 .map(|entry| pipeline(device, &scan_module, entry, &[Some(&scan_layout)])),
             scan_layout,
@@ -500,6 +606,7 @@ impl Pipelines {
             numbers,
             device: device.clone(),
             with_hulls: OnceLock::new(),
+            with_matter: OnceLock::new(),
         }
     }
 }
@@ -529,7 +636,8 @@ struct Groups {
     list_touches: wgpu::BindGroup,
     ready_joints: wgpu::BindGroup,
     wake_joined: wgpu::BindGroup,
-    stop_joined: wgpu::BindGroup,
+    list_fast: wgpu::BindGroup,
+    halt: wgpu::BindGroup,
     report_joints: wgpu::BindGroup,
 
     scan_starts: wgpu::BindGroup,
@@ -555,6 +663,8 @@ struct Entry {
     parts: Vec<u32>,
     /// Whether there is a mesh among the parts.
     mesh: bool,
+    /// Which of the body's colliders this is.
+    collider: u32,
 }
 
 struct JointEntry {
@@ -575,8 +685,8 @@ struct JointEntry {
 /// [`GpuStatus`]. Cylinders, cones and locked axes are for a
 /// [`World`](crate::World).
 pub struct GpuWorld {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     pipelines: Arc<Pipelines>,
     settings: Settings,
     capacity: Capacity,
@@ -593,7 +703,7 @@ pub struct GpuWorld {
     joints_changed: bool,
     /// How many joints each color has, the largest first.
     joint_colors: Vec<u32>,
-    /// Whether joined bodies are kept from touching.
+    /// Whether there are joints.
     parted: bool,
     /// Whether fast bodies may have to stop early.
     sweeps: bool,
@@ -643,6 +753,12 @@ pub struct GpuWorld {
     buffers: [Vec<(u32, wgpu::Buffer)>; 2],
     /// For the stages that know hulls, and how many of them there is room for.
     hull_groups: Option<HullGroups>,
+    /// Sand, slime and soft bodies, once there are some.
+    pub(super) matter: Option<Box<matter::GpuMatter>>,
+    /// The bodies that the CPU cares about, if it shares the world.
+    pub(super) guide: Option<Box<super::guide::Guide>>,
+    /// What touched, for a world that knows the colliders.
+    reported: Option<Vec<Report>>,
     scan_cells: wgpu::BindGroup,
 }
 
@@ -691,8 +807,8 @@ impl GpuWorld {
         let shape_buffer = on_gpu(bodies * size_of::<GpuShape>() as u64);
         let state_buffer =
             buffer(bodies * size_of::<State>() as u64, Usage::STORAGE | Usage::VERTEX);
-        let cell_buffer = on_gpu(u64::from(cells) * 4);
-        let members = on_gpu(bodies * 16);
+        let cell_buffer = on_gpu((u64::from(cells) + 1) * 4);
+        let members = on_gpu((bodies + 2048) * 16);
         let neighbors = on_gpu(bodies * 4 * NEIGHBORS);
         let start_buffers = [(); 2].map(|()| on_gpu((bodies + 2) * 4));
         let pair_buffers = [(); 2].map(|()| on_gpu(pairs * 16));
@@ -709,6 +825,7 @@ impl GpuWorld {
         let large_buffer = on_gpu(bodies * (4 + 2 * size_of::<Node>() as u64));
         let shares = on_gpu(bodies * 4);
         let company = on_gpu(bodies * 8);
+        let met = on_gpu(bodies * 8);
         let touch = size_of::<Touch>() as u64;
         // Every joint that breaks has to find room.
         let capacity =
@@ -717,7 +834,7 @@ impl GpuWorld {
         let most_joints = u64::from(capacity.joints.max(1));
         let joints = on_gpu(most_joints * JOINT);
         let joint_order = on_gpu((1 + 3 * most_joints) * 4);
-        let joined = on_gpu((bodies + 1 + 2 * most_joints) * 4);
+        let joined = on_gpu((2 * bodies + 1 + 2 * most_joints) * 4);
         let sums = on_gpu(256 * 4);
         let p = &**pipelines;
         let pick = |now: usize, number: u32| {
@@ -746,6 +863,7 @@ impl GpuWorld {
                 LARGE_LIST => &large_buffer,
                 SHARES => &shares,
                 COMPANY => &company,
+                MET => &met,
                 JOINTS => &joints,
                 JOINED => &joined,
                 _ => &touches,
@@ -792,13 +910,15 @@ impl GpuWorld {
                 list_touches: bind(&p.list_touches),
                 ready_joints: bind(&p.ready_joints),
                 wake_joined: bind(&p.wake_joined),
-                stop_joined: bind(&p.stop_joined),
+                list_fast: bind(&p.list_fast),
+                halt: bind(&p.halt),
                 report_joints: bind(&p.report_joints),
                 scan_starts: group(device, &p.scan_layout, &[(0, &start_buffers[now]), (1, &sums)]),
             }
         });
         let buffers = [0, 1].map(|now| {
-            let needed = FIND_CONTACTS.iter().chain(SWEEP);
+            let needed = FIND_CONTACTS.iter().chain(SWEEP).chain(&[BODIES, COMPANY, JOINTS, MET]);
+            // The guide needs no more than these.
             needed.map(|&number| (number, pick(now, number).clone())).collect()
         });
         Ok(Self {
@@ -858,6 +978,9 @@ impl GpuWorld {
             groups,
             buffers,
             hull_groups: None,
+            matter: None,
+            guide: None,
+            reported: None,
         })
     }
 
@@ -869,49 +992,72 @@ impl GpuWorld {
 
     /// Add a body with several colliders. Its sensors go along with it.
     pub fn add_with(&mut self, body: Body, colliders: &[Collider]) -> Result<GpuBody, Error> {
+        if colliders.is_empty() {
+            return Err(Error::InvalidInput("a body on the GPU needs a collider"));
+        }
+        self.enter(body, colliders, Role::Own, false)
+    }
+
+    /// Add a body in some role. Shapes that the GPU doesn't know can be rough
+    /// if the body doesn't move by forces here. Without colliders it touches
+    /// nothing.
+    pub(crate) fn enter(
+        &mut self,
+        body: Body,
+        colliders: &[Collider],
+        role: Role,
+        rough: bool,
+    ) -> Result<GpuBody, Error> {
         body.validate()?;
         let unsupported = |what| Err(Error::InvalidInput(what));
-        if body.lock_movement != [false; 3] || body.lock_turning != [false; 3] {
+        let ghost = role == Role::Ghost;
+        if !ghost && (body.lock_movement != [false; 3] || body.lock_turning != [false; 3]) {
             return unsupported("a GPU world has no locked axes");
         }
         let dynamic = body.kind == BodyKind::Dynamic;
         let (mut shapes, mut meshes) = (Vec::new(), Vec::new());
-        for collider in colliders {
+        let outline = |shape: &SharedShape, pose| match Outline::new(shape, pose) {
+            Err(_) if rough => Outline::rough(shape, pose),
+            outline => outline,
+        };
+        for (at, collider) in (0..).zip(colliders) {
             collider.validate()?;
             if let Some(mesh) = collider.shape.triangles() {
                 if body.kind != BodyKind::Fixed {
                     return unsupported("a mesh on the GPU has to stay fixed");
                 }
-                meshes.push((collider, mesh));
+                meshes.push((at, collider, mesh));
             } else if let Some(compound) = collider.shape.0.as_compound() {
                 for (pose, shape) in compound.shapes() {
-                    let shape = Outline::new(shape, collider.pose * *pose)?;
-                    shapes.push((shape, collider));
+                    shapes.push((outline(shape, collider.pose * *pose)?, collider, at));
                 }
             } else {
-                shapes.push((Outline::new(&collider.shape.0, collider.pose)?, collider));
+                shapes.push((outline(&collider.shape.0, collider.pose)?, collider, at));
             }
         }
-        if shapes.is_empty() && meshes.is_empty() {
-            return unsupported("a body on the GPU needs a collider");
+        // So that joints and pins find something to hold on to.
+        let nothing = Collider::new(crate::Shape::ball(1.0e-3)?).filter(crate::Filter::NONE);
+        let bare = shapes.is_empty();
+        if bare {
+            shapes.push((outline(&nothing.shape.0, Pose::IDENTITY)?, &nothing, 0));
         }
-        if dynamic && shapes.iter().any(|(shape, _)| shape.kind == HALF_SPACE) {
+        if dynamic && shapes.iter().any(|(shape, ..)| shape.kind == HALF_SPACE) {
             return unsupported("a half-space can't move by forces");
         }
         // The first one also stands for the body.
-        shapes.sort_by_key(|(_, collider)| collider.sensor);
+        shapes.sort_by_key(|(_, collider, _)| collider.sensor);
         if dynamic && shapes[0].1.sensor {
             return unsupported("a sensor alone has no mass for forces to move");
         }
-        let triangles: usize = meshes.iter().map(|(_, (_, triangles))| triangles.len()).sum();
-        let needed = shapes.len().max(1) + triangles;
+        let triangles: usize = meshes.iter().map(|(_, _, (_, triangles))| triangles.len()).sum();
+        let needed = shapes.len() + triangles;
         if needed > self.capacity.bodies as usize - self.entries.len() + self.free.len() {
             return unsupported("the GPU world has too little room for the body");
         }
 
         let mut state = RigidBody::new(body);
         // The size of a sensor counts here as well if it is alone.
-        let alone = shapes.first().is_some_and(|(_, collider)| collider.sensor);
+        let alone = shapes.first().is_some_and(|(_, collider, _)| collider.sensor);
         let attached: Vec<ColliderState> = colliders
             .iter()
             .filter(|collider| collider.shape.triangles().is_none())
@@ -938,6 +1084,7 @@ impl GpuWorld {
             (CAN_SLEEP, desc.can_sleep),
             (KINEMATIC, desc.kind == BodyKind::Kinematic),
             (LOOSE, loose),
+            (GHOST, ghost),
         ] {
             flags |= if set { flag } else { 0 };
         }
@@ -948,12 +1095,13 @@ impl GpuWorld {
             damping: desc.damping,
             moments: moments.to_array(),
             spin_damping: desc.spin_damping,
-            gravity_scale: desc.gravity_scale,
+            // The CPU sends all that pulls at a ghost.
+            gravity_scale: if ghost { 0.0 } else { desc.gravity_scale },
             ..GpuShape::default()
         };
         // Hulls that find no room leave nothing behind.
         let mut parts = Vec::with_capacity(shapes.len());
-        for (outline, collider) in &shapes {
+        for (outline, collider, _) in &shapes {
             let hull = match outline.hull.as_ref().map(|hull| self.hulls.add(hull)).transpose() {
                 Ok(hull) => hull.unwrap_or(0),
                 Err(error) => {
@@ -1013,22 +1161,23 @@ impl GpuWorld {
             owner,
             parts: Vec::new(),
             mesh: false,
+            collider: 0,
         };
         let (pose, local_center) = (desc.pose, state.local_center);
         for shape in &parts {
             self.reports |= shape.flags & (SENSOR | EVENTS) != 0;
             self.sweeps |= shape.flags & CONTINUOUS != 0;
         }
-        // A body of meshes alone has no shape itself.
-        let first = parts.first().copied().unwrap_or_default();
-        let index = self.place(entry(0, local_center), first, &start)?;
+        let index = self.place(entry(0, local_center), parts[0], &start)?;
+        self.entries[index as usize].collider = shapes[0].2;
         let mut added = Vec::with_capacity(needed - 1);
-        for &shape in parts.iter().skip(1) {
+        for (&shape, &(.., collider)) in parts.iter().zip(&shapes).skip(1) {
             let still = State { velocity: [0.0; 4], spin: [0.0; 4], ..start };
             let shape = GpuShape { body: index, ..shape };
-            added.push(self.place(entry(index, local_center), shape, &still)?);
+            let entry = Entry { collider, ..entry(index, local_center) };
+            added.push(self.place(entry, shape, &still)?);
         }
-        for (collider, (vertices, triangles)) in &meshes {
+        for (at, collider, (vertices, triangles)) in &meshes {
             self.reports |= collider.sensor || collider.events;
             for (shape, center) in triangles_of(pose, collider, vertices, triangles) {
                 let state = State {
@@ -1036,7 +1185,9 @@ impl GpuWorld {
                     rotation: Quat::IDENTITY.to_array(),
                     ..State::default()
                 };
-                added.push(self.place(entry(index, center), shape, &state)?);
+                let shape = GpuShape { hull: index, ..shape };
+                let entry = Entry { collider: *at, ..entry(index, center) };
+                added.push(self.place(entry, shape, &state)?);
             }
         }
         let mesh = !meshes.is_empty();
@@ -1096,10 +1247,210 @@ impl GpuWorld {
             self.removed.push(index);
         }
         self.changed = true;
+        if let Some(matter) = &mut self.matter {
+            matter.forget(&self.queue, index);
+        }
+        if let Some(guide) = &mut self.guide {
+            guide.forget(index);
+        }
         Ok(())
     }
 
-    fn check(&self, body: GpuBody) -> Result<u32, Error> {
+    /// Whether bodies of this shape can move by forces here.
+    pub(crate) fn knows(shape: &crate::Shape) -> Result<(), Error> {
+        if let Some(compound) = shape.0.as_compound() {
+            let mut parts = compound.shapes().iter();
+            return parts.try_for_each(|(_, part)| Outline::new(part, Pose::IDENTITY).map(|_| ()));
+        }
+        Outline::new(&shape.0, Pose::IDENTITY).map(|_| ())
+    }
+
+    /// Let a new body take the place of another, with its joints and pins. If
+    /// `stay` is set, it also takes over how that moves, which only the GPU
+    /// knows.
+    pub(crate) fn replace(&mut self, old: GpuBody, new: GpuBody, stay: bool) -> Result<(), Error> {
+        let (from, to) = (self.check(old)?, self.check(new)?);
+        for joint in self.joints_of.remove(&from).unwrap_or_default() {
+            for body in &mut self.joints[joint as usize].desc.bodies {
+                *body = if *body == old { new } else { *body };
+            }
+            self.joints_of.entry(to).or_default().push(joint);
+            self.joints_changed = true;
+            self.write_joint(joint);
+        }
+        if let Some(matter) = &mut self.matter {
+            let centers = [from, to].map(|body| self.entries[body as usize].local_center);
+            matter.move_pins(&self.queue, [from, to], centers[0] - centers[1]);
+        }
+        if let Some(guide) = self.guide.as_mut().filter(|_| stay) {
+            guide.take(from, to);
+        }
+        self.remove(old)
+    }
+
+    /// Change the settings. Wakes everything.
+    pub fn set_settings(&mut self, settings: Settings) -> Result<(), Error> {
+        settings.validate()?;
+        self.settings = settings;
+        for index in 0..self.entries.len() as u32 {
+            if self.entries[index as usize].present {
+                self.wake(index);
+            }
+        }
+        if let Some(matter) = &mut self.matter {
+            matter.wake();
+        }
+        Ok(())
+    }
+
+    pub fn set_gravity_scale(&mut self, body: GpuBody, scale: f32) -> Result<(), Error> {
+        let index = self.check(body)?;
+        if !scale.is_finite() {
+            return Err(Error::InvalidInput("invalid gravity scale"));
+        }
+        self.shapes[index as usize].gravity_scale = scale;
+        self.unsent.push(index);
+        self.changed = true;
+        self.wake(index);
+        Ok(())
+    }
+
+    /// Continue an angle and the impulses of a joint from another world.
+    pub(crate) fn warm_joint(&self, joint: GpuJoint, live: &JointLive) {
+        if let Ok(index) = self.check_joint(joint) {
+            self.write_live(index, live);
+        }
+    }
+
+    /// How many bodies and parts of bodies there are.
+    pub(crate) fn places(&self) -> u32 {
+        (self.entries.len() - self.free.len()) as u32
+    }
+
+    /// Where the states of bodies end.
+    pub(super) fn bodies(&self) -> u32 {
+        self.shapes.len() as u32
+    }
+
+    /// The joints, and how many places they take.
+    pub(super) fn joint_buffer(&self) -> (&wgpu::Buffer, u32) {
+        (&self.joint_buffer, self.joints.len() as u32)
+    }
+
+    /// Make room for more. Everything goes on where it was.
+    pub(crate) fn grow(&mut self, capacity: Capacity) -> Result<(), Error> {
+        let old = self.capacity;
+        let capacity = Capacity {
+            bodies: capacity.bodies.max(old.bodies),
+            pairs: capacity.pairs.max(old.pairs),
+            contacts: capacity.contacts.max(old.contacts),
+            touches: capacity.touches.max(old.touches),
+            joints: capacity.joints.max(old.joints),
+            points: capacity.points.max(old.points),
+            slime: capacity.slime.max(old.slime),
+            elements: capacity.elements.max(old.elements),
+            pins: capacity.pins.max(old.pins),
+        };
+        if capacity == old {
+            return Ok(());
+        }
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let mut new = Self::new(&device, &queue, &self.pipelines, self.settings, capacity)?;
+        let mut copies = Vec::new();
+        if let Some(matter) = &self.matter {
+            let (grown, more) = matter.grown(&new)?;
+            new.matter = Some(Box::new(grown));
+            copies.extend(more);
+        }
+        copies.push((self.state_buffer.clone(), new.state_buffer.clone()));
+        copies.push((self.joint_buffer.clone(), new.joint_buffer.clone()));
+        for turn in 0..2 {
+            let [from, to] = [&*self, &new].map(|world| world.start_buffers[turn].clone());
+            copies.push((from, to));
+            for number in [PAIRS, ROWS] {
+                let find = |world: &Self| {
+                    let mut buffers = world.buffers[turn].iter();
+                    buffers.find(|(other, _)| *other == number).map(|(_, buffer)| buffer.clone())
+                };
+                copies.extend(find(self).zip(find(&new)));
+            }
+        }
+        // What was written so far arrives before these commands.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (from, to) in &copies {
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size().min(to.size()));
+        }
+        queue.submit([encoder.finish()]);
+        macro_rules! keep {
+            ($($name:ident),+ $(,)?) => { $(std::mem::swap(&mut new.$name, &mut self.$name);)+ };
+        }
+        keep!(
+            entries,
+            shapes,
+            free,
+            removed,
+            joints,
+            free_joints,
+            joints_of,
+            hulls,
+            loose,
+            sweeps,
+            last_substep,
+            steps,
+            status,
+            status_step,
+            status_readback,
+            touch_readback,
+            reports,
+            touching,
+            events,
+            reported,
+            guide,
+        );
+        new.joints_changed = !new.joints.is_empty();
+        new.changed = true;
+        new.meshes_changed = true;
+        new.hulls.changed = !new.hulls.texels.is_empty();
+        new.unsent = (0..new.shapes.len() as u32).collect();
+        if let Some(guide) = &mut new.guide {
+            guide.forget_groups();
+        }
+        *self = new;
+        Ok(())
+    }
+
+    pub fn capacity(&self) -> &Capacity {
+        &self.capacity
+    }
+
+    pub(super) fn pipelines(&self) -> &Pipelines {
+        &self.pipelines
+    }
+
+    pub(super) fn hull_texture(&self) -> Option<&wgpu::Texture> {
+        self.hull_groups.as_ref().map(|hulls| &hulls.texture)
+    }
+
+    /// Buffers that matter uses as well.
+    pub(super) fn sizes(&self) -> &wgpu::Buffer {
+        &self.size_buffer
+    }
+
+    pub(super) fn shared_buffers(&self, now: usize) -> &[(u32, wgpu::Buffer)] {
+        &self.buffers[now]
+    }
+
+    pub(super) fn center_on(&self, index: u32) -> Vec3 {
+        self.entries[index as usize].local_center
+    }
+
+    /// The places of a body and its triangles.
+    pub(crate) fn with_parts(&self, index: u32) -> Vec<u32> {
+        let parts = &self.entries[index as usize].parts;
+        std::iter::once(index).chain(parts.iter().copied()).collect()
+    }
+
+    pub(super) fn check(&self, body: GpuBody) -> Result<u32, Error> {
         self.entries
             .get(body.index as usize)
             .filter(|entry| entry.present && entry.generation == body.generation)
@@ -1112,8 +1463,7 @@ impl GpuWorld {
         self.queue.write_buffer(&self.state_buffer, at as u64, bytes);
     }
 
-    /// Join two bodies, at least one of which moves by forces. Meshes can't be
-    /// joined, but another fixed body beside them can.
+    /// Join two bodies, at least one of which moves by forces.
     pub fn add_joint(&mut self, joint: Joint<GpuBody>) -> Result<GpuJoint, Error> {
         joint.validate()?;
         let bodies = [self.check(joint.bodies[0])?, self.check(joint.bodies[1])?];
@@ -1123,9 +1473,6 @@ impl GpuWorld {
         let has = |body: u32, flag: u32| self.shapes[body as usize].flags & flag != 0;
         if !bodies.iter().any(|&body| has(body, DYNAMIC)) {
             return Err(Error::InvalidInput("a joint needs a dynamic body"));
-        }
-        if !bodies.iter().all(|&body| has(body, PRESENT)) {
-            return Err(Error::InvalidInput("a mesh on the GPU can't be joined"));
         }
         let entry = JointEntry { generation: 0, since: self.steps, present: true, desc: joint };
         let index = if let Some(index) = self.free_joints.pop() {
@@ -1228,7 +1575,7 @@ impl GpuWorld {
         self.queue.write_buffer(&self.joint_buffer, at, bytemuck::bytes_of(live));
     }
 
-    fn wake(&self, index: u32) {
+    pub(crate) fn wake(&self, index: u32) {
         self.write_state(index, std::mem::offset_of!(State, idle), bytemuck::bytes_of(&0.0f32));
     }
 
@@ -1247,6 +1594,18 @@ impl GpuWorld {
             let [a, b] = bodies(joint);
             apart.extend([[a, b], [b, a]]);
         }
+        // The smallest of all bodies that joints connect through moving ones.
+        let mut groups: Vec<u32> = (0..self.capacity.bodies).collect();
+        for (_, joint) in present() {
+            let [a, b] = bodies(joint);
+            if moves(a) && moves(b) {
+                let [a, b] = [a, b].map(|body| crate::world::root(&mut groups, body));
+                groups[a.max(b) as usize] = a.min(b);
+            }
+        }
+        for body in 0..self.capacity.bodies {
+            groups[body as usize] = crate::world::root(&mut groups, body);
+        }
         let most = self.capacity.bodies as usize + 1;
         let mut lists = vec![apart.len() as u32; most];
         let mut next = 0;
@@ -1257,8 +1616,9 @@ impl GpuWorld {
             }
         }
         lists.extend(apart.iter().map(|[_, other]| other));
-        self.queue.write_buffer(&self.joined_buffer, 0, bytemuck::cast_slice(&lists));
-        self.parted = !apart.is_empty();
+        groups.append(&mut lists);
+        self.queue.write_buffer(&self.joined_buffer, 0, bytemuck::cast_slice(&groups));
+        self.parted = present().next().is_some();
         self.joint_colors = colors;
     }
 
@@ -1288,6 +1648,9 @@ impl GpuWorld {
         let center = pose * self.entries[index as usize].local_center;
         let place = [center.extend(0.0).to_array(), pose.rotation.normalize().to_array()];
         self.write_state(index, 0, bytemuck::bytes_of(&place));
+        if let Some(matter) = &mut self.matter {
+            matter.wake();
+        }
         Ok(())
     }
 
@@ -1405,6 +1768,9 @@ impl GpuWorld {
                 })
             });
             self.hull_groups = Some(HullGroups { texture, groups });
+            if let Some(matter) = &mut self.matter {
+                matter.forget_groups();
+            }
         }
         let Some(hulls) = &self.hull_groups else { return };
         let mut texels = self.hulls.texels.clone();
@@ -1477,7 +1843,7 @@ impl GpuWorld {
             tree: self.capacity.bodies,
             tree_nodes: self.tree_nodes,
             joints: self.joints.len() as u32,
-            joined: if self.parted { self.capacity.bodies + 1 } else { 0 },
+            joined: if self.parted { 2 * self.capacity.bodies + 1 } else { 0 },
             parts: u32::from(self.loose),
             padding: [0; 3],
         };
@@ -1485,6 +1851,9 @@ impl GpuWorld {
         let solver = GpuSettings::new(&settings, bodies as usize);
         self.queue.write_buffer(&self.settings_buffer, 0, bytemuck::bytes_of(&solver));
         let now = (self.steps % 2) as usize;
+        let mut matter = self.matter.take();
+        let has_matter = matter.as_mut().is_some_and(|matter| matter.prepare(self, &settings));
+        self.matter = matter;
         for buffer in [
             &self.cell_buffer,
             &self.mark_buffer,
@@ -1498,12 +1867,22 @@ impl GpuWorld {
         let known = 4 * u64::from(bodies + 1);
         encoder.clear_buffer(&self.start_buffers[now], known, None);
         encoder.clear_buffer(&self.touch_buffer, 0, Some(TOUCHES_START));
+        let mut guide = self.guide.take();
+        if let Some(guide) = &mut guide {
+            guide.prepare(self, now);
+        }
+        self.guide = guide;
+        let matter = self.matter.as_ref().filter(|_| has_matter);
+        if let Some(matter) = matter {
+            matter.clear(encoder);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Fidgets step"),
                 timestamp_writes: None,
             });
-            self.dispatch(&mut pass, &self.groups[now], bodies);
+            let work = matter.map(|matter| matter.work(self, bodies));
+            self.dispatch(&mut pass, &self.groups[now], bodies, work.as_ref());
         }
         let size = size_of::<GpuStatus>() as u64;
         self.steps += 1;
@@ -1512,12 +1891,23 @@ impl GpuWorld {
             let size = self.touch_buffer.size();
             self.touch_readback.copy(&self.device, encoder, &self.touch_buffer, size, self.steps);
         }
+        let mut guide = self.guide.take();
+        if let Some(guide) = &mut guide {
+            guide.copy(self, encoder);
+        }
+        self.guide = guide;
         self.last_substep = substep;
         self.free.append(&mut self.removed);
         Ok(())
     }
 
-    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, groups: &Groups, bodies: u32) {
+    fn dispatch(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        groups: &Groups,
+        bodies: u32,
+        matter: Option<&matter::Work<'_>>,
+    ) {
         let p = &*self.pipelines;
         p.numbers.set(pass, 0);
         let run = |pass: &mut wgpu::ComputePass<'_>, stage: &Stage, group: &wgpu::BindGroup| {
@@ -1540,9 +1930,18 @@ impl GpuWorld {
             }
             p.numbers.set(pass, 0);
         };
+        if let Some(guide) = &self.guide {
+            guide.run(self, pass, 0);
+        }
         each(pass, &p.place, &groups.place, bodies);
+        if let Some(guide) = &self.guide {
+            guide.run(self, pass, 1);
+        }
         scan(pass, &self.scan_cells, self.cells);
         each(pass, &p.fill_cells, &groups.fill_cells, bodies);
+        if let Some(matter) = matter {
+            matter.start(pass);
+        }
         each(pass, &p.find_neighbors, &groups.find_neighbors, bodies + 1);
         scan(pass, &groups.scan_starts, bodies + 1);
         each(pass, &p.list_pairs, &groups.list_pairs, bodies + 1);
@@ -1560,6 +1959,9 @@ impl GpuWorld {
         }
 
         each(pass, &p.find_movers, &groups.find_movers, bodies);
+        if let Some(matter) = matter {
+            matter.stir(pass);
+        }
         for round in 0..SPREAD {
             p.numbers.set(pass, round);
             each_pair(pass, &p.spread_wake, &groups.spread_wake);
@@ -1568,6 +1970,9 @@ impl GpuWorld {
             }
         }
         each(pass, &p.put_to_sleep, &groups.put_to_sleep, bodies);
+        if let Some(matter) = matter {
+            matter.settle(pass);
+        }
         for round in 0..ROUNDS {
             p.numbers.set(pass, round);
             each_pair(pass, &p.bid_for_color, &groups.colors);
@@ -1585,18 +1990,25 @@ impl GpuWorld {
         let wide = if self.status_step == 0 { 8 } else { self.status.wide_colors };
         let counts = [bodies, self.settings.substeps, wide];
         let sizes = (&self.size_buffer, 12);
-        p.solve.run(pass, &p.numbers, &groups.solve, counts, sizes, &self.joint_colors);
-        each(pass, sweep.0, sweep.1, bodies);
-        if joints > 0 && self.sweeps {
-            for _ in 0..SPREAD {
-                each(pass, &p.stop_joined, &groups.stop_joined, joints);
-            }
+        p.solve.run(pass, &p.numbers, &groups.solve, counts, sizes, &self.joint_colors, matter);
+        if let Some(matter) = matter {
+            matter.finish(pass);
+            p.numbers.set(pass, 0);
+        }
+        if self.sweeps {
+            each(pass, &p.list_fast, &groups.list_fast, bodies);
+            each(pass, sweep.0, sweep.1, bodies);
+            each(pass, &p.halt, &groups.halt, bodies);
         }
         if self.reports {
             if joints > 0 {
                 each(pass, &p.report_joints, &groups.report_joints, joints);
             }
             each_pair(pass, &p.list_touches, &groups.list_touches);
+        }
+        if let Some(guide) = &self.guide {
+            guide.spread(self, pass);
+            guide.run(self, pass, 4);
         }
         each(pass, &p.finish, &groups.finish, bodies);
     }
@@ -1605,6 +2017,9 @@ impl GpuWorld {
     pub fn submitted(&mut self) {
         self.status_readback.request();
         self.touch_readback.request();
+        if let Some(guide) = &mut self.guide {
+            guide.submitted();
+        }
     }
 
     fn receive(&mut self) {
@@ -1615,7 +2030,11 @@ impl GpuWorld {
             *status = bytemuck::pod_read_unaligned(&bytes[..size_of::<GpuStatus>()]);
             *step = from;
         });
+        if let Some(guide) = &mut self.guide {
+            guide.receive();
+        }
         let (entries, touching, events) = (&self.entries, &mut self.touching, &mut self.events);
+        let reported = &mut self.reported;
         let joints = &mut self.joints;
         let mut broken = Vec::new();
         self.touch_readback.receive(|step, bytes| {
@@ -1637,6 +2056,11 @@ impl GpuWorld {
                 events.push((step, GpuEvent::JointBroke { joint, bodies, force, torque }));
                 broken.push(touch.a);
             }
+            if let Some(reported) = reported {
+                let met = list.iter().filter_map(|touch| meet(entries, touch, step)).collect();
+                reported.push(Report { complete, met });
+                return;
+            }
             compare(entries, touching, events, (step, complete), list);
         });
         broken.into_iter().for_each(|index| self.take_joint(index));
@@ -1651,6 +2075,33 @@ impl GpuWorld {
     /// crosses them within one.
     pub fn events(&self) -> &[(u64, GpuEvent)] {
         &self.events
+    }
+
+    /// Tell about touching colliders in full from now on, instead of events.
+    pub(crate) fn report(&mut self) {
+        self.reported.get_or_insert_default();
+    }
+
+    /// What was told since the last call.
+    pub(crate) fn take_reports(&mut self) -> Vec<Report> {
+        self.reported.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Take in what arrived. `wait` for the news of the last step.
+    pub(crate) fn hear(&mut self, wait: bool) {
+        self.receive();
+        #[cfg(not(target_family = "wasm"))]
+        while wait
+            && (self.status_readback.waits()
+                || self.touch_readback.waits()
+                || self.guide.as_ref().is_some_and(|guide| guide.waits()))
+            && self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
+        {
+            self.receive();
+            std::thread::yield_now();
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = wait;
     }
 
     /// The newest status that arrived, and the step that it is about. It is
@@ -1707,12 +2158,17 @@ impl GpuWorld {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read(&mut self, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        self.read_from(buffer, 0, size)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_from(&mut self, buffer: &wgpu::Buffer, at: u64, size: u64) -> Vec<u8> {
         if size == 0 {
             return Vec::new();
         }
         let mut readback = Readback::default();
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        readback.copy(&self.device, &mut encoder, buffer, size, 0);
+        readback.copy_from(&self.device, &mut encoder, (buffer, at), size, 0);
         self.queue.submit([encoder.finish()]);
         readback.request();
         let mut found = Vec::new();
@@ -1772,6 +2228,61 @@ impl Outline {
             Err(Error::InvalidInput("a GPU world has no cylinders, cones and custom shapes"))
         }
     }
+
+    /// A hull that is nearly the shape: 16 sides instead of a circle, at most
+    /// a percent of the radius outside or inside it. Hulls with too many
+    /// corners keep the outermost ones.
+    fn rough(shape: &SharedShape, pose: Pose) -> Result<Self, Error> {
+        let (half, radius, tip) = if let Some(cylinder) = shape.as_cylinder() {
+            (cylinder.half_height, cylinder.radius, false)
+        } else if let Some(cone) = shape.as_cone() {
+            (cone.half_height, cone.radius, true)
+        } else if let Some(polyhedron) = shape.as_convex_polyhedron() {
+            let mut last = Err(Error::InvalidInput("a hull is too fine for the GPU"));
+            for count in [60, 48, 36, 24, 16, 10] {
+                last = Self::new(&fewer_corners(polyhedron.points(), count)?, pose);
+                if last.is_ok() {
+                    break;
+                }
+            }
+            return last;
+        } else {
+            return Err(Error::InvalidInput("a GPU world has no such shape"));
+        };
+        let angle = std::f32::consts::TAU / 16.0;
+        let radius = radius * 2.0 / (1.0 + (0.5 * angle).cos());
+        let mut points = Vec::with_capacity(32);
+        for (sin, cos) in (0..16).map(|k| (k as f32 * angle).sin_cos()) {
+            points.push(Vec3::new(radius * cos, -half, radius * sin));
+            if !tip {
+                points.push(Vec3::new(radius * cos, half, radius * sin));
+            }
+        }
+        if tip {
+            points.push(Vec3::Y * half);
+        }
+        Self::new(&crate::Shape::convex_hull(&points)?.0, pose)
+    }
+}
+
+/// The corners of a hull that reach farthest in some directions all around.
+fn fewer_corners(points: &[Vec3], count: usize) -> Result<SharedShape, Error> {
+    let golden = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
+    let mut kept: Vec<usize> = (0..count)
+        .filter_map(|k| {
+            let y = 1.0 - 2.0 * (k as f32 + 0.5) / count as f32;
+            let (sin, cos) = (k as f32 * golden).sin_cos();
+            let across = (1.0 - y * y).sqrt();
+            let along = Vec3::new(across * cos, y, across * sin);
+            let far =
+                |a: &usize, b: &usize| points[*a].dot(along).total_cmp(&points[*b].dot(along));
+            (0..points.len()).max_by(far)
+        })
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    let kept: Vec<Vec3> = kept.into_iter().map(|at| points[at]).collect();
+    Ok(crate::Shape::convex_hull(&kept)?.0)
 }
 
 /// The triangles of a mesh and the center of each.
@@ -1864,6 +2375,25 @@ fn grow(leaves: &mut [(Aabb, u32)], nodes: &mut Vec<Node>) {
         grow(second, nodes);
     }
     nodes[at].skip = nodes.len() as u32;
+}
+
+/// Who touched whom, unless a place belongs to someone else by now.
+fn meet(entries: &[Entry], touch: &Touch, step: u64) -> Option<Met> {
+    if touch.sensed != 0 {
+        return None;
+    }
+    let mut bodies = [GpuBody { index: 0, generation: 0 }; 2];
+    let mut colliders = [0; 2];
+    for (side, shape) in [touch.shape_a, touch.shape_b].into_iter().enumerate() {
+        let known = |index: u32| {
+            entries.get(index as usize).filter(|entry| entry.present && entry.since < step)
+        };
+        let entry = known(shape)?;
+        colliders[side] = entry.collider;
+        bodies[side] = GpuBody { index: entry.owner, generation: known(entry.owner)?.generation };
+    }
+    let (point, normal) = (Vec3::from(touch.point), Vec3::from(touch.normal));
+    Some(Met { bodies, colliders, point, normal, impulse: touch.impulse })
 }
 
 /// Find out what began and ended since the last report.

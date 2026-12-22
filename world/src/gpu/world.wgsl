@@ -50,6 +50,10 @@ const KINEMATIC: u32 = 512u;
 const PART: u32 = 1024u;
 // Belongs to a body with several colliders.
 const LOOSE: u32 = 2048u;
+// Stands for a body that the CPU moves by forces. It only touches what the GPU
+// moves.
+// The CPU moves it, see guide.wgsl.
+const GHOST: u32 = 4096u;
 
 struct Shape {
     size: vec3<f32>,
@@ -106,8 +110,11 @@ struct Touch {
     impulse: f32,
     sensed: u32,
     point: vec3<f32>,
+    // The shapes that touch.
+    shape_a: u32,
     // From the first to the second.
     normal: vec3<f32>,
+    shape_b: u32,
 }
 struct Touches { count: atomic<u32>, list: array<Touch>, }
 
@@ -129,6 +136,20 @@ struct Status {
     // Contacts that get their color late.
     late: atomic<u32>,
     asleep: atomic<u32>,
+    // The rest is about matter, see `GpuStatus`.
+    touches: atomic<u32>,
+    lost_touches: atomic<u32>,
+    lost_links: atomic<u32>,
+    lost_blocks: atomic<u32>,
+    broken_points: atomic<u32>,
+    asleep_pieces: atomic<u32>,
+    searches: atomic<u32>,
+    cycles: atomic<u32>,
+    strained: atomic<u32>,
+    // Fast bodies, and those that others may miss in flight.
+    fast: atomic<u32>,
+    lost_fast: atomic<u32>,
+    unused: u32,
 }
 
 @group(0) @binding(0) var<uniform> world: World;
@@ -160,15 +181,19 @@ struct Status {
 @group(0) @binding(18) var<storage, read_write> motions: array<Motion>;
 @group(0) @binding(19) var<storage, read_write> status: Status;
 @group(0) @binding(20) var<storage, read> large: array<u32>;
-// The share of the step that each body makes.
+// The share of the step that each assembly makes, and the body that moves on
+// with it from there, see `Halt`.
 @group(0) @binding(21) var<storage, read_write> shares: array<atomic<u32>>;
 // How many contacts each body has, and then how near it is to one that moves.
 @group(0) @binding(22) var<storage, read_write> company: array<atomic<u32>>;
 @group(0) @binding(23) var<storage, read_write> touches: Touches;
 @group(0) @binding(24) var<storage, read_write> joints: array<Joint>;
-// Where the list of each body starts, and then the bodies that it is joined to
-// and doesn't touch.
+// A body that stands for all that joints connect, for each body, then where its
+// list starts, and then the bodies that it is joined to and doesn't touch.
 @group(0) @binding(25) var<storage, read> joined: array<u32>;
+// For each body two numbers, for even and odd steps: how near it was to what
+// the GPU moves, see guide.wgsl.
+@group(0) @binding(29) var<storage, read_write> met: array<atomic<u32>>;
 @group(1) @binding(0) var<uniform> pass_number: vec4<u32>;
 
 const NEIGHBORS: u32 = 96u;
@@ -258,7 +283,7 @@ fn bucket(cell: vec3<i32>) -> u32 {
 fn place(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= world.bodies) { return; }
-    atomicStore(&shares[i], bitcast<u32>(1.0));
+    atomicStore(&shares[i], NONE);
     let shape = shapes[i];
     if ((shape.flags & (PRESENT | LARGE)) == PRESENT) {
         atomicAdd(&cells[bucket(cell_of(middle(i)))], 1u);
@@ -307,11 +332,21 @@ fn may_touch(i: u32, j: u32) -> bool {
 
 fn are_joined(i: u32, j: u32) -> bool {
     if (world.joined == 0u) { return false; }
-    for (var at = joined[i]; at < joined[i + 1u]; at += 1u) {
+    let starts = (world.joined - 1u) / 2u;
+    for (var at = joined[starts + i]; at < joined[starts + i + 1u]; at += 1u) {
         if (joined[world.joined + at] == j) { return true; }
     }
     return false;
 }
+
+// The same number for all bodies that joints connect.
+fn assembly(body: u32) -> u32 {
+    if (world.joined == 0u) { return body; }
+    return joined[body];
+}
+
+// The body of a shape, or the one that a triangle belongs to.
+fn owner(id: u32) -> u32 { return select(shapes[id].body, shapes[id].hull, shapes[id].kind == TRIANGLE); }
 
 // Whether this body, and not the other one, lists the pair.
 fn lists(i: u32, j: u32) -> bool {
@@ -454,7 +489,7 @@ fn list_pairs(@builtin(global_invocation_id) id: vec3<u32>) {
             a = shapes[i].body;
             b = shapes[j].body;
         }
-        let color = select(NO_COLOR, JOINED, are_joined(a, b));
+        let color = select(NO_COLOR, JOINED, are_joined(a, owner(j)));
         pairs[at] = Pair(a | (i << 16u), b | (j << 16u), color, NONE);
     }
 }
@@ -812,14 +847,27 @@ fn sort_colors(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // How far a body moved, as a rotation about an axis by its length.
 fn turned(id: u32) -> vec3<f32> {
-    let motion = motions[id];
-    let spun = world.dt * motion.spin.xyz;
+    let spun = world.dt * motions[id].spin.xyz;
     // More than half a turn looks like less than that.
     if (dot(spun, spun) > 9.0) { return spun; }
+    return least_turn(id);
+}
+
+fn least_turn(id: u32) -> vec3<f32> {
+    let motion = motions[id];
     let turn = motion.turn * select(-1.0, 1.0, motion.turn.w >= 0.0);
     let half = length(turn.xyz);
     if (half < 1.0e-6) { return 2.0 * turn.xyz; }
     return turn.xyz * (2.0 * atan2(half, turn.w) / half);
+}
+
+// When an assembly stops, and what carries it on, or 0xffff. As one number the
+// first one is the smallest.
+struct Halt { share: f32, carrier: u32, stops: bool, }
+
+fn halt_of(body: u32) -> Halt {
+    let word = atomicLoad(&shares[assembly(body)]);
+    return Halt(f32(word >> 16u) / 65535.0, word & 0xffffu, word != NONE);
 }
 
 struct Path { shift: vec3<f32>, turn: vec3<f32>, }
@@ -851,7 +899,7 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
         let nearest = clamp(-dot(start, shift) / max(dot(shift, shift), 1.0e-20), 0.0, 1.0);
         if (length(start + nearest * shift) > outer + shapes[j].outer + SLOP) { return 1.0; }
     }
-    let deep = 0.5 * inner;
+    var deep = 0.5 * inner;
     let size = min(inner, size_if_dynamic(j));
     let gap = 0.5 * min(SLOP, 0.1 * size);
     let reach = min(REACH, 0.5 * size);
@@ -860,16 +908,23 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
     // that it started with, and has to fail before one counts.
     var since = -1.0;
     var known_since = false;
-    for (var round = 0u; round < 96u; round += 1u) {
+    for (var round = 0u; round < 256u; round += 1u) {
         if (share >= before) { return 1.0; }
         let found = apart_any(on_way(i, own, share), on_way(j, other, share));
+        if (round == 0u && found.gap <= -deep) {
+            // Bodies that start in each other are free to leave, but may only
+            // get a little deeper.
+            deep = 0.5 * deep - found.gap;
+        }
         if (found.gap <= -deep) {
-            // Bodies that start in each other are free to leave.
-            if (round == 0u || since < 0.0) { return 1.0; }
+            if (since < 0.0) { return 1.0; }
             return select(since, share, known_since);
         }
         let known = round == 0u && found.gap <= max(reach, gap);
-        if (known || found.gap <= 1.1 * gap) {
+        // One that whirls just in front of the other for long counts as
+        // touching, so that larger steps are safe.
+        let near = select(1.1 * gap, max(deep, 1.1 * gap), round >= 24u);
+        if (known || found.gap <= near) {
             if (since < 0.0) {
                 since = share;
                 known_since = known;
@@ -883,8 +938,29 @@ fn first_hit(i: u32, own: Path, j: u32, before: f32) -> f32 {
             share += (found.gap - gap) / speed;
         }
     }
-    return 1.0;
+    // Rather stop too early than pass through.
+    if (since >= 0.0 && !known_since) { return since; }
+    return min(share, before);
 }
+
+// Fast bodies may meet far from where either started, so they are listed.
+@compute @workgroup_size(64)
+fn list_fast(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || (shapes[i].flags & (PRESENT | LARGE | SENSOR)) != PRESENT) { return; }
+    let body = shapes[i].body;
+    let turn = length(turned(body)) * max(shapes[i].outer - shapes[i].inner, 0.0);
+    if (length(motions[body].shift.xyz) + turn <= 0.25 * world.cell) { return; }
+    let at = atomicAdd(&cells[world.cell_mask + 1u], 1u);
+    if (at < MOST_FAST) {
+        members[world.bodies + at] = vec4<f32>(0.0, 0.0, 0.0, bitcast<f32>(i));
+        atomicAdd(&status.fast, 1u);
+    } else {
+        atomicAdd(&status.lost_fast, 1u);
+    }
+}
+
+const MOST_FAST: u32 = 2048u;
 
 @compute @workgroup_size(64)
 fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -893,24 +969,42 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
     let needed = PRESENT | DYNAMIC | CONTINUOUS;
     if ((shapes[i].flags & needed) != needed) { return; }
     let body = shapes[i].body;
+    let own = assembly(body);
     let path = Path(motions[body].shift.xyz, turned(body));
     var share = 1.0;
+    var hit = NONE;
     for (var at = 0u; at < world.large; at += 1u) {
         let j = large[at];
-        if (j != i && !has(j, SENSOR) && may_touch(i, j) && !are_joined(body, shapes[j].body)) { share = min(share, first_hit(i, path, j, share)); }
+        if (j != i && may_stop(i, own, j)) {
+            let when = first_hit(i, path, j, share);
+            if (when < share) { share = when; hit = j; }
+        }
     }
     let inner = shapes[i].inner;
     let far = length(path.shift);
-    if (far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
+    let is_fast = far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner;
+    if (is_fast) {
         let box = Bounds(states[body].center + 0.5 * path.shift, 0.5 * abs(path.shift) + shapes[i].outer + SLOP);
         for (var node = 0u; node < world.tree_nodes;) {
             let found = visit(node, box);
             node = found.next;
             let j = found.triangle;
-            if (j != NONE && !has(j, SENSOR) && may_touch(i, j) && !are_joined(body, shapes[j].body)) { share = min(share, first_hit(i, path, j, share)); }
+            if (j != NONE && may_stop(i, own, j)) {
+                let when = first_hit(i, path, j, share);
+                if (when < share) { share = when; hit = j; }
+            }
         }
     }
-    if (!has(i, LARGE) && far + length(path.turn) * max(shapes[i].outer - inner, 0.0) > 0.25 * inner) {
+    let others = min(atomicLoad(&cells[world.cell_mask + 1u]), MOST_FAST);
+    for (var at = 0u; at < others; at += 1u) {
+        let j = bitcast<u32>(members[world.bodies + at].w);
+        // What stops itself doesn't have to be stopped here.
+        if (j != i && (is_fast || !has(j, DYNAMIC)) && may_stop(i, own, j)) {
+            let when = first_hit(i, path, j, share);
+            if (when < share) { share = when; hit = j; }
+        }
+    }
+    if (!has(i, LARGE) && is_fast) {
         // All cells near the way. One is passed at most every half cell.
         let swings = select(0.0, length(path.turn) * length(shapes[i].offset), has(i, LOOSE));
         let stops = u32(min(ceil(2.0 * (far + swings) / world.cell), 256.0));
@@ -931,26 +1025,63 @@ fn sweep(@builtin(global_invocation_id) id: vec3<u32>) {
                 let bin = bucket(cell);
                 for (var k = cell_start(bin); k < atomicLoad(&cells[bin]); k += 1u) {
                     let j = bitcast<u32>(members[k].w);
-                    if (j == i || any(cell_of(members[k].xyz) != cell) || has(j, SENSOR) || !may_touch(i, j) || are_joined(body, shapes[j].body)) { continue; }
-                    share = min(share, first_hit(i, path, j, share));
+                    if (j == i || any(cell_of(members[k].xyz) != cell) || !may_stop(i, own, j)) { continue; }
+                    let when = first_hit(i, path, j, share);
+                    if (when < share) { share = when; hit = j; }
                 }
             }
             last = home;
         }
     }
-    atomicMin(&shares[body], bitcast<u32>(share));
+    if (hit != NONE) {
+        let carrier = select(0xffffu, shapes[hit].body, has(hit, KINEMATIC));
+        // Joined bodies stop together, or their joints would open.
+        atomicMin(&shares[own], (u32(share * 65535.0) << 16u) | carrier);
+    }
 }
 
-// Joined bodies stop together, or their joints would open. The bits of
-// positive numbers are in the same order as the numbers.
+// The solver keeps the parts of an assembly apart well enough. If they stopped
+// each other, a chain could hardly swing.
+fn may_stop(i: u32, own: u32, j: u32) -> bool {
+    return !has(j, SENSOR) && may_touch(i, j) && assembly(owner(j)) != own && !are_joined(shapes[i].body, owner(j));
+}
+
+// The spin that goes with another rotation, like in body.rs. A thin rod that
+// whirls about its length must not whirl across it then: that takes a thousand
+// times the energy.
+fn spin_after(i: u32, turn: vec4<f32>) -> vec3<f32> {
+    let spin = motions[i].spin.xyz;
+    let now = rotate(back(times(motions[i].turn, bodies[i].axes)), spin);
+    let then = rotate(back(times(turn, bodies[i].axes)), spin);
+    let energy = dot(now * now, bodies[i].moments);
+    if (abs(dot(then * then, bodies[i].moments) - energy) <= 0.01 * energy) { return spin; }
+    return rotate(normalize(times(turn, bodies[i].axes)), now);
+}
+
+// Put those that hit something back to where they did. They keep their speed
+// for the next step.
 @compute @workgroup_size(64)
-fn stop_joined(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= world.joints || joints[id.x].broken != 0u) { return; }
-    let a = joints[id.x].a;
-    let b = joints[id.x].b;
-    if (!has(a, DYNAMIC) || !has(b, DYNAMIC)) { return; }
-    atomicMin(&shares[a], atomicLoad(&shares[b]));
-    atomicMin(&shares[b], atomicLoad(&shares[a]));
+fn halt(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= world.bodies || !is_body(i) || !has(i, DYNAMIC)) { return; }
+    let stop = halt_of(i);
+    if (!stop.stops) { return; }
+    var shift = stop.share * motions[i].shift.xyz;
+    var turn = turn_by(stop.share * turned(i));
+    if (stop.carrier != 0xffffu) {
+        // What hit it moves on, and takes it along.
+        let c = stop.carrier;
+        let rest = 1.0 - stop.share;
+        let way = motions[c].shift.xyz;
+        let further = turn_by(rest * turned(c));
+        let off = states[i].center + shift - states[c].center - stop.share * way;
+        shift += rest * way + rotate(further, off) - off;
+        turn = normalize(times(further, turn));
+    }
+    motions[i].spin = vec4<f32>(spin_after(i, turn), 0.0);
+    motions[i].shift = vec4<f32>(shift, 0.0);
+    motions[i].turn = turn;
+    atomicAdd(&status.stopped, 1u);
 }
 
 fn is_number(v: vec4<f32>) -> bool { return all(abs(v) <= vec4<f32>(3.0e38)); }
@@ -964,15 +1095,9 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicAdd(&status.broken, 1u);
         return;
     }
-    let share = bitcast<f32>(atomicLoad(&shares[i]));
     var state = states[i];
-    var turn = motion.turn;
-    if (share < 1.0) {
-        turn = turn_by(share * turned(i));
-        atomicAdd(&status.stopped, 1u);
-    }
-    state.center += share * motion.shift.xyz;
-    state.rotation = normalize(times(turn, state.rotation));
+    state.center += motion.shift.xyz;
+    state.rotation = normalize(times(motion.turn, state.rotation));
     state.velocity = vec4<f32>(motion.velocity.xyz, state.velocity.w);
     state.spin = vec4<f32>(motion.spin.xyz, f32(atomicLoad(&company[2u * i])));
     if (moves(state)) {
@@ -989,30 +1114,48 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
 fn list_touches(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pair_count()) { return; }
     let pair = pairs[id.x];
-    var touching = Touch(body_in(pair.a), body_in(pair.b), 0.0, 1u, vec3<f32>(0.0), vec3<f32>(0.0));
+    var touching = Touch(body_in(pair.a), body_in(pair.b), 0.0, 1u, vec3<f32>(0.0), shape_in(pair.a), vec3<f32>(0.0), shape_in(pair.b));
     if (pair.row == NONE) {
         if (pair.color != SENSED) { return; }
     } else {
         if (!has(shape_in(pair.a), EVENTS) && !has(shape_in(pair.b), EVENTS)) { return; }
+        // What the CPU moves on its own, it sees touch.
+        let moved = shapes[body_in(pair.a)].flags | shapes[body_in(pair.b)].flags;
+        let moves_a = (shapes[body_in(pair.a)].flags & (DYNAMIC | GHOST)) == DYNAMIC;
+        let moves_b = (shapes[body_in(pair.b)].flags & (DYNAMIC | GHOST)) == DYNAMIC;
+        if ((moved & GHOST) != 0u && !moves_a && !moves_b) { return; }
         let row = rows[pair.row];
         var least = 1.0e30;
         var middle = vec3<f32>(0.0);
         var pushed = vec3<f32>(0.0);
+        // Both sides of the gap that was between the bodies.
+        var middle_b = vec3<f32>(0.0);
+        var pushed_b = vec3<f32>(0.0);
         for (var at = 0u; at < row.count; at += 1u) {
             let point = row.points[at];
             least = min(least, point.gap);
             touching.impulse += point.total;
             pushed += point.total * point.arm_a;
             middle += point.arm_a / f32(row.count);
+            pushed_b += point.total * point.arm_b;
+            middle_b += point.arm_b / f32(row.count);
         }
         if (least > SLOP && touching.impulse <= 0.0) { return; }
-        if (touching.impulse > 0.0) { middle = pushed / touching.impulse; }
-        touching.point = states[touching.a].center + middle;
+        if (touching.impulse > 0.0) {
+            middle = pushed / touching.impulse;
+            middle_b = pushed_b / touching.impulse;
+        }
+        touching.point = 0.5 * (after(touching.a, middle) + after(touching.b, middle_b));
         touching.normal = row.normal;
         touching.sensed = 0u;
     }
     let at = atomicAdd(&touches.count, 1u);
     if (at < world.touch_capacity) { touches.list[at] = touching; }
+}
+
+// Where a point of a body is once the step is over.
+fn after(body: u32, arm: vec3<f32>) -> vec3<f32> {
+    return states[body].center + motions[body].shift.xyz + rotate(motions[body].turn, arm);
 }
 
 // Goes on until the CPU took the joint away, so that no report is lost.
@@ -1021,5 +1164,5 @@ fn report_joints(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= world.joints || joints[id.x].broken != 2u) { return; }
     let at = atomicAdd(&touches.count, 1u);
     let load = vec3<f32>(joints[id.x].force, joints[id.x].torque, 0.0);
-    if (at < world.touch_capacity) { touches.list[at] = Touch(id.x, 0u, 0.0, 2u, load, vec3<f32>(0.0)); }
+    if (at < world.touch_capacity) { touches.list[at] = Touch(id.x, 0u, 0.0, 2u, load, 0u, vec3<f32>(0.0), 0u); }
 }

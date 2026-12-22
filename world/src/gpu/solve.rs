@@ -1,5 +1,6 @@
 //! The solver of `solver.rs` in a compute shader.
 
+use super::matter::Work;
 use crate::solver::{Motion, StepSettings};
 use bytemuck::{Pod, Zeroable};
 #[cfg(test)]
@@ -153,7 +154,7 @@ pub(crate) struct Numbers {
     pub layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
     /// Bytes from one to the next.
-    stride: u32,
+    pub stride: u32,
 }
 
 impl Numbers {
@@ -167,19 +168,32 @@ impl Numbers {
             numbers[number * stride as usize / 4] = number as u32;
         }
         let numbers = upload(device, bytemuck::cast_slice(&numbers), Usage::UNIFORM);
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = Self::bind(device, &layout, &numbers);
+        Self { layout, group, stride }
+    }
+
+    fn bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        numbers: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Fidgets numbers"),
-            layout: &layout,
+            layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &numbers,
+                    buffer: numbers,
                     offset: 0,
                     size: wgpu::BufferSize::new(16),
                 }),
             }],
-        });
-        Self { layout, group, stride }
+        })
+    }
+
+    /// Other numbers for the same stages, `stride` bytes apart.
+    pub fn like(&self, device: &wgpu::Device, numbers: &wgpu::Buffer) -> wgpu::BindGroup {
+        Self::bind(device, &self.layout, numbers)
     }
 
     pub fn set(&self, pass: &mut wgpu::ComputePass<'_>, number: usize) {
@@ -319,6 +333,7 @@ impl Solve {
         [bodies, substeps, wide]: [u32; 3],
         (sizes, offset): (&wgpu::Buffer, u64),
         joint_colors: &[u32],
+        matter: Option<&Work<'_>>,
     ) {
         let wide = wide.min(Numbers::COUNT as u32 - 1);
         pass.set_bind_group(0, main, &[]);
@@ -356,15 +371,29 @@ impl Solve {
                 pass.dispatch_workgroups(1, 1, 1);
             }
         };
-        for _ in 0..substeps {
+        // Matter has bindings of its own.
+        type Do<'a> = &'a dyn Fn(&mut wgpu::ComputePass<'_>, &Work<'_>);
+        let with_matter = |pass: &mut wgpu::ComputePass<'_>, work: Do<'_>| {
+            if let Some(matter) = matter {
+                work(pass, matter);
+                pass.set_bind_group(0, main, &[]);
+            }
+        };
+        for substep in 0..substeps {
             each_body(pass, &self.accelerate);
             each_joint(pass, &self.warm_joints);
             each_color(pass, &self.warm_start);
+            with_matter(pass, &|pass, matter| matter.begin(pass, substep.min(1)));
             each_joint(pass, &self.push_joints);
             each_color(pass, &self.push_apart);
+            with_matter(pass, &|pass, matter| {
+                matter.solve(pass, true);
+                matter.advance(pass);
+            });
             each_body(pass, &self.advance);
             each_joint(pass, &self.relax_joints);
             each_color(pass, &self.relax);
+            with_matter(pass, &|pass, matter| matter.solve(pass, false));
         }
         each_joint(pass, &self.finish_joints);
         each_color(pass, &self.bounce);
@@ -376,6 +405,7 @@ mod tests {
     use super::*;
     use crate::contact::EDGE;
     use crate::gpu::joint::JOINT;
+    use crate::solver::KEPT_TURN;
     use crate::{Body, Collider, Settings, Shape, Vec3, World};
 
     fn read<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer) -> Vec<T> {
@@ -481,15 +511,17 @@ mod tests {
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 let counts = [bodies.len() as u32, settings.substeps, wide];
-                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0), &[]);
+                solve.run(&mut pass, &numbers, &main, counts, (&size_buffer, 0), &[], None);
             }
             queue.submit([encoder.finish()]);
             let found: Vec<GpuMotion> = read(&device, &queue, &motion_buffer);
             // Contacts push in another way as soon as their gap is zero. Where
             // it is a millionth of a meter, rounding decides. So the CPU also
-            // solves the step with that edge moved a little to either side,
-            // and each body has to do what it does in one of the three.
+            // solves the step with that edge moved a little to either side.
+            // The GPU may differ from it by as much as these from each other.
             let mut others: Vec<Vec<GpuMotion>> = Vec::new();
+            // The CPU also keeps an inertia until a body turned a little.
+            let kept = KEPT_TURN.replace(0.0);
             for edge in [3.0e-6, -3.0e-6] {
                 let before = {
                     let solver = world.solver();
@@ -502,6 +534,7 @@ mod tests {
                 (world.solver().motions, world.solver().blocks) = before;
             }
             let wanted = world.solve_ready(&settings);
+            KEPT_TURN.set(kept);
             let mut worst = [0.0f32; 4];
             let mut total = 0.0;
             let mut undecided = 0;
@@ -522,10 +555,12 @@ mod tests {
                 };
                 let mut own = off(&wanted);
                 if own[2] >= 1.0e-4 {
-                    let nearest = others.iter().map(|other| off(&other[at]));
-                    let nearest = nearest.min_by(|a, b| a[2].total_cmp(&b[2])).unwrap();
-                    if nearest[2] < own[2] {
-                        own = nearest;
+                    let spread = others.iter().map(|other| {
+                        let apart = |k: usize| (other[at].shift[k] - wanted.shift[k]).abs();
+                        (0..3).map(apart).fold(0.0, f32::max)
+                    });
+                    if own[2] <= spread.fold(0.0, f32::max) {
+                        own = [0.0; 4];
                         undecided += 1;
                     }
                 }
@@ -533,11 +568,10 @@ mod tests {
                     *worst = worst.max(own);
                 }
             }
-            assert!(undecided <= 3, "step {step}: {undecided} bodies differ");
-            // The CPU keeps an inertia until a body turned a little.
+            assert!(undecided <= 6, "step {step}: {undecided} bodies differ");
             let [velocity, spin, shift, turn] = worst;
-            assert!(shift < 1.0e-4 && turn < 3.0e-3, "step {step}: {worst:?}");
-            assert!(velocity < 0.15 && spin < 0.8, "step {step}: {worst:?}");
+            assert!(shift < 6.0e-5 && turn < 2.0e-3, "step {step}: {worst:?}");
+            assert!(velocity < 0.03 && spin < 0.2, "step {step}: {worst:?}");
             let mean = total / (found.len() - 1) as f32;
             assert!(mean < 2.0e-3, "step {step}: velocities differ by {mean} on average");
         }

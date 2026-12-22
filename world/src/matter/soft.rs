@@ -259,7 +259,7 @@ const SOFTEST: f32 = 0.4;
 const ELEMENTS: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
-enum Element {
+pub(crate) enum Element {
     /// `push` is the last correction per inverse mass, and `stress` the same per
     /// slope, in the frame of the element.
     Spring { nodes: [u32; 2], length: f32, compliance: f32, push: f32, along: Vec3 },
@@ -274,7 +274,45 @@ enum Element {
 }
 
 impl Element {
-    fn nodes(&self) -> &[u32] {
+    /// The elements of a soft body whose nodes start at `first`, with the
+    /// damping of each.
+    pub(crate) fn all(soft: &Soft, masses: &[f32], first: u32) -> Vec<(Self, f32)> {
+        let mut list = Vec::with_capacity(soft.springs.len() + soft.tetrahedra.len());
+        let place = |node: u32| soft.nodes[node as usize];
+        for spring in &soft.springs {
+            let [a, b] = spring.nodes;
+            let element = Element::Spring {
+                nodes: [a + first, b + first],
+                length: place(a).distance(place(b)),
+                compliance: spring.stiffness.recip(),
+                push: 0.0,
+                along: Vec3::ZERO,
+            };
+            list.push((element, soft.damping));
+        }
+        let shear = soft.young / (2.0 * (1.0 + soft.poisson));
+        let lame = soft.young * soft.poisson / ((1.0 + soft.poisson) * (1.0 - 2.0 * soft.poisson));
+        for &nodes in &soft.tetrahedra {
+            let corners = nodes.map(place);
+            let volume = volume(corners);
+            let rest = rest_of(&corners);
+            // Along these axes, each strain answers to its own stress only.
+            let weights = nodes.map(|node| masses[node as usize].recip());
+            let (give, axes) = axes_of(&response(&weights, &slopes(&rest)));
+            let element = Element::Solid {
+                nodes: nodes.map(|node| node + first),
+                rest: rest * axes,
+                give,
+                compliances: [(2.0 * shear * volume).recip(), (lame * volume).recip()],
+                turn: Quat::from_mat3(&axes),
+                stress: Mat3::ZERO,
+            };
+            list.push((element, soft.damping));
+        }
+        list
+    }
+
+    pub(crate) fn nodes(&self) -> &[u32] {
         match self {
             Self::Spring { nodes, .. } => nodes,
             Self::Solid { nodes, .. } => nodes,
@@ -305,37 +343,7 @@ pub(super) struct Elements {
 
 impl Elements {
     pub fn add(&mut self, soft: &Soft, masses: &[f32], first: u32) {
-        let place = |node: u32| soft.nodes[node as usize];
-        for spring in &soft.springs {
-            let [a, b] = spring.nodes;
-            let element = Element::Spring {
-                nodes: [a + first, b + first],
-                length: place(a).distance(place(b)),
-                compliance: spring.stiffness.recip(),
-                push: 0.0,
-                along: Vec3::ZERO,
-            };
-            self.list.push((element, soft.damping));
-        }
-        let shear = soft.young / (2.0 * (1.0 + soft.poisson));
-        let lame = soft.young * soft.poisson / ((1.0 + soft.poisson) * (1.0 - 2.0 * soft.poisson));
-        for &nodes in &soft.tetrahedra {
-            let corners = nodes.map(place);
-            let volume = volume(corners);
-            let rest = rest_of(&corners);
-            // Along these axes, each strain answers to its own stress only.
-            let weights = nodes.map(|node| masses[node as usize].recip());
-            let (give, axes) = axes_of(&response(&weights, &slopes(&rest)));
-            let element = Element::Solid {
-                nodes: nodes.map(|node| node + first),
-                rest: rest * axes,
-                give,
-                compliances: [(2.0 * shear * volume).recip(), (lame * volume).recip()],
-                turn: Quat::from_mat3(&axes),
-                stress: Mat3::ZERO,
-            };
-            self.list.push((element, soft.damping));
-        }
+        self.list.extend(Element::all(soft, masses, first));
         self.sort();
     }
 

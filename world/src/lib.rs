@@ -19,6 +19,10 @@
 //! assert!((world.body(ball).unwrap().pose().translation.y - 0.5).abs() < 0.01);
 //! # Ok::<(), fidgets::Error>(())
 //! ```
+//!
+//! With the feature `gpu`, a GPU can compute all of a world or a part of it,
+//! while the rest stays on the CPU. `World::use_gpu` switches that on, and the
+//! README lists what is different there.
 
 mod body;
 mod character;
@@ -33,11 +37,13 @@ mod seams;
 mod shape;
 mod slots;
 mod solver;
+#[cfg(feature = "gpu")]
+mod split;
 mod sweep;
 mod threads;
 mod world;
 
-pub use body::{Body, BodyHandle, BodyKind, Collider, ColliderHandle, Filter, JointHandle};
+pub use body::{Body, BodyHandle, BodyKind, Collider, ColliderHandle, Filter, Home, JointHandle};
 pub use character::{Character, CharacterSettings, Ground};
 pub use joint::{Joint, JointKind, Motor, Spring};
 pub use matter::{Grains, MatterHandle, Points, Slime, Soft, SoftSpring, fill_box};
@@ -47,6 +53,8 @@ pub use parry3d::{
 };
 pub use query::{PointHit, QueryFilter, RayHit, ShapeHit};
 pub use shape::Shape;
+#[cfg(feature = "gpu")]
+pub use split::{GpuInfo, GpuOptions, Processor};
 pub use world::{BodyRef, ContactPoint, ContactReport, Event, Settings, Sleep, Timings, World};
 
 /// A position and a rotation.

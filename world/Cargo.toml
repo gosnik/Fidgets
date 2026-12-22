@@ -3,7 +3,7 @@ name = "fidgets"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Rigid-body physics for games, on many CPU threads"
+description = "Physics for games: rigid bodies, joints, sand, slime and soft bodies on CPU and GPU"
 
 [workspace]
 
@@ -23,6 +23,11 @@ thiserror = "2"
 wgpu = { version = "30.0.2", optional = true }
 wide = "1.7"
 
+# A browser without shared memory has one thread, so that nothing can go wrong
+# where these types are shared. Bevy does the same.
+[target.'cfg(target_family = "wasm")'.dependencies]
+wgpu = { version = "30.0.2", optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+
 [dev-dependencies]
 pollster = "0.4"
 wgpu = "30.0.2"
@@ -36,4 +41,8 @@ required-features = ["gpu"]
 
 [[example]]
 name = "gpu_pile"
+required-features = ["gpu"]
+
+[[example]]
+name = "split"
 required-features = ["gpu"]

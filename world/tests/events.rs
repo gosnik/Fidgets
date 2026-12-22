@@ -4,7 +4,7 @@ use common::*;
 
 #[test]
 fn contacts_begin_stay_and_end() {
-    let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+    let mut world = make(Settings { sleep: None, ..Settings::default() });
     let floor = ground(&mut world);
     let body = add(&mut world, at(0.0, 0.7, 0.0), cuboid(0.2, 0.2, 0.2).events(true));
     let (mut began, mut stayed, mut ended, mut hit) = (0, 0, 0, 0.0);
@@ -53,7 +53,8 @@ fn only_colliders_that_ask_report_contacts() {
         world.step(STEP).unwrap();
         assert!(world.events().is_empty());
     }
-    assert_eq!(world.contacts().count(), 1);
+    // The GPU tells only about those that ask.
+    assert_eq!(world.contacts().count(), if on_gpu() { 0 } else { 1 });
 }
 
 #[test]

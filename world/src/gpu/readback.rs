@@ -14,6 +14,8 @@ struct Slot {
     buffer: wgpu::Buffer,
     /// The step that the copy is from, while it is on its way.
     step: Option<u64>,
+    /// How much of the buffer is in use.
+    size: u64,
     state: Arc<AtomicU8>,
 }
 
@@ -38,6 +40,37 @@ impl Readback {
         size: u64,
         step: u64,
     ) {
+        self.copy_from(device, encoder, (from, 0), size, step);
+    }
+
+    /// Copy a part of a buffer that starts at some byte.
+    pub fn copy_from(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        from: (&wgpu::Buffer, u64),
+        size: u64,
+        step: u64,
+    ) {
+        self.copy_all(device, encoder, &[(from.0, from.1, size)], step);
+    }
+
+    /// Whether any copy is on its way.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn waits(&self) -> bool {
+        self.slots.iter().any(|slot| slot.step.is_some())
+    }
+
+    /// Copy parts of several buffers, each with its start and size, one after
+    /// the other. False if it was skipped.
+    pub fn copy_all(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        parts: &[(&wgpu::Buffer, u64, u64)],
+        step: u64,
+    ) -> bool {
+        let size = parts.iter().map(|part| part.2).sum::<u64>().max(16);
         let free = self
             .slots
             .iter()
@@ -49,22 +82,28 @@ impl Readback {
                     self.slots.push(Slot {
                         buffer: device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("Fidgets readback"),
-                            size,
+                            // Room to grow, or each step would need another.
+                            size: size.next_multiple_of(4096),
                             usage: Usage::MAP_READ | Usage::COPY_DST,
                             mapped_at_creation: false,
                         }),
                         step: None,
+                        size,
                         state: Default::default(),
                     });
                     self.slots.len() - 1
                 })
             });
-        if let Some(at) = free {
-            let slot = &mut self.slots[at];
-            slot.step = Some(step);
-            encoder.copy_buffer_to_buffer(from, 0, &slot.buffer, 0, size);
-            self.copied = Some(at);
+        let Some(at) = free else { return false };
+        let slot = &mut self.slots[at];
+        (slot.step, slot.size) = (Some(step), size);
+        let mut end = 0;
+        for &(from, start, size) in parts.iter().filter(|part| part.2 > 0) {
+            encoder.copy_buffer_to_buffer(from, start, &slot.buffer, end, size);
+            end += size;
         }
+        self.copied = Some(at);
+        true
     }
 
     /// Ask for the copy, once the commands that make it were submitted.
@@ -91,7 +130,7 @@ impl Readback {
             let step = slot.step.take().unwrap_or(0);
             if slot.state.swap(WAITING, Ordering::AcqRel) == READY {
                 if let Ok(bytes) = slot.buffer.slice(..).get_mapped_range() {
-                    take(step, &bytes);
+                    take(step, &bytes[..slot.size as usize]);
                 }
                 slot.buffer.unmap();
             }

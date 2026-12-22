@@ -15,14 +15,20 @@ mod soft;
 mod touch;
 
 pub use slime::Slime;
+#[cfg(feature = "gpu")]
+pub(crate) use soft::Element;
 pub use soft::{Soft, SoftSpring};
 
+#[cfg(feature = "gpu")]
+use crate::gpu::{GpuBody, GpuWorld, News};
 use crate::{
     BodyHandle, Error, Filter, Vec3, World,
     solver::{Motion, Resist, SimBody, StepSettings},
     threads::{Pool, Shared},
     world::Sleep,
 };
+#[cfg(feature = "gpu")]
+use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use slime::Grid;
 use soft::Elements;
 use touch::{BodyTouch, Near, Pair};
@@ -84,9 +90,61 @@ struct Piece {
     asleep: bool,
     /// Bodies that fell asleep with it.
     resting: Vec<u32>,
+    #[cfg(feature = "gpu")]
+    source: Source,
+    #[cfg(feature = "gpu")]
+    watched: bool,
+    /// The points while the GPU computes them. The piece has none itself then.
+    #[cfg(feature = "gpu")]
+    away: Option<Box<Away>>,
+}
+
+/// What a piece was made from, to make it again elsewhere.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Debug)]
+enum Source {
+    Grains(Grains),
+    Soft(Box<Soft>),
+    Slime(Slime),
+}
+
+/// A piece that lives on the GPU.
+#[cfg(feature = "gpu")]
+#[derive(Debug)]
+struct Away {
+    handle: MatterHandle,
+    range: std::ops::Range<u32>,
+    masses: Vec<f32>,
+    /// From some steps ago.
+    positions: Vec<Vec3>,
+    velocities: Vec<Vec3>,
+    asleep: bool,
+    /// News of steps before this one are out of date.
+    since: u64,
+    watched: bool,
+    /// Changes for the GPU.
+    orders: Vec<Order>,
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    Pin(u32, Option<BodyHandle>, Vec3),
+    Unpin(u32),
+    /// Take the points as they are here.
+    Place,
 }
 
 impl Piece {
+    /// How many points it has, wherever they are.
+    fn points(&self) -> usize {
+        #[cfg(feature = "gpu")]
+        if let Some(away) = &self.away {
+            return away.positions.len();
+        }
+        self.count
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         self.first..self.first + self.count
     }
@@ -171,6 +229,9 @@ pub(crate) struct Matter {
     /// Bodies at rest that must wake along with their matter.
     pub woken: Vec<u32>,
     places: Vec<touch::Place>,
+    /// Pieces that the GPU can forget.
+    #[cfg(feature = "gpu")]
+    gone: Vec<MatterHandle>,
 }
 
 impl Matter {
@@ -190,22 +251,10 @@ impl Matter {
         kind: Kind,
         places: &[Vec3],
         masses: impl Iterator<Item = f32>,
-        velocity: Vec3,
+        #[cfg(feature = "gpu")] source: Source,
     ) -> Result<MatterHandle, Error> {
-        if places.is_empty() || !places.iter().all(|place| place.is_finite()) {
-            return Err(Error::InvalidInput("matter needs points at finite places"));
-        }
-        let valid = |value: f32| value.is_finite() && value > 0.0;
-        if !valid(kind.radius) || !(kind.friction.is_finite() && kind.friction >= 0.0) {
-            return Err(Error::InvalidInput("invalid radius or friction of matter"));
-        }
-        if !velocity.is_finite() {
-            return Err(Error::InvalidInput("invalid velocity"));
-        }
         let masses: Vec<f32> = masses.collect();
-        if !masses.iter().all(|&mass| valid(mass) && valid(mass.recip())) {
-            return Err(Error::InvalidInput("points need a positive mass"));
-        }
+        check(&kind, places, &masses)?;
         let (first, count) = (self.positions.len(), places.len());
         let gone = self.pieces.iter().position(|piece| piece.kind.is_none());
         let slot = gone.unwrap_or(self.pieces.len());
@@ -218,6 +267,12 @@ impl Matter {
             idle: 0.0,
             asleep: false,
             resting: Vec::new(),
+            #[cfg(feature = "gpu")]
+            source,
+            #[cfg(feature = "gpu")]
+            watched: true,
+            #[cfg(feature = "gpu")]
+            away: None,
         };
         if gone.is_some() {
             self.pieces[slot] = piece;
@@ -225,7 +280,7 @@ impl Matter {
             self.pieces.push(piece);
         }
         self.positions.extend(places);
-        self.velocities.resize(first + count, velocity);
+        self.velocities.resize(first + count, Vec3::ZERO);
         self.inverse_masses.extend(masses.iter().map(|mass| mass.recip()));
         self.owners.resize(first + count, slot as u32);
         self.pair_starts.clear();
@@ -236,6 +291,19 @@ impl Matter {
     fn remove(&mut self, handle: MatterHandle) -> Result<(), Error> {
         let range = self.piece(handle)?.range();
         let slot = handle.slot as usize;
+        #[cfg(feature = "gpu")]
+        if let Some(away) = self.pieces[slot].away.take() {
+            self.gone.push(away.handle);
+        }
+        self.take_points(range);
+        let piece = &mut self.pieces[slot];
+        (piece.kind, piece.count) = (None, 0);
+        piece.generation = piece.generation.wrapping_add(1);
+        self.pins.retain(|pin| pin.piece != handle.slot);
+        Ok(())
+    }
+
+    fn take_points(&mut self, range: std::ops::Range<usize>) {
         self.positions.drain(range.clone());
         self.velocities.drain(range.clone());
         self.inverse_masses.drain(range.clone());
@@ -248,10 +316,6 @@ impl Matter {
             // What lay on it falls.
             self.wake(at as u32);
         }
-        let piece = &mut self.pieces[slot];
-        (piece.kind, piece.count) = (None, 0);
-        piece.generation = piece.generation.wrapping_add(1);
-        self.pins.retain(|pin| pin.piece != handle.slot);
         self.elements.remove(range.clone());
         self.grid.remove(range);
         self.offs.clear();
@@ -259,11 +323,14 @@ impl Matter {
         self.loads.clear();
         self.pair_starts.clear();
         self.touch_starts.clear();
-        Ok(())
     }
 
     fn wake(&mut self, slot: u32) {
         let piece = &mut self.pieces[slot as usize];
+        #[cfg(feature = "gpu")]
+        if piece.away.is_some() {
+            return;
+        }
         (piece.asleep, piece.idle) = (false, 0.0);
         self.woken.append(&mut piece.resting);
     }
@@ -439,6 +506,50 @@ impl Matter {
     }
 }
 
+/// Whether matter can be made of these points.
+pub(crate) fn check(kind: &Kind, places: &[Vec3], masses: &[f32]) -> Result<(), Error> {
+    if places.is_empty() || !places.iter().all(|place| place.is_finite()) {
+        return Err(Error::InvalidInput("matter needs points at finite places"));
+    }
+    let valid = |value: f32| value.is_finite() && value > 0.0;
+    if !valid(kind.radius) || !(kind.friction.is_finite() && kind.friction >= 0.0) {
+        return Err(Error::InvalidInput("invalid radius or friction of matter"));
+    }
+    if !masses.iter().all(|&mass| valid(mass) && valid(mass.recip())) {
+        return Err(Error::InvalidInput("points need a positive mass"));
+    }
+    Ok(())
+}
+
+impl Grains {
+    pub(crate) fn kind(&self) -> Kind {
+        let Self { radius, friction, filter, .. } = *self;
+        Kind { radius, friction, filter, selfish: true }
+    }
+
+    pub(crate) fn mass(&self) -> f32 {
+        self.density * ball_volume(self.radius)
+    }
+}
+
+impl Soft {
+    pub(crate) fn kind(&self) -> Kind {
+        let Self { radius, friction, filter, .. } = *self;
+        Kind { radius, friction, filter, selfish: false }
+    }
+}
+
+impl Slime {
+    pub(crate) fn kind(&self) -> Kind {
+        let Self { spacing, friction, filter, .. } = *self;
+        Kind { radius: 0.5 * spacing, friction, filter, selfish: false }
+    }
+
+    pub(crate) fn mass(&self) -> f32 {
+        self.density * self.spacing.powi(3)
+    }
+}
+
 /// Places for points that fill a box, `spacing` apart.
 pub fn fill_box(low: Vec3, high: Vec3, spacing: f32) -> Vec<Vec3> {
     let size = high - low;
@@ -461,26 +572,26 @@ pub fn fill_box(low: Vec3, high: Vec3, spacing: f32) -> Vec<Vec3> {
 
 impl World {
     pub fn add_grains(&mut self, grains: Grains, places: &[Vec3]) -> Result<MatterHandle, Error> {
-        let kind = Kind {
-            radius: grains.radius,
-            friction: grains.friction,
-            filter: grains.filter,
-            selfish: true,
-        };
-        let mass = grains.density * ball_volume(grains.radius);
-        self.matter.add(kind, places, places.iter().map(|_| mass), Vec3::ZERO)
+        let masses = places.iter().map(|_| grains.mass());
+        self.matter.add(
+            grains.kind(),
+            places,
+            masses,
+            #[cfg(feature = "gpu")]
+            Source::Grains(grains),
+        )
     }
 
     pub fn add_soft(&mut self, soft: &Soft) -> Result<MatterHandle, Error> {
         let masses = soft.masses()?;
-        let kind = Kind {
-            radius: soft.radius,
-            friction: soft.friction,
-            filter: soft.filter,
-            selfish: false,
-        };
         let first = self.matter.positions.len() as u32;
-        let handle = self.matter.add(kind, &soft.nodes, masses.iter().copied(), Vec3::ZERO)?;
+        let handle = self.matter.add(
+            soft.kind(),
+            &soft.nodes,
+            masses.iter().copied(),
+            #[cfg(feature = "gpu")]
+            Source::Soft(Box::new(soft.clone())),
+        )?;
         self.matter.elements.add(soft, &masses, first);
         Ok(handle)
     }
@@ -489,25 +600,37 @@ impl World {
     /// apart, as [`fill_box`] makes them.
     pub fn add_slime(&mut self, slime: Slime, places: &[Vec3]) -> Result<MatterHandle, Error> {
         slime.validate()?;
-        let kind = Kind {
-            radius: 0.5 * slime.spacing,
-            friction: slime.friction,
-            filter: slime.filter,
-            selfish: false,
-        };
-        let mass = slime.density * slime.spacing.powi(3);
+        let masses = places.iter().map(|_| slime.mass());
         let first = self.matter.positions.len();
-        let handle = self.matter.add(kind, places, places.iter().map(|_| mass), Vec3::ZERO)?;
+        let handle = self.matter.add(
+            slime.kind(),
+            places,
+            masses,
+            #[cfg(feature = "gpu")]
+            Source::Slime(slime),
+        )?;
         self.matter.grid.add(slime, first..first + places.len());
         Ok(handle)
     }
 
     pub fn remove_matter(&mut self, matter: MatterHandle) -> Result<(), Error> {
+        self.matter.piece(matter)?;
+        #[cfg(feature = "gpu")]
+        self.wake_around(matter);
         self.matter.remove(matter)
     }
 
     pub fn points(&self, matter: MatterHandle) -> Option<Points<'_>> {
         let piece = self.matter.piece(matter).ok()?;
+        #[cfg(feature = "gpu")]
+        if let Some(away) = &piece.away {
+            return Some(Points {
+                positions: &away.positions,
+                velocities: &away.velocities,
+                radius: piece.kind?.radius,
+                sleeping: away.asleep,
+            });
+        }
         Some(Points {
             positions: &self.matter.positions[piece.range()],
             velocities: &self.matter.velocities[piece.range()],
@@ -524,6 +647,14 @@ impl World {
         mut change: impl FnMut(usize, &mut Vec3, &mut Vec3),
     ) -> Result<(), Error> {
         let range = self.matter.piece(matter)?.range();
+        #[cfg(feature = "gpu")]
+        if let Some(away) = &mut self.matter.pieces[matter.slot as usize].away {
+            let places = away.positions.iter_mut().zip(&mut away.velocities);
+            places.enumerate().for_each(|(at, (place, velocity))| change(at, place, velocity));
+            away.orders.push(Order::Place);
+            away.since = u64::MAX;
+            return Ok(());
+        }
         self.matter.wake(matter.slot);
         let state = &mut self.matter;
         let places = state.positions[range.clone()].iter_mut();
@@ -545,7 +676,7 @@ impl World {
         body: Option<BodyHandle>,
         anchor: Vec3,
     ) -> Result<(), Error> {
-        let count = self.matter.piece(matter)?.count;
+        let count = self.matter.piece(matter)?.points();
         if point >= count || !anchor.is_finite() {
             return Err(Error::InvalidInput("no such point, or an invalid anchor"));
         }
@@ -561,6 +692,10 @@ impl World {
             anchor,
             push: Vec3::ZERO,
         });
+        #[cfg(feature = "gpu")]
+        if let Some(away) = &mut self.matter.pieces[matter.slot as usize].away {
+            away.orders.push(Order::Pin(point as u32, body, anchor));
+        }
         Ok(())
     }
 
@@ -568,15 +703,213 @@ impl World {
     pub fn unpin_point(&mut self, matter: MatterHandle, point: usize) -> Result<(), Error> {
         self.matter.piece(matter)?;
         self.matter.wake(matter.slot);
+        #[cfg(feature = "gpu")]
+        self.wake_around(matter);
         self.matter.pins.retain(|pin| (pin.piece, pin.point as usize) != (matter.slot, point));
+        #[cfg(feature = "gpu")]
+        if let Some(away) = &mut self.matter.pieces[matter.slot as usize].away {
+            away.orders.push(Order::Unpin(point as u32));
+        }
         Ok(())
     }
 
     /// The impulse of all matter on a body in the last step, in N·s, and its
-    /// moment about the center of mass.
+    /// moment about the center of mass. With matter on the GPU it is some steps
+    /// old, and unknown in worlds of more than 4,096 bodies.
     pub fn matter_load(&self, body: BodyHandle) -> Option<(Vec3, Vec3)> {
         self.body(body)?;
+        #[cfg(feature = "gpu")]
+        if self.matter.away_count() > 0 {
+            return self.split.as_ref()?.load(body.slot);
+        }
         Some(self.matter.loads.get(body.slot as usize).copied().unwrap_or_default())
+    }
+}
+
+/// Matter on the GPU.
+#[cfg(feature = "gpu")]
+impl Matter {
+    pub fn point_count(&self) -> usize {
+        self.pieces.iter().map(Piece::points).sum()
+    }
+
+    pub fn away_count(&self) -> usize {
+        self.pieces.iter().filter(|piece| piece.away.is_some()).count()
+    }
+
+    /// Whether anyone wants to know where the points are.
+    pub fn is_watched(&self) -> bool {
+        self.pieces.iter().any(|piece| piece.away.as_ref().is_some_and(|away| away.watched))
+    }
+
+    /// Hand new pieces to the GPU, and what changed about the others.
+    pub fn send_away(
+        &mut self,
+        gpu: &mut GpuWorld,
+        bodies: &dyn Fn(u32) -> Option<GpuBody>,
+    ) -> Result<(), Error> {
+        for handle in self.gone.drain(..) {
+            gpu.remove_matter(handle)?;
+        }
+        for at in 0..self.pieces.len() {
+            let piece = &self.pieces[at];
+            if piece.kind.is_none() {
+                continue;
+            }
+            if piece.away.is_none() {
+                self.send_piece(gpu, at)?;
+            }
+            let Some(away) = &mut self.pieces[at].away else { continue };
+            for order in std::mem::take(&mut away.orders) {
+                let next = gpu.steps() + 1;
+                match order {
+                    Order::Pin(point, body, anchor) => {
+                        // The body may be gone since, and the pin with it.
+                        let known = body.map(|body| bodies(body.slot));
+                        if known != Some(None) {
+                            gpu.pin_point(away.handle, point as usize, known.flatten(), anchor)?;
+                        }
+                    }
+                    Order::Unpin(point) => gpu.unpin_point(away.handle, point as usize)?,
+                    Order::Place => {
+                        gpu.set_points(away.handle, &away.positions, &away.velocities)?;
+                        away.since = next;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_piece(&mut self, gpu: &mut GpuWorld, at: usize) -> Result<(), Error> {
+        let piece = &self.pieces[at];
+        let range = piece.range();
+        let positions = self.positions[range.clone()].to_vec();
+        let velocities = self.velocities[range.clone()].to_vec();
+        let masses = self.inverse_masses[range.clone()].iter().map(|mass| mass.recip()).collect();
+        let count = positions.len() as u32;
+        let (slime, elements) = match &piece.source {
+            Source::Grains(_) => (0, 0),
+            Source::Soft(soft) => (0, (soft.tetrahedra.len() + soft.springs.len()) as u32),
+            Source::Slime(_) => (count, 0),
+        };
+        gpu.make_room_for_matter([count, slime, elements, self.pins.len() as u32])?;
+        let handle = match &piece.source {
+            Source::Grains(grains) => gpu.add_grains(*grains, &positions)?,
+            Source::Soft(soft) => gpu.add_soft(soft)?,
+            Source::Slime(slime) => gpu.add_slime(*slime, &positions)?,
+        };
+        let mut orders = Vec::new();
+        let moves = velocities.iter().any(|&velocity| velocity != Vec3::ZERO);
+        let same = !matches!(&piece.source, Source::Soft(soft) if soft.nodes != positions);
+        if moves || !same {
+            orders.push(Order::Place);
+        }
+        for pin in self.pins.iter().filter(|pin| pin.piece as usize == at) {
+            let body = pin.body.map(|(slot, generation)| BodyHandle { slot, generation });
+            orders.push(Order::Pin(pin.point, body, pin.anchor));
+        }
+        let away = Away {
+            handle,
+            range: gpu.point_range(handle)?,
+            masses,
+            positions,
+            velocities,
+            asleep: false,
+            since: gpu.steps() + 1,
+            watched: piece.watched,
+            orders,
+        };
+        self.wake(at as u32);
+        self.take_points(range);
+        let piece = &mut self.pieces[at];
+        (piece.first, piece.count, piece.asleep) = (0, 0, true);
+        piece.away = Some(Box::new(away));
+        Ok(())
+    }
+
+    /// Where the points were some steps ago.
+    pub fn take_news(&mut self, news: &News) {
+        for piece in &mut self.pieces {
+            let Some(away) = &mut piece.away else { continue };
+            let range = away.range.start as usize..away.range.end as usize;
+            let (Some(spots), Some(speeds)) =
+                (news.spots.get(range.clone()), news.speeds.get(range))
+            else {
+                continue;
+            };
+            let asleep = news.sleeping.get(away.handle.slot as usize) == Some(&true);
+            if away.since > news.step || (asleep && away.asleep) {
+                continue;
+            }
+            away.asleep = asleep;
+            away.positions.clear();
+            away.positions.extend(spots.iter().map(|spot| Vec3::from_slice(spot)));
+            away.velocities.clear();
+            away.velocities.extend(speeds.iter().map(|speed| Vec3::from_slice(speed)));
+        }
+    }
+
+    /// Compute all pieces here again, from where they were last known.
+    pub fn bring_home(&mut self) {
+        self.gone.clear();
+        for at in 0..self.pieces.len() {
+            let Some(away) = self.pieces[at].away.take() else { continue };
+            let first = self.positions.len();
+            let count = away.positions.len();
+            self.positions.extend(&away.positions);
+            self.velocities.extend(&away.velocities);
+            self.inverse_masses.extend(away.masses.iter().map(|mass| mass.recip()));
+            self.owners.resize(first + count, at as u32);
+            let piece = &mut self.pieces[at];
+            (piece.first, piece.count, piece.asleep, piece.idle) = (first, count, false, 0.0);
+            match &piece.source {
+                Source::Grains(_) => {}
+                Source::Soft(soft) => self.elements.add(soft, &away.masses, first as u32),
+                Source::Slime(slime) => self.grid.add(*slime, first..first + count),
+            }
+        }
+        self.pair_starts.clear();
+        self.touch_starts.clear();
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl World {
+    /// Wake the bodies that may lie on or hang from a piece on the GPU.
+    fn wake_around(&mut self, matter: MatterHandle) {
+        let piece = &self.matter.pieces[matter.slot as usize];
+        let (Some(away), Some(kind)) = (&piece.away, &piece.kind) else { return };
+        let low = away.positions.iter().copied().reduce(Vec3::min).unwrap_or_default();
+        let high = away.positions.iter().copied().reduce(Vec3::max).unwrap_or_default();
+        let near = Aabb::new(low, high).loosened(2.0 * kind.radius + 0.05);
+        let pins = self.matter.pins.iter().filter(|pin| pin.piece == matter.slot);
+        let mut bodies: Vec<u32> = pins.filter_map(|pin| Some(pin.body?.0)).collect();
+        bodies.extend(self.tree.intersect_aabb(&near).map(|slot| self.colliders.at(slot).body));
+        // Nobody knows where the unseen ones are.
+        let unseen = |body: &crate::body::RigidBody| body.away == crate::body::Away::Unseen;
+        bodies.extend(self.bodies.iter().filter(|(_, body)| unseen(body)).map(|(slot, _)| slot));
+        bodies.sort_unstable();
+        bodies.dedup();
+        for body in bodies {
+            self.tell(body, crate::world::Change::Wake);
+        }
+    }
+
+    /// Whether to hear where the points of a piece are while it is on the GPU.
+    /// Games that draw it from the buffer there save time without.
+    pub fn watch_points(&mut self, matter: MatterHandle, watch: bool) -> Result<(), Error> {
+        self.matter.piece(matter)?;
+        if let Some(away) = &mut self.matter.pieces[matter.slot as usize].away {
+            away.watched = watch;
+        }
+        self.matter.pieces[matter.slot as usize].watched = watch;
+        Ok(())
+    }
+
+    /// The name of a piece in [`Self::gpu`], if it is there.
+    pub fn gpu_matter(&self, matter: MatterHandle) -> Option<MatterHandle> {
+        Some(self.matter.piece(matter).ok()?.away.as_ref()?.handle)
     }
 }
 

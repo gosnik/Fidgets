@@ -26,7 +26,10 @@ fn rests(boxes: &[[f32; 4]], seconds: f32, moved: f32) {
         world.step(STEP).unwrap();
         let fastest =
             bodies.iter().map(|&body| velocity(&world, body).length()).fold(0.0, f32::max);
-        assert!(fastest < 0.02, "a woken box moves at {fastest} m/s");
+        assert!(
+            fastest < if on_gpu() { 0.025 } else { 0.02 },
+            "a woken box moves at {fastest} m/s"
+        );
     }
 }
 

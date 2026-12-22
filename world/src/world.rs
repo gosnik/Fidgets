@@ -3,7 +3,7 @@
 use crate::{
     Body, BodyHandle, BodyKind, Collider, ColliderHandle, Error, Filter, Joint, JointHandle, Motor,
     Pose, Vec3,
-    body::{AWAKE, ColliderState, RigidBody},
+    body::{AWAKE, Away, ColliderState, RigidBody},
     contact::{Contact, Row, rolls},
     joint::{JointSim, JointState},
     matter::Matter,
@@ -179,6 +179,29 @@ pub struct World {
     index: Vec<u32>,
     last_substep: f32,
     timings: Timings,
+    /// Colliders that are sensors.
+    sensors: usize,
+    /// What a GPU does for the world.
+    #[cfg(feature = "gpu")]
+    pub(crate) split: Option<Box<crate::split::Split>>,
+}
+
+/// What changed about a body, for the GPU.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) enum Change {
+    /// What it is made of.
+    Shape,
+    /// What it is joined to.
+    Joints,
+    Pose,
+    Velocity,
+    GravityScale,
+    Force,
+    /// An impulse in N·s at a point, and one in N·m·s.
+    Push(Vec3, Vec3, Vec3),
+    Wake,
+    Gone,
 }
 
 impl std::fmt::Debug for World {
@@ -237,7 +260,7 @@ impl<'a> BodyRef<'a> {
     }
 
     pub fn is_sleeping(&self) -> bool {
-        self.body.island != AWAKE
+        self.body.island != AWAKE || self.body.away_asleep
     }
 
     pub fn user_data(&self) -> u64 {
@@ -296,6 +319,9 @@ impl World {
             index: Vec::new(),
             last_substep: 0.0,
             timings: Timings::default(),
+            sensors: 0,
+            #[cfg(feature = "gpu")]
+            split: None,
         })
     }
 
@@ -312,11 +338,28 @@ impl World {
         self.settings = settings;
         let slots: Vec<u32> = self.bodies.iter().map(|(slot, _)| slot).collect();
         slots.into_iter().for_each(|slot| self.wake_slot(slot));
+        #[cfg(feature = "gpu")]
+        if let Some(split) = &mut self.split {
+            split.set_settings(settings)?;
+        }
         Ok(())
+    }
+
+    /// Tell the GPU about a change, if one works for the world.
+    #[inline]
+    pub(crate) fn tell(&mut self, slot: u32, change: Change) {
+        #[cfg(feature = "gpu")]
+        if let Some(mut split) = self.split.take() {
+            split.note(self, slot, change);
+            self.split = Some(split);
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = (slot, change);
     }
 
     /// What the last step reported, in an order that doesn't depend on the
     /// number of threads.
+    #[expect(clippy::misnamed_getters)]
     pub fn events(&self) -> &[Event] {
         &self.last_events
     }
@@ -352,6 +395,7 @@ impl World {
         state.desc.pose.rotation = state.desc.pose.rotation.normalize();
         state.weigh([].iter());
         let (slot, generation) = self.bodies.insert(state);
+        self.tell(slot, Change::Shape);
         Ok(BodyHandle { slot, generation })
     }
 
@@ -364,6 +408,7 @@ impl World {
         for slot in self.bodies.at(body.slot).joints.clone() {
             self.remove_joint_slot(slot);
         }
+        self.tell(body.slot, Change::Gone);
         self.matter.forget(body.slot);
         self.bodies.remove(body.slot, body.generation);
         Ok(())
@@ -391,6 +436,7 @@ impl World {
         for slot in state.colliders.clone() {
             self.place_collider(slot);
         }
+        self.tell(body.slot, Change::Pose);
         Ok(())
     }
 
@@ -407,6 +453,7 @@ impl World {
         let state = self.body_mut(body)?;
         if state.desc.kind != BodyKind::Fixed {
             (state.desc.velocity, state.desc.spin) = (velocity, spin);
+            self.tell(body.slot, Change::Velocity);
         }
         Ok(())
     }
@@ -443,6 +490,7 @@ impl World {
             state.desc.velocity += state.free_mass() * impulse;
             state.desc.spin +=
                 state.world_inverse_inertia() * (point - state.center()).cross(impulse);
+            self.tell(body.slot, Change::Push(point, impulse, Vec3::ZERO));
         }
         Ok(())
     }
@@ -454,6 +502,7 @@ impl World {
         }
         let state = self.body_mut(body)?;
         state.desc.spin += state.world_inverse_inertia() * impulse;
+        self.tell(body.slot, Change::Push(Vec3::ZERO, Vec3::ZERO, impulse));
         Ok(())
     }
 
@@ -471,6 +520,7 @@ impl World {
         let state = self.body_mut(body)?;
         state.force += force;
         state.torque += torque;
+        self.tell(body.slot, Change::Force);
         Ok(())
     }
 
@@ -479,6 +529,7 @@ impl World {
             return Err(Error::InvalidInput("invalid gravity scale"));
         }
         self.body_mut(body)?.desc.gravity_scale = scale;
+        self.tell(body.slot, Change::GravityScale);
         Ok(())
     }
 
@@ -501,11 +552,14 @@ impl World {
         for slot in state.colliders.clone() {
             self.forget_contacts(slot);
         }
+        self.tell(body.slot, Change::Shape);
         Ok(())
     }
 
     pub fn wake(&mut self, body: BodyHandle) -> Result<(), Error> {
-        self.body_mut(body).map(|_| ())
+        self.body_mut(body)?;
+        self.tell(body.slot, Change::Wake);
+        Ok(())
     }
 
     fn weigh(&mut self, slot: u32) {
@@ -573,6 +627,8 @@ impl World {
         self.body_mut(body)?.colliders.push(slot);
         self.weigh(body.slot);
         self.place_collider(slot);
+        self.sensors += usize::from(self.colliders.at(slot).desc.sensor);
+        self.tell(body.slot, Change::Shape);
         Ok(ColliderHandle { slot, generation })
     }
 
@@ -581,6 +637,7 @@ impl World {
         self.wake_slot(body);
         self.remove_collider_slot(collider.slot);
         self.weigh(body);
+        self.tell(body, Change::Shape);
         Ok(())
     }
 
@@ -590,6 +647,7 @@ impl World {
         self.tree.remove(slot);
         let generation = self.colliders.generation(slot);
         if let Some(collider) = self.colliders.remove(slot, generation) {
+            self.sensors -= usize::from(collider.desc.sensor);
             self.bodies.at_mut(collider.body).colliders.retain(|&other| other != slot);
         }
     }
@@ -621,6 +679,7 @@ impl World {
         let body = state.body;
         self.wake_slot(body);
         self.forget_contacts(collider.slot);
+        self.tell(body, Change::Shape);
         Ok(())
     }
 
@@ -636,6 +695,7 @@ impl World {
         let desc = state.desc.clone().friction(friction).restitution(restitution);
         desc.validate()?;
         state.desc = desc;
+        let body = state.body;
         for at in state.contacts.clone() {
             let Some(contact) = &mut self.contacts[at as usize] else { continue };
             let [a, b] = contact.colliders.map(|slot| &self.colliders.at(slot).desc);
@@ -643,16 +703,137 @@ impl World {
             contact.restitution = a.restitution.max(b.restitution);
             contact.bodies.into_iter().for_each(|slot| self.wake_slot(slot));
         }
+        self.tell(body, Change::Shape);
         Ok(())
     }
 
     /// Enter a collider in the search tree where its body is.
-    fn place_collider(&mut self, slot: u32) {
+    pub(crate) fn place_collider(&mut self, slot: u32) {
         let collider = self.colliders.at_mut(slot);
         collider.pose = self.bodies.at(collider.body).desc.pose * collider.desc.pose;
         collider.bounds = collider.desc.shape.bounds(&collider.pose).loosened(MARGIN);
-        self.tree.insert(collider.bounds, slot);
-        self.moved.push(slot);
+        if self.bodies.at(collider.body).away != Away::Unseen {
+            self.tree.insert(collider.bounds, slot);
+            self.moved.push(slot);
+        }
+    }
+
+    /// Put a body that the GPU computes where it is said to be.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn follow(&mut self, slot: u32, pose: Pose, velocity: Vec3, spin: Vec3) {
+        let body = self.bodies.at_mut(slot);
+        let mut sweep = Sweep::still(body);
+        (body.desc.pose, body.desc.velocity, body.desc.spin) = (pose, velocity, spin);
+        for &slot in &body.colliders {
+            let collider = self.colliders.at_mut(slot);
+            collider.pose = pose * collider.desc.pose;
+            let bounds = collider.desc.shape.bounds(&collider.pose);
+            if !collider.bounds.contains(&bounds) {
+                collider.bounds = bounds.loosened(MARGIN);
+                self.tree.insert_or_update_partially(collider.bounds, slot, 0.0);
+                if self.sensors > 0 {
+                    self.moved.push(slot);
+                }
+            }
+        }
+        if self.sensors > 0 {
+            sweep.shift = body.center() - sweep.start;
+            let turn = pose.rotation * sweep.rotation.inverse();
+            sweep.turn = if turn.w < 0.0 { -turn } else { turn }.to_scaled_axis();
+            if sweep.is_fast() {
+                self.cross_sensors(slot, &sweep);
+            }
+        }
+    }
+
+    /// Tell about the sensors that a body crossed since it was last heard of.
+    #[cfg(feature = "gpu")]
+    fn cross_sensors(&mut self, slot: u32, sweep: &Sweep) {
+        let mut crossed = Vec::new();
+        let mut near: Vec<u32> = self.tree.intersect_aabb(&sweep.bounds()).collect();
+        near.sort_unstable();
+        for other in near {
+            let target = self.colliders.at(other);
+            if target.body == slot {
+                continue;
+            }
+            for &mine in &self.bodies.at(slot).colliders {
+                let collider = self.colliders.at(mine);
+                if !(collider.desc.sensor || target.desc.sensor)
+                    || !self.may_touch(mine.min(other), mine.max(other))
+                {
+                    continue;
+                }
+                let still = Sweep::still(self.bodies.at(target.body));
+                let hit = time_of_impact((sweep, collider), (&still, target), 0.0, 1.0e-4, 1.0);
+                let (sensor, visitor) =
+                    if target.desc.sensor { (other, mine) } else { (mine, other) };
+                if hit.is_some() && !self.overlap_after(sensor, visitor) {
+                    crossed.push((sensor, visitor));
+                }
+            }
+        }
+        for (sensor, visitor) in crossed {
+            let (name, other) = (self.collider_name(sensor), self.collider_name(visitor));
+            let body = self.body_name(self.colliders.at(visitor).body);
+            self.events.push(Event::SensorEntered { sensor: name, other, body });
+            self.events.push(Event::SensorLeft { sensor: name, other, body });
+        }
+    }
+
+    /// Once all are where they should be.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn followed(&mut self) {
+        self.tree.refit(&mut self.workspace);
+    }
+
+    /// Let the GPU compute a body, or don't any more. Returns the pairs that
+    /// were reported to touch.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn send_away(&mut self, slot: u32, away: Away) -> Vec<ContactReport> {
+        self.wake_slot(slot);
+        let mut reported = Vec::new();
+        let was = std::mem::replace(&mut self.bodies.at_mut(slot).away, away);
+        self.bodies.at_mut(slot).away_asleep = false;
+        for collider in self.bodies.at(slot).colliders.clone() {
+            for at in self.colliders.at(collider).contacts.clone() {
+                if let Some(contact) = &mut self.contacts[at as usize]
+                    && !contact.sensor
+                    && std::mem::take(&mut contact.reported)
+                {
+                    let pose = self.colliders.at(contact.colliders[0]).pose;
+                    reported.push(summary(contact, pose));
+                }
+            }
+            self.forget_contacts(collider);
+            if away == Away::Unseen {
+                self.tree.remove(collider);
+                self.moved.retain(|&other| other != collider);
+            } else if was == Away::Unseen {
+                self.place_collider(collider);
+            }
+        }
+        reported
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn report_event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+
+    /// Tell what was reported since with the events of the last step.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn report_at_once(&mut self) {
+        self.last_events.append(&mut self.events);
+    }
+
+    /// Forget a joint that broke on the GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn joint_broke(&mut self, slot: u32, [force, torque]: [f32; 2]) {
+        let bodies = self.joints.at(slot).desc.bodies;
+        let name = JointHandle { slot, generation: self.joints.generation(slot) };
+        self.remove_joint_slot(slot);
+        self.events.push(Event::JointBroke { joint: name, bodies, force, torque });
     }
 
     // Contacts.
@@ -690,9 +871,15 @@ impl World {
             return false;
         }
         let [p, q] = [first, second].map(|collider| self.bodies.at(collider.body));
+        if p.away == Away::Unseen || q.away == Away::Unseen {
+            return false;
+        }
         if first.desc.sensor || second.desc.sensor {
             return !(first.desc.sensor && second.desc.sensor)
                 && (p.desc.kind != BodyKind::Fixed || q.desc.kind != BodyKind::Fixed);
+        }
+        if p.away != Away::No || q.away != Away::No {
+            return false;
         }
         let joined = |&joint: &u32| {
             let joint = self.joints.at(joint);
@@ -756,16 +943,19 @@ impl World {
     }
 
     /// Every pair of colliders that touches, with the push of the last step.
+    /// On the GPU only pairs with [`Collider::events`].
     pub fn contacts(&self) -> impl Iterator<Item = ContactReport> {
-        self.contacts.iter().flatten().filter(|contact| contact.touching && !contact.sensor).map(
-            |contact| {
-                let pose = self.colliders.at(contact.colliders[0]).pose;
-                summary(contact, pose)
-            },
-        )
+        let own = self.contacts.iter().flatten();
+        let own = own
+            .filter(|contact| contact.touching && !contact.sensor)
+            .map(|contact| summary(contact, self.colliders.at(contact.colliders[0]).pose));
+        #[cfg(feature = "gpu")]
+        return own.chain(self.split.iter().flat_map(|split| split.touching()));
+        #[cfg(not(feature = "gpu"))]
+        own
     }
 
-    /// The points at which a collider touches others.
+    /// The points at which a collider touches others, but not those on the GPU.
     pub fn contact_points(&self, collider: ColliderHandle) -> Vec<(ColliderHandle, ContactPoint)> {
         let Some(state) = self.colliders.get(collider.slot, collider.generation) else {
             return Vec::new();
@@ -820,6 +1010,8 @@ impl World {
         if !joint.collide {
             self.part(a.slot, b.slot);
         }
+        self.tell(a.slot, Change::Joints);
+        self.tell(b.slot, Change::Joints);
         Ok(JointHandle { slot, generation })
     }
 
@@ -851,7 +1043,16 @@ impl World {
             let state = self.bodies.at_mut(body);
             state.joints.retain(|&other| other != slot);
             // The bodies may touch each other again.
-            self.moved.extend(&state.colliders);
+            if state.away != Away::Unseen {
+                self.moved.extend(&state.colliders);
+            }
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(split) = &mut self.split {
+            split.drop_joint(slot);
+        }
+        for body in joint.slots {
+            self.tell(body, Change::Joints);
         }
     }
 
@@ -869,13 +1070,25 @@ impl World {
     /// of a slider or between anchors in m.
     pub fn joint_position(&self, joint: JointHandle) -> Option<f32> {
         let state = self.joints.get(joint.slot, joint.generation)?;
+        #[cfg(feature = "gpu")]
+        if let Some([position, ..]) = self.split.as_ref().and_then(|split| split.joint(joint.slot))
+        {
+            return Some(position);
+        }
         Some(state.position(state.slots.map(|slot| self.bodies.at(slot))))
     }
 
     /// The force in N and torque in N·m that the joint carried at the end of
     /// the last step.
     pub fn joint_load(&self, joint: JointHandle) -> Option<[f32; 2]> {
-        self.joints.get(joint.slot, joint.generation).map(|state| state.load)
+        let state = self.joints.get(joint.slot, joint.generation)?;
+        #[cfg(feature = "gpu")]
+        if let Some([_, force, torque]) =
+            self.split.as_ref().and_then(|split| split.joint(joint.slot))
+        {
+            return Some([force, torque]);
+        }
+        Some(state.load)
     }
 
     /// Change what a joint does, for example its motor. The kind must stay.
@@ -891,6 +1104,10 @@ impl World {
         let slots = state.slots;
         if changed {
             slots.into_iter().for_each(|slot| self.wake_slot(slot));
+            #[cfg(feature = "gpu")]
+            if let Some(split) = &mut self.split {
+                split.set_joint(joint.slot, kind)?;
+            }
         }
         Ok(())
     }
@@ -915,6 +1132,17 @@ impl World {
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(Error::InvalidInput("a step takes up to a second"));
         }
+        #[cfg(feature = "gpu")]
+        if let Some(mut split) = self.split.take() {
+            let result = split.step(self, dt);
+            self.split = Some(split);
+            return result;
+        }
+        self.step_here(dt)
+    }
+
+    /// The part of a step that the CPU does.
+    pub(crate) fn step_here(&mut self, dt: f32) -> Result<(), Error> {
         let crowd = self.bodies.iter().filter(|(_, body)| body.is_awake()).count()
             + self.matter.positions.len() / 4;
         let mut pool = std::mem::replace(&mut self.pool, Pool::new(1));
@@ -1054,8 +1282,13 @@ impl World {
 
     /// Contacts with a body that is computed.
     fn active_contacts(&self) -> Vec<u32> {
-        let awake =
-            |contact: &Contact| contact.bodies.iter().any(|&slot| self.bodies.at(slot).is_awake());
+        // Sensors also notice what moves on the GPU.
+        let awake = |contact: &Contact| {
+            contact.bodies.iter().any(|&slot| {
+                let body = self.bodies.at(slot);
+                body.is_awake() || body.away != Away::No && !body.away_asleep
+            })
+        };
         let active = self
             .contacts
             .iter()
@@ -1382,6 +1615,7 @@ impl World {
                 pose.rotation = pose.rotation.normalize();
             }
             let body = self.bodies.at_mut(solver.bodies[at + 1].slot);
+            body.desc.spin = body.spin_after(pose.rotation);
             body.desc.pose = pose;
             body.idle = 0.0;
             for &slot in &body.colliders {
@@ -1603,7 +1837,7 @@ impl World {
 }
 
 /// The first of the things that are connected to this one.
-fn root(parents: &mut [u32], mut at: u32) -> u32 {
+pub(crate) fn root(parents: &mut [u32], mut at: u32) -> u32 {
     while parents[at as usize] != at {
         parents[at as usize] = parents[parents[at as usize] as usize];
         at = parents[at as usize];

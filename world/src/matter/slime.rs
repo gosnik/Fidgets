@@ -47,11 +47,11 @@ impl Default for Slime {
 }
 
 impl Slime {
-    fn wave_speed(&self) -> f32 {
+    pub(crate) fn wave_speed(&self) -> f32 {
         ((self.bulk + 4.0 / 3.0 * self.shear) / self.density).sqrt()
     }
 
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let positive = |value: f32| value.is_finite() && value > 0.0;
         let valid = [self.spacing, self.density, self.shear, self.bulk].into_iter().all(positive)
             && self.flow.is_finite()

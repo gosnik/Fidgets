@@ -48,6 +48,33 @@ pub enum BodyKind {
     Fixed,
 }
 
+/// Where a body that moves by forces is computed. Only matters in a world that
+/// uses a GPU; others compute everything on the CPU.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Home {
+    /// Where the world likes.
+    #[default]
+    Any,
+    /// On the CPU, so that a game always knows where it is.
+    Cpu,
+    /// On the GPU. News of it take some steps.
+    Gpu,
+    /// On the GPU and only to be seen: the world doesn't hear of it any more,
+    /// so that rays pass through it and its pose stays the first one.
+    Effect,
+}
+
+/// Where a body is while the world doesn't compute it itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Away {
+    #[default]
+    No,
+    /// On the GPU, which tells about it.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
+    Seen,
+    Unseen,
+}
+
 /// Describes a body to add to a world.
 #[derive(Clone, Debug)]
 pub struct Body {
@@ -73,6 +100,7 @@ pub struct Body {
     /// Whether fast motion is swept, so that the body can't pass through
     /// others within a step.
     pub continuous: bool,
+    pub home: Home,
     /// Yours to use.
     pub user_data: u64,
 }
@@ -92,6 +120,7 @@ impl Default for Body {
             mass: None,
             can_sleep: true,
             continuous: true,
+            home: Home::Any,
             user_data: 0,
         }
     }
@@ -133,7 +162,7 @@ impl Body {
     setters! {
         pose: Pose, velocity: Vec3, spin: Vec3, damping: f32, spin_damping: f32,
         gravity_scale: f32, lock_movement: [bool; 3], lock_turning: [bool; 3], mass: f32,
-        can_sleep: bool, continuous: bool, user_data: u64,
+        can_sleep: bool, continuous: bool, home: Home, user_data: u64,
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -251,6 +280,9 @@ pub(crate) struct RigidBody {
     pub idle: f32,
     /// The island at rest that holds the body.
     pub island: u32,
+    pub away: Away,
+    /// Whether it sleeps there.
+    pub away_asleep: bool,
 }
 
 impl RigidBody {
@@ -269,6 +301,8 @@ impl RigidBody {
             inner_radius: 0.0,
             idle: 0.0,
             island: AWAKE,
+            away: Away::No,
+            away_asleep: false,
         }
     }
 
@@ -277,7 +311,7 @@ impl RigidBody {
     }
 
     pub fn is_awake(&self) -> bool {
-        self.island == AWAKE && self.desc.kind != BodyKind::Fixed
+        self.island == AWAKE && self.desc.kind != BodyKind::Fixed && self.away == Away::No
     }
 
     pub fn center(&self) -> Vec3 {
@@ -288,6 +322,34 @@ impl RigidBody {
     pub fn world_inverse_inertia(&self) -> Mat3 {
         let turn = Mat3::from_quat(self.desc.pose.rotation);
         lock(turn * self.inverse_inertia * turn.transpose(), self.desc.lock_turning)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn mass(&self) -> f32 {
+        if self.inverse_mass > 0.0 { self.inverse_mass.recip() } else { 0.0 }
+    }
+
+    /// Inertia about the world's axes.
+    #[cfg(feature = "gpu")]
+    pub fn world_inertia(&self) -> Mat3 {
+        let turn = Mat3::from_quat(self.desc.pose.rotation);
+        turn * self.inertia * turn.transpose()
+    }
+
+    /// The spin that goes with another rotation, after a fast body was put back
+    /// to where it hit something. A thin rod that whirls about its length must
+    /// not whirl across it then: that takes a thousand times the energy.
+    pub fn spin_after(&self, rotation: Quat) -> Vec3 {
+        let spin = self.desc.spin;
+        let energy = |rotation: Quat| {
+            let own = rotation.inverse() * spin;
+            own.dot(self.inertia * own)
+        };
+        let (now, then) = (energy(self.desc.pose.rotation), energy(rotation));
+        if (then - now).abs() <= 0.01 * now {
+            return spin;
+        }
+        rotation * (self.desc.pose.rotation.inverse() * spin)
     }
 
     /// Inverse mass along the world's axes.

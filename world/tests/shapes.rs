@@ -221,7 +221,7 @@ fn nothing_trips_over_the_seams_of_a_mesh() {
 }
 
 fn slide_over_seams(ground_first: bool) {
-    let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+    let mut world = make(Settings { sleep: None, ..Settings::default() });
     let flat = Collider::new(surface(40, 0.61, |_, _| 0.0)).friction(0.0);
     if ground_first {
         add(&mut world, Body::fixed(), flat.clone());
@@ -301,7 +301,7 @@ fn a_box_rests_on_the_tips_of_cones() {
 #[test]
 fn balls_roll_over_a_row_of_corners() {
     for speed in [2.0, 20.0, 60.0] {
-        let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+        let mut world = make(Settings { sleep: None, ..Settings::default() });
         add(&mut world, Body::fixed(), Collider::new(surface(160, 2.0, |_, _| 0.0)));
         let body = at(-155.0, 0.3, 0.0).velocity(Vec3::new(speed, 0.0, 0.0)).spin(Vec3::new(
             0.0,

@@ -103,6 +103,15 @@ impl Motion {
 /// The largest turn, in radians, that is made at once or before the inertia is
 /// turned along.
 const LARGEST_TURN: f64 = 0.05;
+/// The same as the squared sine of half the angle.
+const KEPT: f32 = (0.25 * LARGEST_TURN * LARGEST_TURN) as f32;
+
+#[cfg(test)]
+thread_local! {
+    /// The GPU turns the inertia along in every substep. Tests that compare
+    /// the two let the CPU do so, too.
+    pub(crate) static KEPT_TURN: std::cell::Cell<f32> = const { std::cell::Cell::new(KEPT) };
+}
 
 /// How a body resists turning where it is now, within a step.
 #[derive(Clone, Copy, Debug)]
@@ -219,7 +228,11 @@ impl SimBody {
         if let Some((_, inverse)) = &self.inertia {
             // The sine of half the angle between them.
             let apart = (motion.turn() * resist.turn.inverse()).xyz().length_squared();
-            if apart * self.uneven > (0.25 * LARGEST_TURN * LARGEST_TURN) as f32 {
+            #[cfg(not(test))]
+            let kept = KEPT;
+            #[cfg(test)]
+            let kept = KEPT_TURN.get();
+            if apart * self.uneven > kept {
                 let rotation = Mat3::from_quat((motion.turn() * self.rotation).normalize());
                 *resist = Resist {
                     inverse_inertia: rotation * *inverse * rotation.transpose(),

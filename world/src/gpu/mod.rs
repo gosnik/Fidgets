@@ -1,17 +1,23 @@
 //! Worlds that are computed on a GPU.
 
+mod guide;
 mod hull;
 mod joint;
+mod matter;
 mod readback;
 mod solve;
 mod world;
 
+pub(crate) use guide::{Echo, Haunting, Interest, MEMORY, News};
+pub(crate) use joint::JointLive;
+pub use matter::PointReading;
 #[cfg(test)]
 pub(crate) use solve::{Point, Row};
 pub use world::{
     Capacity, GpuBody, GpuContact, GpuEvent, GpuJoint, GpuStatus, GpuWorld, JointReading,
     Pipelines, State,
 };
+pub(crate) use world::{Report, Role};
 
 use crate::Error;
 

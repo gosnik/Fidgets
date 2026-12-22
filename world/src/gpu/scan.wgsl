@@ -1,7 +1,7 @@
 // Replaces every number by the sum of all before it, for up to 65,536.
 
 @group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
-@group(0) @binding(1) var<storage, read_write> sums: array<u32, 256>;
+@group(0) @binding(1) var<storage, read_write> sums: array<u32>;
 
 const LANES: u32 = 256u;
 var<workgroup> shared_numbers: array<u32, LANES>;

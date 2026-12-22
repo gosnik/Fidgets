@@ -5,11 +5,40 @@ use std::sync::Arc;
 pub const STEP: f32 = 1.0 / 60.0;
 
 pub fn world() -> World {
-    World::new(Settings::default()).unwrap()
+    make(Settings::default())
+}
+
+/// A world, on the GPU if the environment asks for it. The same tests have to
+/// pass there.
+pub fn make(settings: Settings) -> World {
+    #[allow(unused_mut)]
+    let mut world = World::new(settings).unwrap();
+    #[cfg(feature = "gpu")]
+    if on_gpu() {
+        let (device, queue, pipelines) = gpu();
+        let options = GpuOptions { processor: Processor::Gpu, wait: true, delay: None };
+        world.use_gpu(device, queue, pipelines, options).unwrap();
+    }
+    world
+}
+
+pub fn on_gpu() -> bool {
+    cfg!(feature = "gpu") && std::env::var_os("FIDGETS_TEST_GPU").is_some()
+}
+
+#[cfg(feature = "gpu")]
+pub fn gpu() -> &'static (wgpu::Device, wgpu::Queue, Arc<fidgets::gpu::Pipelines>) {
+    static GPU: std::sync::OnceLock<(wgpu::Device, wgpu::Queue, Arc<fidgets::gpu::Pipelines>)> =
+        std::sync::OnceLock::new();
+    GPU.get_or_init(|| {
+        let (device, queue) = pollster::block_on(fidgets::gpu::request_device()).unwrap();
+        let pipelines = Arc::new(fidgets::gpu::Pipelines::new(&device));
+        (device, queue, pipelines)
+    })
 }
 
 pub fn floating() -> World {
-    World::new(Settings { gravity: Vec3::ZERO, ..Settings::default() }).unwrap()
+    make(Settings { gravity: Vec3::ZERO, ..Settings::default() })
 }
 
 pub fn cuboid(x: f32, y: f32, z: f32) -> Collider {

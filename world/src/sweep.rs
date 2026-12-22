@@ -135,7 +135,7 @@ fn part_impact(
     gap: f32,
     before: f32,
 ) -> Option<f32> {
-    let deep = 0.5 * part.shape.ccd_thickness();
+    let mut deep = 0.5 * part.shape.ccd_thickness();
     let turning = a.turn.length() * a.outer_radius + b.turn.length() * b.outer_radius;
     let fastest = (a.shift - b.shift).length() + turning;
     if fastest <= 0.0 {
@@ -160,16 +160,20 @@ fn part_impact(
         } else {
             fastest
         };
+        if round == 0 && distance <= -deep {
+            // Bodies that start in each other are free to leave, but may only
+            // get a little deeper while they are pushed out. One may have been
+            // stopped here before, and must not pass for that.
+            deep = 0.5 * deep - distance;
+        }
         if distance <= -deep {
-            // Bodies that start in each other are free to leave.
-            return if round == 0 {
-                None
-            } else {
-                touching.map(|(since, known)| if known { time } else { since })
-            };
+            return touching.map(|(since, known)| if known { time } else { since });
         }
         let known = round == 0 && distance <= reach.max(gap);
-        if known || distance <= 1.1 * gap {
+        // One that whirls just in front of the other for long counts as
+        // touching, so that larger steps are safe.
+        let near = if round < PATIENCE { 1.1 * gap } else { deep.max(1.1 * gap) };
+        if known || distance <= near {
             touching.get_or_insert((time, known));
             time += ((distance + deep) / fastest).max(1.0e-4);
         } else {
@@ -180,5 +184,12 @@ fn part_impact(
             time += (distance - gap) / speed;
         }
     }
-    None
+    // Rather stop too early than pass through.
+    match touching {
+        Some((since, false)) => Some(since),
+        _ => Some(time.min(before)),
+    }
 }
+
+/// Looks before larger steps are taken.
+const PATIENCE: usize = 24;

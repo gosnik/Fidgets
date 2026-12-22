@@ -113,6 +113,19 @@ impl<B> Joint<B> {
         }
     }
 
+    /// The same joint between other bodies.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn between<C>(self, bodies: [C; 2]) -> Joint<C> {
+        Joint {
+            bodies,
+            frames: self.frames,
+            kind: self.kind,
+            collide: self.collide,
+            break_force: self.break_force,
+            break_torque: self.break_torque,
+        }
+    }
+
     /// Let the bodies touch each other.
     pub fn collide(mut self, collide: bool) -> Self {
         self.collide = collide;
@@ -203,6 +216,21 @@ impl JointState {
             angle: 0.0,
             load: [0.0; 2],
         }
+    }
+
+    /// Go on from where another world left off.
+    #[cfg(feature = "gpu")]
+    pub fn turn_to(&mut self, position: f32) {
+        if matches!(self.desc.kind, JointKind::Hinge { .. }) {
+            self.angle = position;
+        }
+        (self.point, self.turn, self.rows) = (Vec3::ZERO, Vec3::ZERO, [[0.0; 3]; ROWS]);
+    }
+
+    /// What the joint remembers, for the GPU.
+    #[cfg(feature = "gpu")]
+    pub fn live(&self) -> crate::gpu::JointLive {
+        crate::gpu::JointLive::warm(self.angle, self.point, self.turn, self.rows)
     }
 
     /// The angle of a hinge, the distance of a slider or between anchors.
@@ -550,11 +578,11 @@ impl JointSim {
     /// # Safety
     /// No other thread may use the movable bodies of this joint meanwhile.
     unsafe fn scatter(&self, motions: &Shared<Motion>, bodies: [Motion; 2]) {
-        for side in 0..2 {
+        for (side, body) in bodies.iter().enumerate() {
             if self.free[side] {
                 let motion = unsafe { motions.at(self.bodies[side] as usize) };
-                motion.velocity = bodies[side].velocity;
-                motion.spin = bodies[side].spin;
+                motion.velocity = body.velocity;
+                motion.spin = body.spin;
             }
         }
     }
@@ -590,8 +618,7 @@ impl JointSim {
             if bias { (soft.rate, soft.mass, soft.impulse) } else { (0.0, 1.0, 0.0) };
 
         // Motors and springs give way to limits, and those to what holds.
-        for at in 0..self.count {
-            let axis = &axes[at];
+        for (at, axis) in axes.iter().enumerate().take(self.count) {
             let response = self.response(axis);
             if response <= 0.0 {
                 continue;
@@ -637,11 +664,10 @@ impl JointSim {
                 self.apply(&mut bodies, axis, sign * (impulse - old));
             }
         }
-        for at in 0..self.count {
+        for (at, axis) in axes.iter().enumerate().take(self.count) {
             if !matches!(self.laws[at], Law::Lock) {
                 continue;
             }
-            let axis = &axes[at];
             let old = self.rows[at][0];
             let speed = Self::speed(axis, &bodies) + rate * axis.position;
             let impulse = old - mass * speed * invert(self.response(axis)) - relax * old;

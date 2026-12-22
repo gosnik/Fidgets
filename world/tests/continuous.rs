@@ -140,8 +140,55 @@ fn a_spinning_rod_hits_a_post() {
                 now / start
             );
         }
-        let spin = world.body(rod).unwrap().spin().z.abs();
-        assert!(spin < 60.0, "start {k}: it still spins at {spin} rad/s");
+        // It may whirl about its length.
+        let state = world.body(rod).unwrap();
+        let spin = state.spin().reject_from_normalized(state.pose().rotation * Vec3::X).length();
+        assert!(spin < 60.0, "start {k}: it still turns at {spin} rad/s");
+    }
+}
+
+#[test]
+fn a_rod_that_whirls_and_tumbles_gains_no_energy_from_a_post() {
+    // Turning at all angles to its length it whirls about it. Put back to where
+    // it hit the post, it would turn a hundred times as hard with the same spin.
+    let mut spun = 0;
+    for k in 0..200 {
+        let mut world = floating();
+        add(&mut world, Body::fixed().position(Vec3::new(0.0, 0.8, 0.0)), cuboid(0.01, 0.01, 1.0));
+        let k = k as f32;
+        let tilt = Quat::from_rotation_y(0.4 * (0.77 * k).sin()) * Quat::from_rotation_x(k);
+        let body = Body::dynamic()
+            .rotation(Quat::from_rotation_z(1.7 * k) * tilt)
+            .spin(Vec3::new(0.0, 0.0, 100.0));
+        let rod = add(&mut world, body, cuboid(1.0, 0.03, 0.03));
+        let start = momentum_and_energy(&world, rod).1;
+        for step in 0..10 {
+            world.step(STEP).unwrap();
+            let now = momentum_and_energy(&world, rod).1;
+            assert!(now < 1.05 * start, "start {k}, step {step}: {} times the energy", now / start);
+        }
+        spun += usize::from(velocity(&world, rod).length() > 1.0);
+    }
+    assert!(spun > 190, "only {spun} hit the post");
+}
+
+#[test]
+fn a_thrown_rod_that_bounces_about_never_gets_through_a_wall() {
+    // It hits with one end, whirls, and hits again while it still touches.
+    for k in 0..300 {
+        let mut world = floating();
+        add(&mut world, Body::fixed(), cuboid(0.005, 9.0, 9.0));
+        let k = k as f32;
+        let body = at(-1.37 - 0.013 * k, 0.0, 0.0)
+            .velocity(Vec3::new(400.0 - k, 0.0, 0.0))
+            .rotation(Quat::from_rotation_z(k) * Quat::from_rotation_y(0.3 * k))
+            .spin(Vec3::new(3.0, 5.0, 40.0));
+        let rod = add(&mut world, body, cuboid(0.02, 0.4, 0.02));
+        for step in 0..30 {
+            world.step(STEP).unwrap();
+            let place = position(&world, rod);
+            assert!(place.x < 0.0, "start {k}, step {step}: it got to {place}");
+        }
     }
 }
 

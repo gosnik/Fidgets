@@ -95,7 +95,7 @@ fn collisions_keep_momentum() {
         bodies.push(add(
             &mut world,
             Body::dynamic().position(place).velocity(velocity).spin(spin),
-            shape.restitution(0.3),
+            shape.restitution(0.3).events(true),
         ));
     }
     let momentum = |world: &World| {
@@ -144,7 +144,8 @@ fn a_tumbling_body_keeps_its_angular_momentum_and_energy() {
         lowest = lowest.min((state.pose().rotation.inverse() * state.spin()).y);
         let now = measure(&world);
         let drift = (now.0 - momentum).length() / momentum.length();
-        assert!(drift < 1.0e-3, "{drift}");
+        // A GPU has only single precision.
+        assert!(drift < if on_gpu() { 3.0e-3 } else { 1.0e-3 }, "{drift}");
         close(now.1 / energy, 1.0, 0.02);
     }
     assert!(lowest < -5.0, "it never flipped");
@@ -152,9 +153,9 @@ fn a_tumbling_body_keeps_its_angular_momentum_and_energy() {
 
 #[test]
 fn a_resting_body_presses_with_its_weight() {
-    let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+    let mut world = make(Settings { sleep: None, ..Settings::default() });
     ground(&mut world);
-    let body = add(&mut world, at(0.0, 0.2, 0.0), cuboid(0.2, 0.2, 0.2));
+    let body = add(&mut world, at(0.0, 0.2, 0.0), cuboid(0.2, 0.2, 0.2).events(true));
     run(&mut world, 2.0);
     let weight = world.body(body).unwrap().mass() * 9.81;
     let push: f32 = world.contacts().map(|contact| contact.impulse).sum();
@@ -225,7 +226,7 @@ fn fingerprint(world: &World) -> Vec<u32> {
 #[test]
 fn the_number_of_threads_does_not_change_the_result() {
     let result = |threads: usize| {
-        let mut world = World::new(Settings { threads, ..Settings::default() }).unwrap();
+        let mut world = make(Settings { threads, ..Settings::default() });
         ground(&mut world);
         let mut last = None;
         for k in 0..600 {
@@ -285,8 +286,10 @@ fn thin_bodies_keep_their_energy_while_they_tumble() {
         for _ in 0..3600 {
             world.step(STEP).unwrap();
             let now = momentum_and_energy(&world, body);
-            close((now.0 - start.0).length() / start.0.length(), 0.0, 2.0e-3);
-            close(now.1 / start.1, 1.0, 5.0e-3);
+            // A GPU has only single precision.
+            let limit = if on_gpu() { 2.0e-2 } else { 2.0e-3 };
+            close((now.0 - start.0).length() / start.0.length(), 0.0, limit);
+            close(now.1 / start.1, 1.0, if on_gpu() { 2.0e-2 } else { 5.0e-3 });
         }
     }
 }
@@ -321,8 +324,7 @@ fn wheels_roll_straight_at_any_speed() {
         for speed in [2.0, 20.0, 60.0] {
             for (name, shape) in &shapes {
                 let what = format!("{name} on {ground} at {speed} m/s");
-                let mut world =
-                    World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+                let mut world = make(Settings { sleep: None, ..Settings::default() });
                 add(
                     &mut world,
                     Body::fixed().position(Vec3::new(0.0, height, 0.0)),
@@ -367,7 +369,7 @@ fn damped_rolling_dies_out() {
             Shape::cone(0.15, 0.2).unwrap(),
             Shape::ball(0.2).unwrap(),
         ] {
-            let mut world = World::new(Settings { sleep: None, ..Settings::default() }).unwrap();
+            let mut world = make(Settings { sleep: None, ..Settings::default() });
             add(
                 &mut world,
                 Body::fixed().position(Vec3::new(0.0, height, 0.0)),
