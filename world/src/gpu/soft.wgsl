@@ -4,7 +4,8 @@
 struct Element {
     // The third is NONE for a spring.
     nodes: vec4<u32>,
-    rest: mat3x3<f32>,
+    // The columns of a matrix. Safari can't read one from a buffer.
+    rest: array<vec4<f32>, 3>,
     // How strains along the axes answer to a stress. A spring has its length.
     give: vec3<f32>,
     // Compliances of the shape, and of the volume.
@@ -29,6 +30,10 @@ fn element_at(id: u32) -> u32 {
     let at = element_order[pass_number.x + id];
     if (pieces[piece_of(elements[at].nodes.x)].asleep != 0u) { return NONE; }
     return at;
+}
+
+fn rest_of(e: u32) -> mat3x3<f32> {
+    return mat3x3<f32>(elements[e].rest[0].xyz, elements[e].rest[1].xyz, elements[e].rest[2].xyz);
 }
 
 // How the stretch changes with each corner.
@@ -64,7 +69,7 @@ fn warm_elements(@builtin(global_invocation_id) id: vec3<u32>) {
         push_node(nodes.y, push);
         return;
     }
-    let slopes = slopes_of(elements[at].rest);
+    let slopes = slopes_of(rest_of(at));
     let stress = matrix(elements[at].turn) * symmetric(elements[at].stress, elements[at].shear);
     for (var k = 0u; k < 4u; k += 1u) { push_node(nodes[k], stress * slopes[k] / matter.step); }
 }
@@ -112,13 +117,14 @@ fn solve_elements(@builtin(global_invocation_id) id: vec3<u32>) {
         shift_node(e.nodes.y, more * along);
         return;
     }
-    let slopes = slopes_of(e.rest);
+    let rest = rest_of(at);
+    let slopes = slopes_of(rest);
     // The sum of the slopes is zero, so that the first corner can be the
     // origin, which keeps small strains far from it exact.
     let origin = spots[e.nodes.x].xyz;
     var edges: mat3x3<f32>;
     for (var k = 0u; k < 3u; k += 1u) { edges[k] = spots[e.nodes[k + 1u]].xyz - origin; }
-    let stretch = edges * e.rest;
+    let stretch = edges * rest;
     let turn = follow(e.turn, stretch);
     let r = matrix(turn);
     let straight = transpose(r) * stretch;
@@ -169,12 +175,13 @@ fn damp_elements(@builtin(global_invocation_id) id: vec3<u32>) {
         push_node(e.nodes.y, push * e.stress);
         return;
     }
-    let slopes = slopes_of(e.rest);
+    let rest = rest_of(at);
+    let slopes = slopes_of(rest);
     let r = matrix(e.turn);
     let origin = speeds[e.nodes.x].xyz;
     var edges: mat3x3<f32>;
     for (var k = 0u; k < 3u; k += 1u) { edges[k] = speeds[e.nodes[k + 1u]].xyz - origin; }
-    let found = answer(transpose(r) * (edges * e.rest), e.give, soft);
+    let found = answer(transpose(r) * (edges * rest), e.give, soft);
     let push = r * symmetric(found.diagonal, found.beside);
     for (var k = 0u; k < 4u; k += 1u) { push_node(e.nodes[k], push * slopes[k]); }
 }

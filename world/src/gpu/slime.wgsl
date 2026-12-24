@@ -2,7 +2,8 @@
 // are found through a hash table. The sums at its nodes are whole numbers.
 
 struct Flow {
-    affine: mat3x3<f32>,
+    // The columns of a matrix. Safari can't read one from a buffer.
+    affine: array<vec4<f32>, 3>,
     strain: vec3<f32>,
     // Over that at rest.
     volume: f32,
@@ -15,7 +16,8 @@ struct Flow {
 }
 
 @group(0) @binding(51) var<storage, read_write> flows: array<Flow>;
-// The point and corner that a block was made for, counted from 1.
+// The point and corner that a block was made for, counted from 2. Before that is
+// written, whoever comes first puts CLAIMED there.
 @group(0) @binding(52) var<storage, read_write> block_keys: array<atomic<u32>>;
 // Momentum and mass.
 @group(0) @binding(53) var<storage, read_write> nodes: array<atomic<i32>>;
@@ -23,6 +25,11 @@ struct Flow {
 @group(0) @binding(54) var<storage, read_write> corners: array<array<u32, 8>>;
 
 const BLOCK: u32 = 256u;
+const CLAIMED: u32 = 1u;
+
+fn affine_of(flow: u32) -> mat3x3<f32> {
+    return mat3x3<f32>(flows[flow].affine[0].xyz, flows[flow].affine[1].xyz, flows[flow].affine[2].xyz);
+}
 
 @compute @workgroup_size(64)
 fn clear_nodes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -65,14 +72,19 @@ fn mark_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var probe = 0u; probe < 64u; probe += 1u) {
             let at = (h + probe) & matter.block_mask;
             var key = atomicLoad(&block_keys[at]);
-            while (key == 0u) {
-                let tried = atomicCompareExchangeWeak(&block_keys[at], 0u, 8u * id.x + k + 1u);
-                if (tried.exchanged) { key = 8u * id.x + k + 1u; } else { key = tried.old_value; }
+            // Not atomicCompareExchangeWeak, which Safari can't compile.
+            if (key == 0u) { key = atomicMax(&block_keys[at], CLAIMED); }
+            if (key == 0u) {
+                key = 8u * id.x + k + 2u;
+                atomicStore(&block_keys[at], key);
             }
-            let owner = flows[(key - 1u) / 8u].point;
+            // The one who claimed it stores the key next.
+            for (var wait = 0u; key == CLAIMED && wait < 4096u; wait += 1u) { key = atomicLoad(&block_keys[at]); }
+            if (key == CLAIMED) { break; }
+            let owner = flows[(key - 2u) / 8u].point;
             let other = piece_of(owner);
             if (other == piece &&
-                all((base_of(spots[owner].xyz, pieces[piece].cell) >> vec3<u32>(2u)) + corner_bits((key - 1u) % 8u) == block)) {
+                all((base_of(spots[owner].xyz, pieces[piece].cell) >> vec3<u32>(2u)) + corner_bits((key - 2u) % 8u) == block)) {
                 corners[id.x][k] = at;
                 break;
             }
@@ -125,7 +137,7 @@ fn node_at(flow: u32, base: vec3<i32>, step: vec3<u32>) -> u32 {
 }
 
 fn flow_stress(flow: u32, piece: u32, part: f32) -> mat3x3<f32> {
-    let affine = flows[flow].affine;
+    let affine = affine_of(flow);
     // More would swing up.
     let damping = min(pieces[piece].damping, 2.0 * part);
     let rate = (0.5 * damping) * (affine + transpose(affine));
@@ -154,7 +166,7 @@ fn fill_grid(@builtin(global_invocation_id) id: vec3<u32>) {
     var affine = flow_stress(id.x, piece, part) * (-part * 4.0 / (cell * cell * pieces[piece].density));
     var speed = vec3<f32>(0.0);
     if (cycle == 0u) {
-        affine += flows[id.x].affine;
+        affine += affine_of(id.x);
         speed = speeds[point].xyz;
     }
     let s = stencil(spots[point].xyz, cell);
@@ -200,7 +212,7 @@ fn read_grid(@builtin(global_invocation_id) id: vec3<u32>) {
         affine += mat3x3<f32>(velocity * delta.x, velocity * delta.y, velocity * delta.z);
     }
     affine *= 4.0 / cell;
-    flows[id.x].affine = affine;
+    for (var k = 0u; k < 3u; k += 1u) { flows[id.x].affine[k] = vec4<f32>(affine[k], 0.0); }
     var off = part * speed;
     if (cycle > 0u) { off += flows[id.x].off; }
     if (cycle + 1u == cycles) {
