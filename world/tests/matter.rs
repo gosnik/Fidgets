@@ -908,3 +908,33 @@ fn matter_stays_awake_with_what_it_lies_on() {
     steps(&mut world, 360);
     assert_eq!(sleeping(&world), [true; 2], "they never rest");
 }
+
+#[test]
+fn a_world_steps_on_after_its_only_pinned_matter_went() {
+    let mut world = World::new(Settings::default()).unwrap();
+    let sheet = Soft::sheet(Vec3::ZERO, [1.0, 1.0], [4, 4], 1000.0, 1.0).unwrap();
+    let matter = world.add_soft(&sheet).unwrap();
+    world.pin_point(matter, 0, None, sheet.nodes[0]).unwrap();
+    world.step(DT).unwrap();
+    world.remove_matter(matter).unwrap();
+    world.step(DT).unwrap();
+}
+
+#[test]
+fn new_matter_in_the_place_of_old_takes_nobody_the_ground() {
+    let mut world = world();
+    tray(&mut world, 1.0);
+    let grains = Grains { radius: 0.05, ..Default::default() };
+    let heap = |x: f32| fill_box(Vec3::new(x, 0.0, -0.2), Vec3::new(x + 0.4, 0.3, 0.2), 0.1);
+    let first = world.add_grains(grains, &heap(-0.9)).unwrap();
+    let second = world.add_grains(grains, &heap(-0.2)).unwrap();
+    steps(&mut world, 30);
+    world.remove_matter(first).unwrap();
+    let third = world.add_grains(grains, &heap(0.5)).unwrap();
+    steps(&mut world, 60);
+    for matter in [second, third] {
+        let positions = world.points(matter).unwrap().positions;
+        let lowest = positions.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        assert!(lowest > 0.0, "a grain sank to {lowest}");
+    }
+}

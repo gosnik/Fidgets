@@ -207,11 +207,16 @@ impl Matter {
         self.awake.clear();
         self.awake.extend(self.pieces.iter().map(|piece| piece.kind.is_some() && !piece.asleep));
         let old_active = std::mem::take(&mut self.active);
-        for (piece, &awake) in self.pieces.iter().zip(&self.awake) {
-            if awake {
-                self.active.extend(piece.range().map(|point| point as u32));
-            }
-        }
+        // In ascending order, as the lists of contacts are. A new piece may have
+        // got the slot of an old one, but its points are the last.
+        let mut ranges: Vec<_> = self
+            .pieces
+            .iter()
+            .zip(&self.awake)
+            .filter_map(|(piece, &awake)| awake.then(|| piece.range()))
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        self.active.extend(ranges.into_iter().flatten().map(|point| point as u32));
         let count = self.positions.len();
         if self.active != old_active || self.pair_starts.len() != count + 1 {
             self.drift = f32::INFINITY;

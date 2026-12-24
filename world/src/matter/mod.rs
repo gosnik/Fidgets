@@ -311,6 +311,8 @@ impl Matter {
         (piece.kind, piece.count) = (None, 0);
         piece.generation = piece.generation.wrapping_add(1).max(1);
         self.pins.retain(|pin| pin.piece != handle.slot);
+        // Without any matter no step seeks them again.
+        self.holds.clear();
         Ok(())
     }
 
