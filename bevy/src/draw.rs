@@ -47,11 +47,15 @@ pub struct FromPhysics {
     pub size: f32,
     /// How much their brightness varies.
     pub variation: f32,
+    /// Draw each ball as so many smaller ones that lie around its center, or as
+    /// itself if this is 0. About seven make sand look much finer than it is.
+    /// The mesh updates when the matter or its material handle changes.
+    pub grit: u32,
 }
 
 impl Default for FromPhysics {
     fn default() -> Self {
-        Self { size: 1.0, variation: 0.0 }
+        Self { size: 1.0, variation: 0.0, grit: 0 }
     }
 }
 
@@ -471,15 +475,36 @@ fn mesh(corners: Vec<[f32; 3]>, points: Vec<[f32; 4]>, faces: Vec<u32>) -> Mesh 
         .with_inserted_indices(Indices::U32(faces))
 }
 
-/// A mesh of balls for so many points.
-fn balls(count: usize) -> Mesh {
-    let (corners, faces) = half_a_ball(count <= 20_000);
+/// A mesh of balls for so many points, each made of `grit` smaller ones.
+fn balls(count: usize, grit: u32) -> Mesh {
+    let (corners, faces) = half_a_ball(grit == 0 && count <= 20_000);
     let size = corners.len() as u32;
-    let numbers = 0..count as u32;
-    let points = numbers.clone().flat_map(|at| vec![[at as f32, 0.0, 0.0, 0.0]; size as usize]);
-    let all = numbers.clone().flat_map(|_| corners.iter().map(Vec3::to_array));
+    let each = grit.max(1);
+    let small = if grit == 0 { 1.0 } else { 0.95 * (each as f32).powf(-1.0 / 3.0) };
+    // From the center of a ball to one of those that it is drawn as: evenly
+    // around it, and turned another way for each ball.
+    let place = |at: u32| {
+        if grit == 0 {
+            return [0.0; 3];
+        }
+        let (ball, own) = (at / each, at % each);
+        let up = 1.0 - (2.0 * own as f32 + 1.0) / each as f32;
+        let round = 2.399_963 * own as f32;
+        let out = (1.0 - up * up).sqrt();
+        let turn = Quat::from_euler(EulerRot::YXZ, 2.4 * ball as f32, 1.7 * ball as f32, 0.0);
+        ((1.0 - 0.8 * small) * (turn * Vec3::new(out * round.cos(), up, out * round.sin())))
+            .to_array()
+    };
+    let numbers = 0..count as u32 * each;
+    let points = numbers.clone().flat_map(|at| {
+        let [x, y, z] = place(at);
+        vec![[(at / each) as f32, x, y, z]; size as usize]
+    });
+    let all =
+        numbers.clone().flat_map(|_| corners.iter().map(|corner| (small * *corner).to_array()));
+    let normals: Vec<[f32; 3]> =
+        numbers.clone().flat_map(|_| corners.iter().map(Vec3::to_array)).collect();
     let faces = numbers.flat_map(|at| faces.iter().flatten().map(move |corner| at * size + corner));
-    let normals: Vec<[f32; 3]> = all.clone().collect();
     mesh(all.collect(), points.collect(), faces.collect())
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
 }
@@ -528,16 +553,18 @@ fn dress_matter(
     physics: Res<Physics>,
     mut drawing: ResMut<Drawing>,
     mut meshes: ResMut<Assets<Mesh>>,
+    materials: Res<Assets<PhysicsMaterial>>,
     fresh: Query<
-        (Entity, &Matter),
-        (Ours, Or<(Changed<Matter>, Added<MeshMaterial3d<PhysicsMaterial>>)>),
+        (Entity, &Matter, &MeshMaterial3d<PhysicsMaterial>),
+        (Ours, Or<(Changed<Matter>, Changed<MeshMaterial3d<PhysicsMaterial>>)>),
     >,
     all: Query<(Entity, &Matter, &Drawn), Ours>,
 ) {
-    for (entity, matter) in &fresh {
+    for (entity, matter, material) in &fresh {
+        let grit = materials.get(material).map_or(0, |material| material.extension.grit);
         let mesh = match matter {
-            Matter::Grains(_, points) | Matter::Slime(_, points) => balls(points.len()),
-            Matter::Soft(soft) if soft.surface.is_empty() => balls(soft.nodes.len()),
+            Matter::Grains(_, points) | Matter::Slime(_, points) => balls(points.len(), grit),
+            Matter::Soft(soft) if soft.surface.is_empty() => balls(soft.nodes.len(), grit),
             Matter::Soft(soft) => skin(soft),
         };
         commands.entity(entity).insert((Mesh3d(meshes.add(mesh)), NoFrustumCulling));

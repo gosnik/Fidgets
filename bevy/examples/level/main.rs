@@ -178,7 +178,7 @@ fn stage(mut commands: Commands, (mut meshes, mut materials): Paints) {
     }
 
     let sand = PhysicsMaterial {
-        extension: FromPhysics { size: 1.1, variation: 0.18 },
+        extension: FromPhysics { size: 1.1, variation: 0.18, ..default() },
         ..paint(Srgba::rgb(0.78, 0.6, 0.34), 1.0)
     };
     let grains = Grains { radius: 0.035, ..default() };
@@ -190,7 +190,7 @@ fn stage(mut commands: Commands, (mut meshes, mut materials): Paints) {
         MeshMaterial3d(materials.add(sand)),
     ));
     let slime = PhysicsMaterial {
-        extension: FromPhysics { size: 1.35, variation: 0.05 },
+        extension: FromPhysics { size: 1.35, variation: 0.05, ..default() },
         ..paint(Srgba::rgb(0.25, 0.75, 0.3), 0.15)
     };
     commands.spawn((

@@ -198,7 +198,7 @@ fn bodies_look_the_same_from_both_processors() {
 /// 3 balls of sand, 2 of slime and a cushion.
 fn matter(processor: Processor) -> App {
     let mut app = app(processor, STEP);
-    let ball = FromPhysics { size: 1.0, variation: 0.0 };
+    let ball = FromPhysics::default();
     let [red, green, blue] =
         [Color::srgb(1.0, 0.0, 0.0), Color::srgb(0.0, 1.0, 0.0), Color::srgb(0.0, 0.0, 1.0)]
             .map(|color| material(&mut app, PhysicsMaterial { extension: ball, ..unlit(color) }));
@@ -214,6 +214,32 @@ fn matter(processor: Processor) -> App {
         app.update();
     }
     app
+}
+
+#[test]
+fn changing_the_grain_material_changes_the_silhouette() {
+    let _one = ONE.lock().unwrap_or_else(|lock| lock.into_inner());
+    let mut app = app(Processor::Cpu, STEP);
+    let red = unlit(Color::srgb(1.0, 0.0, 0.0));
+    let plain = material(&mut app, red.clone());
+    let mut fine = red;
+    fine.extension.grit = 7;
+    let fine = material(&mut app, fine);
+    let grains = Grains { radius: 1.0, ..default() };
+    let id = app
+        .world_mut()
+        .spawn((Matter::Grains(grains, vec![Vec3::ZERO]), Transform::default(), plain))
+        .id();
+    for _ in 0..20 {
+        app.update();
+    }
+    let before = picture(&mut app);
+    app.world_mut().entity_mut(id).insert(fine);
+    let after = picture(&mut app);
+    let visible = |pixel: &[u8; 4]| pixel[0] > 100 && pixel[1] < pixel[0] / 2;
+    assert!(before.iter().filter(|p| visible(p)).count() > 1000);
+    assert!(after.iter().filter(|p| visible(p)).count() > 1000);
+    assert!(before.iter().zip(&after).filter(|(a, b)| visible(a) != visible(b)).count() > 100);
 }
 
 #[test]

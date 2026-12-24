@@ -164,8 +164,11 @@ fn vertex(given: Vertex) -> VertexOutput {
     if (row.kind == BALLS || row.kind == SKIN) {
         let own = point_at(row, vertex.color.x, moment.part);
         if (row.kind == BALLS) {
-            normal = facing(own) * vertex.position;
-            world = vec4<f32>(own + look.size * row.radius * normal, 1.0);
+            // Where a smaller ball is that is drawn for this one.
+            let small = look.size * row.radius * vertex.color.yzw;
+            let axes = facing(own + small);
+            normal = axes * vertex.position;
+            world = vec4<f32>(own + small + look.size * row.radius * normal, 1.0);
         } else {
 // The normal goes along with a triangle of its neighbors. The balls of the
 // nodes end at the surface.
@@ -180,7 +183,7 @@ fn vertex(given: Vertex) -> VertexOutput {
 @if(MOTION_VECTOR_PREPASS) {
         before = vec4<f32>(world.xyz - own + point_at(row, vertex.color.x, moment.part_before), 1.0);
 }
-        let shade = 1.0 + look.variation * chance(vertex.color.x) * select(0.0, 1.0, row.kind == BALLS);
+        let shade = 1.0 + look.variation * chance(vertex.color.x + 8.0 * floor(500.0 * abs(vertex.color.y))) * select(0.0, 1.0, row.kind == BALLS);
         out.color = vec4<f32>(vec3<f32>(shade), 1.0);
     }
 }
