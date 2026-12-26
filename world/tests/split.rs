@@ -339,6 +339,26 @@ fn a_box_of_the_cpu_lies_on_sand_of_the_gpu() {
 }
 
 #[test]
+fn matter_that_is_on_the_gpu_can_be_pinned_later() {
+    let mut world = split(still(true), Some(2));
+    world.set_processor(Processor::Gpu);
+    let soft = Soft::block(Vec3::Y, Vec3::new(1.0, 0.2, 1.0), [12, 2, 12]).unwrap();
+    let matter = world.add_soft(&soft).unwrap();
+    play(&mut world, 0.05);
+    assert_eq!(world.gpu_info().unwrap().matter, 1);
+    // Many more pins than there was room for.
+    for (point, node) in soft.nodes.iter().enumerate() {
+        world.pin_point(matter, point, None, *node).unwrap();
+    }
+    play(&mut world, 1.0);
+    let info = world.gpu_info().unwrap();
+    assert!(info.matter == 1 && info.refused.is_none(), "refused: {:?}", info.refused);
+    let places = world.points(matter).unwrap().positions;
+    let fell = places.iter().zip(&soft.nodes).map(|(at, node)| at.distance(*node));
+    assert!(fell.fold(0.0, f32::max) < 0.02);
+}
+
+#[test]
 fn what_the_gpu_cant_do_stays_on_the_cpu_and_says_why() {
     let mut world = split(Settings::default(), None);
     world.set_processor(Processor::Gpu);

@@ -777,7 +777,8 @@ impl Matter {
                 Source::Slime(_) => more[1] += piece.count as u32,
             }
         }
-        if more[0] > 0 {
+        // Pins may also come to pieces that are there already.
+        if more[0] + more[3] > 0 {
             gpu.make_room_for_matter(more)?;
         }
         for at in 0..self.pieces.len() {
