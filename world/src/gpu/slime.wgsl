@@ -21,8 +21,8 @@ struct Flow {
 @group(0) @binding(52) var<storage, read_write> block_keys: array<atomic<u32>>;
 // Momentum and mass.
 @group(0) @binding(53) var<storage, read_write> nodes: array<atomic<i32>>;
-// The blocks around each point.
-@group(0) @binding(54) var<storage, read_write> corners: array<array<u32, 8>>;
+// Eight blocks per point, packed flat to keep dynamic indexing simple in Metal.
+@group(0) @binding(54) var<storage, read_write> corners: array<u32>;
 
 const BLOCK: u32 = 256u;
 const CLAIMED: u32 = 1u;
@@ -46,6 +46,10 @@ fn base_of(place: vec3<f32>, cell: f32) -> vec3<i32> { return vec3<i32>(floor(pl
 
 fn corner_bits(k: u32) -> vec3<i32> { return vec3<i32>(vec3<u32>(k & 1u, (k >> 1u) & 1u, k >> 2u)); }
 
+fn block_of(base: vec3<i32>) -> vec3<i32> {
+    return vec3<i32>(base.x >> 2u, base.y >> 2u, base.z >> 2u);
+}
+
 fn flows_now(i: u32) -> bool {
     return i < matter.flows && flows[i].point != NONE && pieces[piece_of(flows[i].point)].asleep == 0u;
 }
@@ -57,14 +61,15 @@ fn mark_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
     let point = flows[id.x].point;
     let piece = piece_of(point);
     let base = base_of(spots[point].xyz, pieces[piece].cell);
-    let home = base >> vec3<u32>(2u);
-    let beyond = (base & vec3<i32>(3)) >= vec3<i32>(2);
+    let home = block_of(base);
+    // A three-node stencil crosses a block boundary on an axis when
+    // its first node is at offset 2 or 3. Keep one bit per axis.
+    let axes = u32(((base.x & 2) >> 1u) | (base.y & 2) | ((base.z & 2) << 1u));
     for (var k = 0u; k < 8u; k += 1u) {
-        let bits = corner_bits(k);
-        corners[id.x][k] = NONE;
-        if (any((bits == vec3<i32>(1)) & !beyond)) { continue; }
-        let block = home + bits;
-        let p = bitcast<vec3<u32>>(block);
+        corners[8u * id.x + k] = NONE;
+        if ((k & axes) != k) { continue; }
+        let block = home + corner_bits(k);
+        let p = vec3<u32>(block);
         var h = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu) ^ (piece * 0x9e3779b1u);
         h ^= h >> 15u;
         h *= 0x2c1b3c6du;
@@ -84,12 +89,12 @@ fn mark_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
             let owner = flows[(key - 2u) / 8u].point;
             let other = piece_of(owner);
             if (other == piece &&
-                all((base_of(spots[owner].xyz, pieces[piece].cell) >> vec3<u32>(2u)) + corner_bits((key - 2u) % 8u) == block)) {
-                corners[id.x][k] = at;
+                all(block_of(base_of(spots[owner].xyz, pieces[piece].cell)) + corner_bits((key - 2u) % 8u) == block)) {
+                corners[8u * id.x + k] = at;
                 break;
             }
         }
-        if (corners[id.x][k] == NONE) { atomicAdd(&status.lost_blocks, 1u); }
+        if (corners[8u * id.x + k] == NONE) { atomicAdd(&status.lost_blocks, 1u); }
     }
 }
 
@@ -130,7 +135,7 @@ fn stencil(place: vec3<f32>, cell: f32) -> Stencil {
 fn node_at(flow: u32, base: vec3<i32>, step: vec3<u32>) -> u32 {
     let at = vec3<u32>(base & vec3<i32>(3)) + step;
     let side = at >> vec3<u32>(2u);
-    let block = corners[flow][side.x + 2u * side.y + 4u * side.z];
+    let block = corners[8u * flow + side.x + 2u * side.y + 4u * side.z];
     if (block == NONE) { return NONE; }
     let inside = at & vec3<u32>(3u);
     return block * BLOCK + 4u * (inside.x + 4u * (inside.y + 4u * inside.z));
