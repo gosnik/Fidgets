@@ -330,7 +330,11 @@ impl Drawing {
                 self.queue.write_buffer(&self.points, at, &data);
             }
         }
-        self.queue.submit([encoder.finish()]);
+        // Without work of its own this can wait until `send`, when no window
+        // is being configured.
+        if gpu.is_some() {
+            self.queue.submit([encoder.finish()]);
+        }
         if self.lost {
             self.slots[0] = slot;
         }
@@ -416,6 +420,7 @@ pub(crate) fn build(app: &mut App) {
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(ExtractSchedule, send);
     }
+    crate::turns::build(app);
     app.add_plugins(MaterialPlugin::<PhysicsMaterial>::default())
         .add_systems(
             FixedPostUpdate,
@@ -750,6 +755,8 @@ fn begin(mut drawing: ResMut<Drawing>) {
 fn send(mut commands: Commands, drawing: Extract<Option<Res<Drawing>>>) {
     if let Some(drawing) = &*drawing {
         drawing.send();
+        // Nothing may be drawn for long, and what was written would pile up.
+        drawing.queue.submit([]);
         commands.insert_resource(drawing.sources());
     }
 }

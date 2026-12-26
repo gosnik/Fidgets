@@ -34,6 +34,8 @@ mod draw;
 mod events;
 mod physics;
 mod sync;
+#[cfg(feature = "render")]
+mod turns;
 
 pub use components::*;
 #[cfg(feature = "debug")]
